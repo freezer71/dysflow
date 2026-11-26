@@ -9,7 +9,7 @@ use dysflow::reader::build::silent_reader;
 use dysflow::reader::command::Command;
 use dysflow::reader::handle::{ReaderHandle, Request};
 use dysflow::reader::settings::{SettingsPatch, SettingsView};
-use dysflow::reader::view::{BlockView, DocView, SentenceView, Snapshot, WordView};
+use dysflow::reader::view::{BlockKindView, BlockView, DocView, SentenceView, Snapshot, WordView};
 use dysflow_app::desktop::{self, Prefs};
 use dysflow_app::reading::{Mark, Painted, ReadingView, TOP};
 use dysflow_app::session::Session;
@@ -445,22 +445,24 @@ fn lines_follow_the_font_metrics(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn list_marker_is_painted_before_the_first_word(cx: &mut TestAppContext) {
+fn list_marker_is_painted_before_the_first_word_and_read_at_opening(cx: &mut TestAppContext) {
     let (_session, view, cx) = open(cx, "- un deux");
     view.read_with(cx, |v, _| {
         let line = &v.layout().lines[0];
         let marker = line.marker.as_ref().expect("une puce");
         assert_eq!(marker.text, "• ");
         assert!(marker.x < line.words[0].x);
-        // Et elle est peinte, à l'encre du texte à lire.
-        assert_eq!(v.marker_ink(0), Some(LIGHT.text()));
+        // Et elle est peinte : à l'ouverture, la phrase 0 est la phrase lue
+        // et la puce la précède, donc déjà lue, comme sur le Mac
+        // (`pastUpTo` = début de la phrase, après la puce).
+        assert_eq!(v.marker_ink(0), Some(LIGHT.past()));
         // Une ligne sans puce n'en peint pas.
         assert_eq!(v.marker_ink(1), None);
     });
 }
 
 #[gpui::test]
-fn list_marker_joins_the_past_after_its_first_word(cx: &mut TestAppContext) {
+fn list_marker_joins_the_past_with_its_first_word(cx: &mut TestAppContext) {
     let (_session, view, cx) = open(cx, "- un deux\n- trois quatre");
     let second = view.read_with(cx, |v, _| {
         v.layout()
@@ -477,16 +479,52 @@ fn list_marker_joins_the_past_after_its_first_word(cx: &mut TestAppContext) {
         assert_eq!(v.marker_ink(0), Some(LIGHT.past()));
         assert_eq!(v.marker_ink(second), Some(LIGHT.text()));
     });
-    // À son premier mot, elle reste à lire ; au second, elle est derrière.
+    // Dès son premier mot, elle est derrière la voix, comme sur le Mac (la
+    // puce précède le mot ; `pastUpTo` est le mot).
     play_at(&view, cx, (1, 0), 0.0, false);
     draw(cx);
     view.read_with(cx, |v, _| {
-        assert_eq!(v.marker_ink(second), Some(LIGHT.text()));
+        assert_eq!(v.marker_ink(second), Some(LIGHT.past()));
     });
-    play_at(&view, cx, (1, 1), 0.0, false);
+}
+
+#[gpui::test]
+fn code_block_announced_keeps_later_markers_unread(cx: &mut TestAppContext) {
+    let (_session, view, cx) = open(cx, "- un deux\n\n```\ncode\n```\n\n- trois quatre");
+    let (code, markers) = view.read_with(cx, |v, _| {
+        let code = v
+            .document()
+            .blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKindView::Code { .. }))
+            .expect("le bloc de code")
+            .sentences[0]
+            .id;
+        let markers: Vec<usize> = v
+            .layout()
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.marker.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        (code, markers)
+    });
+    assert_eq!(markers.len(), 2);
+    // Le bloc de code annoncé, sans mot lu : le déjà-lu s'arrête à son début.
+    view.update(cx, |v, cx| {
+        let snapshot = Snapshot {
+            sentence: code,
+            word: None,
+            ..v.snapshot().clone()
+        };
+        let doc = Arc::clone(v.document());
+        v.receive(snapshot, doc, cx);
+    });
     draw(cx);
     view.read_with(cx, |v, _| {
-        assert_eq!(v.marker_ink(second), Some(LIGHT.past()));
+        assert_eq!(v.marker_ink(markers[0]), Some(LIGHT.past()));
+        assert_eq!(v.marker_ink(markers[1]), Some(LIGHT.text()));
     });
 }
 

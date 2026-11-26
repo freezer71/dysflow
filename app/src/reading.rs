@@ -1147,15 +1147,22 @@ impl ReadingView {
             }
 
             if let Some(marker) = &line.marker {
-                // La puce ou le numéro, dans la police du bloc : lue si le
-                // premier mot de son bloc l'est.
+                // La puce ou le numéro, dans la police du bloc. Sur le Mac,
+                // c'est du texte posé juste avant le premier mot
+                // (`DocumentLayout.swift:67`), et le déjà-lu s'arrête au mot
+                // lu, sinon au début de la phrase lue (`ReadingView.swift:82`) :
+                // la puce est lue dès que son premier mot est atteint, y
+                // compris la première à l'ouverture (phrase 0). Un bloc de
+                // code annoncé arrête le déjà-lu à son début : les puces
+                // d'après restent à lire.
                 let first_word = block
                     .sentences
                     .iter()
                     .flat_map(|s| &s.words)
                     .map(|w| w.index)
                     .next();
-                let ink = if first_word.is_some_and(|w| w < bound) {
+                let reached = read_block.is_some_and(|read| line.block <= read);
+                let ink = if reached && first_word.is_some_and(|w| w <= bound) {
                     p.past()
                 } else {
                     p.text()
