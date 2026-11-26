@@ -95,6 +95,55 @@ fn with_env_overrides(base: Prefs) -> Prefs {
     with_overrides(base, contrast.as_deref(), motion.as_deref())
 }
 
+/// L'espace de noms du portail (`org.freedesktop.appearance`).
+const APPEARANCE: &str = "org.freedesktop.appearance";
+/// Les clés de GNOME, lues quand le portail ne tranche pas.
+const GNOME_A11Y: &str = "org.gnome.desktop.a11y.interface";
+const GNOME_INTERFACE: &str = "org.gnome.desktop.interface";
+
+/// Les quatre valeurs brutes de Linux (voir `from_portal`), tenues à jour
+/// par la veille : chaque `SettingChanged` du portail passe par `record`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PortalRaw {
+    contrast: Option<u32>,
+    reduced_motion: Option<u32>,
+    gnome_high_contrast: Option<bool>,
+    gnome_animations: Option<bool>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl PortalRaw {
+    fn prefs(self) -> Prefs {
+        from_portal(
+            self.contrast,
+            self.reduced_motion,
+            self.gnome_high_contrast,
+            self.gnome_animations,
+        )
+    }
+
+    /// Un réglage a changé (`namespace`, `key`) ; `code` et `flag` sont sa
+    /// valeur lue comme `u32` et comme `bool`, quand elle se lit ainsi.
+    /// Rend vrai si c'est l'une des quatre valeurs suivies.
+    fn record(
+        &mut self,
+        namespace: &str,
+        key: &str,
+        code: Option<u32>,
+        flag: Option<bool>,
+    ) -> bool {
+        match (namespace, key) {
+            (APPEARANCE, "contrast") => self.contrast = code,
+            (APPEARANCE, "reduced-motion") => self.reduced_motion = code,
+            (GNOME_A11Y, "high-contrast") => self.gnome_high_contrast = flag,
+            (GNOME_INTERFACE, "enable-animations") => self.gnome_animations = flag,
+            _ => return false,
+        }
+        true
+    }
+}
+
 /// Les familles essayées quand la police du bureau n'est pas installée.
 const LINUX_UI_FONTS: [&str; 6] = [
     "Cantarell",
@@ -239,11 +288,14 @@ mod platform {
 mod platform {
     use std::sync::{Arc, Mutex, OnceLock};
 
-    use ashpd::desktop::settings::{Contrast, ReducedMotion, Settings};
+    use ashpd::desktop::settings::Settings;
     use futures_lite::StreamExt;
     use gpui::{App, AppContext, SharedString};
 
-    use super::{apply, from_portal, pick_ui_font, with_env_overrides, Prefs, Source};
+    use super::{
+        apply, pick_ui_font, with_env_overrides, PortalRaw, Prefs, Source, APPEARANCE, GNOME_A11Y,
+        GNOME_INTERFACE,
+    };
 
     /// La dernière valeur connue, remplie par la veille ; `Source` la rend
     /// sans attendre D-Bus.
@@ -262,72 +314,41 @@ mod platform {
         }))
     }
 
-    /// Les valeurs brutes lues : le portail, puis GNOME.
-    #[derive(Debug, Clone, Copy, Default)]
-    struct Raw {
-        contrast: Option<u32>,
-        reduced_motion: Option<u32>,
-        gnome_high_contrast: Option<bool>,
-        gnome_animations: Option<bool>,
-    }
-
-    impl Raw {
-        fn prefs(self) -> Prefs {
-            with_env_overrides(from_portal(
-                self.contrast,
-                self.reduced_motion,
-                self.gnome_high_contrast,
-                self.gnome_animations,
-            ))
-        }
-    }
-
-    enum Change {
-        Contrast(Contrast),
-        Motion(ReducedMotion),
-    }
-
-    fn contrast_code(c: Contrast) -> u32 {
-        match c {
-            Contrast::High => 1,
-            Contrast::NoPreference => 0,
-        }
-    }
-
-    fn motion_code(m: ReducedMotion) -> u32 {
-        match m {
-            ReducedMotion::ReducedMotion => 1,
-            ReducedMotion::NoPreference => 0,
-        }
-    }
-
     /// La connexion au portail et la première lecture, sur l'exécuteur
     /// d'arrière-plan. Rend aussi `font-name` de GNOME.
-    async fn connect() -> ashpd::Result<(Settings, Raw, Option<String>)> {
+    async fn connect() -> ashpd::Result<(Settings, PortalRaw, Option<String>)> {
         let settings = Settings::new().await?;
-        let raw = Raw {
-            contrast: settings.contrast().await.ok().map(contrast_code),
-            reduced_motion: settings.reduced_motion().await.ok().map(motion_code),
+        let raw = PortalRaw {
+            contrast: settings.read::<u32>(APPEARANCE, "contrast").await.ok(),
+            reduced_motion: settings
+                .read::<u32>(APPEARANCE, "reduced-motion")
+                .await
+                .ok(),
             gnome_high_contrast: settings
-                .read::<bool>("org.gnome.desktop.a11y.interface", "high-contrast")
+                .read::<bool>(GNOME_A11Y, "high-contrast")
                 .await
                 .ok(),
             gnome_animations: settings
-                .read::<bool>("org.gnome.desktop.interface", "enable-animations")
+                .read::<bool>(GNOME_INTERFACE, "enable-animations")
                 .await
                 .ok(),
         };
         let font_name = settings
-            .read::<String>("org.gnome.desktop.interface", "font-name")
+            .read::<String>(GNOME_INTERFACE, "font-name")
             .await
             .ok();
         Ok((settings, raw, font_name))
     }
 
+    fn prefs(raw: PortalRaw) -> Prefs {
+        with_env_overrides(raw.prefs())
+    }
+
     /// La veille : la première lecture, la police du bureau, puis chaque
-    /// changement, rendu au fil de GPUI par `apply`. Sans bus ni portail :
-    /// les valeurs par défaut (déjà appliquées par `install_platform`), une
-    /// ligne sur la sortie d'erreur, aucune panique.
+    /// changement des quatre valeurs (`SettingChanged`, toutes clés : le
+    /// portail comme les clés de GNOME), rendu au fil de GPUI par `apply`.
+    /// Sans bus ni portail : les valeurs par défaut (déjà appliquées par
+    /// `install_platform`), une ligne sur la sortie d'erreur, aucune panique.
     pub(super) fn watch(cx: &mut App) {
         cx.spawn(async move |cx| {
             let (settings, mut raw, font_name) = match cx.background_spawn(connect()).await {
@@ -339,10 +360,10 @@ mod platform {
                     return;
                 }
             };
-            let prefs = raw.prefs();
-            store(prefs);
+            let first = prefs(raw);
+            store(first);
             cx.update(|cx| {
-                apply(prefs, cx);
+                apply(first, cx);
                 let installed: Vec<SharedString> = cx
                     .text_system()
                     .all_font_names()
@@ -353,32 +374,26 @@ mod platform {
                     crate::theme::set_ui_font(family, cx);
                 }
             });
-            // Les flux empruntent `settings` : ils vivent dans cette tâche.
+            // Le flux emprunte `settings` : il vit dans cette tâche.
             // L'attente des signaux D-Bus ne bloque pas le fil de GPUI.
-            let subscribed = async {
-                let contrast = settings.receive_contrast_changed().await?;
-                let motion = settings.receive_reduced_motion_changed().await?;
-                ashpd::Result::Ok((contrast, motion))
-            };
-            let (contrast, motion) = match subscribed.await {
-                Ok(streams) => streams,
+            let changes = match settings.receive_setting_changed().await {
+                Ok(changes) => changes,
                 Err(err) => {
                     eprintln!("dysflow: changements du portail non suivis ({err})");
                     return;
                 }
             };
-            let changes = contrast
-                .map(Change::Contrast)
-                .or(motion.map(Change::Motion));
             futures_lite::pin!(changes);
-            while let Some(change) = changes.next().await {
-                match change {
-                    Change::Contrast(c) => raw.contrast = Some(contrast_code(c)),
-                    Change::Motion(m) => raw.reduced_motion = Some(motion_code(m)),
+            while let Some(setting) = changes.next().await {
+                let value = setting.value();
+                let code = u32::try_from(value).ok();
+                let flag = bool::try_from(value).ok();
+                if !raw.record(setting.namespace(), setting.key(), code, flag) {
+                    continue;
                 }
-                let prefs = raw.prefs();
-                store(prefs);
-                cx.update(|cx| apply(prefs, cx));
+                let now = prefs(raw);
+                store(now);
+                cx.update(|cx| apply(now, cx));
             }
         })
         .detach();
@@ -432,6 +447,37 @@ mod tests {
             from_portal(Some(0), Some(0), None, Some(false)).reduce_motion,
             "le portail dit 0 : GNOME décide"
         );
+    }
+
+    #[test]
+    fn portal_changes_reach_every_value() {
+        // Démarrage sous GNOME avec le contraste élevé : le portail dit 1,
+        // GNOME dit vrai. L'utilisateur le retire : les deux changent.
+        let mut raw = PortalRaw {
+            contrast: Some(1),
+            reduced_motion: Some(0),
+            gnome_high_contrast: Some(true),
+            gnome_animations: Some(true),
+        };
+        assert!(raw.prefs().increase_contrast);
+        assert!(raw.record(APPEARANCE, "contrast", Some(0), None));
+        assert!(raw.record(GNOME_A11Y, "high-contrast", None, Some(false)));
+        assert!(!raw.prefs().increase_contrast);
+
+        // Un bureau dont le portail n'a pas ces clés : GNOME seul est suivi.
+        let mut raw = PortalRaw::default();
+        assert!(raw.record(GNOME_INTERFACE, "enable-animations", None, Some(false)));
+        assert!(raw.prefs().reduce_motion);
+        assert!(raw.record(GNOME_INTERFACE, "enable-animations", None, Some(true)));
+        assert!(!raw.prefs().reduce_motion);
+        assert!(raw.record(APPEARANCE, "reduced-motion", Some(1), None));
+        assert!(raw.prefs().reduce_motion);
+
+        // Les autres réglages ne comptent pas.
+        let before = raw;
+        assert!(!raw.record(APPEARANCE, "color-scheme", Some(1), None));
+        assert!(!raw.record(GNOME_INTERFACE, "font-name", None, None));
+        assert_eq!(raw, before);
     }
 
     #[test]
