@@ -586,3 +586,102 @@ fn punctuation_keys_follow_the_layout() {
     };
     assert_eq!(inputs::command_modifier(), expected);
 }
+
+/// La plus petite fenêtre (420 × 260) et un titre très long : les boutons
+/// de l'en-tête perdent leurs intitulés, le titre se coupe, aucun ne sort
+/// de la fenêtre.
+#[gpui::test]
+fn narrow_header_keeps_every_button_inside(cx: &mut TestAppContext) {
+    let session = session();
+    open_text(
+        &session,
+        "# Un titre de document vraiment très long, bien plus long que l'en-tête \
+         d'une petite fenêtre ne pourra jamais le montrer en entier\n\nUne phrase. Une autre.",
+    );
+    let (main, cx) = window(cx, &session, None);
+    cx.simulate_resize(size(px(420.0), px(260.0)));
+    cx.run_until_parked();
+    tick(cx);
+    let inside = gpui::Bounds::new(point(px(0.0), px(0.0)), size(px(420.0), px(260.0)));
+    let title = cx.debug_bounds("breadcrumb").expect("le fil d'Ariane");
+    let paste = cx.debug_bounds("paste").expect("Coller");
+    assert!(
+        title.right() <= paste.left(),
+        "le titre se coupe avant les boutons : {title:?}, {paste:?}"
+    );
+    every_header_button_inside(cx, inside);
+    // La recherche ouverte serre son champ, pas les boutons.
+    cx.simulate_keystrokes("/");
+    tick(cx);
+    assert!(main.read_with(cx, |m, _| m.search_visible()));
+    assert!(
+        cx.debug_bounds("search-close").is_some(),
+        "la recherche est affichée"
+    );
+    every_header_button_inside(cx, inside);
+}
+
+fn every_header_button_inside(cx: &mut VisualTestContext, inside: gpui::Bounds<gpui::Pixels>) {
+    for selector in [
+        "paste",
+        "header-contents",
+        "header-search",
+        "header-edit",
+        "open",
+        "help",
+        "settings",
+    ] {
+        let b = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} est affiché"));
+        assert!(
+            b.left() >= inside.left()
+                && b.right() <= inside.right()
+                && b.top() >= inside.top()
+                && b.bottom() <= inside.bottom(),
+            "{selector} sort de la fenêtre : {b:?}"
+        );
+        assert!(
+            b.size.width <= px(32.0),
+            "{selector} garde son intitulé : {b:?}"
+        );
+    }
+}
+
+/// Le titre de l'en-tête est le fil d'Ariane de la section lue.
+#[gpui::test]
+fn header_shows_the_breadcrumb(cx: &mut TestAppContext) {
+    let session = session();
+    open_text(
+        &session,
+        "# Premier\n\nUne phrase. Deux phrases.\n\n## Sous-partie\n\nTrois.\n\n# Second\n\nQuatre. Cinq.",
+    );
+    let doc = session.document();
+    let sub = doc
+        .sections
+        .iter()
+        .find(|s| s.title == "Sous-partie")
+        .expect("la sous-partie");
+    session.send(Request::Command(Command::SeekTo(
+        sub.first_sentence.expect("une phrase"),
+    )));
+    let id = sub.id;
+    wait_for(&session, "la sous-partie", |s| s.section == Some(id));
+    let (main, cx) = window(cx, &session, None);
+    tick(cx);
+    main.read_with(cx, |m, _| {
+        assert_eq!(m.breadcrumb(), "Premier ▸ Sous-partie")
+    });
+}
+
+/// Sans document : la marque et une ligne, comme le lecteur vide du Mac ;
+/// ni titre ni boutons.
+#[gpui::test]
+fn empty_reader_is_the_mark_and_one_line(cx: &mut TestAppContext) {
+    let session = session();
+    let (_main, cx) = window(cx, &session, None);
+    tick(cx);
+    assert!(cx.debug_bounds("invitation").is_some());
+    assert!(cx.debug_bounds("invitation-open").is_none());
+    assert!(cx.debug_bounds("invitation-paste").is_none());
+}

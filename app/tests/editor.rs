@@ -609,7 +609,7 @@ fn editing_from_the_settings_resets_the_gear(cx: &mut TestAppContext) {
     tick(cx);
     assert_eq!(panel(&main, cx), Some(Panel::Settings));
     let gear = |main: &Entity<MainWindow>, cx: &mut VisualTestContext| {
-        main.read_with(cx, |m, cx| m.bar().read(cx).settings_open())
+        main.read_with(cx, |m, _| m.gear_selected())
     };
     assert!(gear(&main, cx));
     let edit = cx.debug_bounds("header-edit").expect("le bouton Modifier");

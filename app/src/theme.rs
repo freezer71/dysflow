@@ -666,6 +666,9 @@ fn apply(cx: &mut App) {
         theme.colors = component_colors(p);
         theme.radius = px(10.);
         theme.radius_lg = px(16.);
+        // Les coins du cadre sous Linux, décoré par le client
+        // (`window_border`, posé par `Root`) ; sans effet ailleurs.
+        theme.window_radius = px(crate::frame::PANEL_RADIUS);
         theme.font_size = px(13.);
         theme.font_family = font;
     });

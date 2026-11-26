@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <!-- Le liseré vide autour du réseau : le trait de la tête s'y efface. -->
+    <mask id="halo" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+      <rect width="64" height="64" fill="white"/>
+      <path d="M 30 27 L 22.5 21 M 30 27 L 23.5 33.5 M 30 27 L 36 18.5 M 30 27 L 33 35 M 30 27 L 52 21.5" fill="none" stroke="black" stroke-width="4.7" stroke-linecap="round"/>
+      <g fill="black">
+        <circle cx="30" cy="27" r="5.4"/>
+        <circle cx="22.5" cy="21" r="3.6"/>
+        <circle cx="23.5" cy="33.5" r="3.4"/>
+        <circle cx="36" cy="18.5" r="3.6"/>
+        <circle cx="33" cy="35" r="3.3"/>
+        <circle cx="52" cy="21.5" r="3.7"/>
+      </g>
+    </mask>
+  </defs>
+  <path d="M 23 55 C 22 49 17 44 16.5 36 C 15.5 22 24 12.5 34 12.5 C 42 12.5 46 18.5 45.5 26 C 45.3 27.8 44.3 28.8 44.8 30.5 C 46 33 49.5 35 49.8 36.3 C 50 37.3 48 37.8 46.8 38 C 47.8 39 47.8 40 46.6 40.8 C 47.6 41.5 47.4 42.6 46.4 43.3 C 46 44 46.6 45.2 46.6 46 C 46.4 48 43 48.6 40 48.4 C 38.6 50.5 39 53 39.8 55.5" fill="none" stroke="black" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" mask="url(#halo)"/>
+  <path d="M 30 27 L 22.5 21 M 30 27 L 23.5 33.5 M 30 27 L 36 18.5 M 30 27 L 33 35 M 30 27 L 52 21.5" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round"/>
+  <g fill="black">
+    <circle cx="30" cy="27" r="3.8"/>
+    <circle cx="22.5" cy="21" r="2"/>
+    <circle cx="23.5" cy="33.5" r="1.8"/>
+    <circle cx="36" cy="18.5" r="2"/>
+    <circle cx="33" cy="35" r="1.7"/>
+    <circle cx="52" cy="21.5" r="2.1"/>
+  </g>
+</svg>

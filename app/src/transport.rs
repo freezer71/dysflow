@@ -2,13 +2,14 @@
 //! (`ReaderBar`, `MiniPlayerView`, spec des modes d'affichage) :
 //!
 //! ```text
-//! ⏮ (▶) ⏭   0:56 ━━━━━━━━━──────── -2:00   1,1×   ⚙
+//! ⏮ (▶) ⏭   0:56 ━━━━━━━━━──────── -2:00   1,1×
 //! ```
 //!
 //! Le transport à gauche (phrase précédente, lecture/pause en disque
 //! d'accent, seule touche de couleur de la barre, phrase suivante), puis le
 //! temps écoulé, la frise cliquable, le temps restant estimé, la vitesse
-//! (un menu des vitesses usuelles) et l'écrou des réglages. Cibles de 32 px
+//! (un menu des vitesses usuelles) ; l'écrou des réglages est dans
+//! l'en-tête, comme sur le Mac. Cibles de 32 px
 //! au moins, pictogrammes de 16 px, disque de 36 px (pictogramme de 18 px) ;
 //! chiffres à chasse fixe (`tnum` d'Atkinson Hyperlegible). Sans document, tout est désactivé (pas caché).
 //!
@@ -21,13 +22,13 @@ use dysflow::reader::command::Command;
 use dysflow::reader::handle::Request;
 use dysflow::reader::view::Snapshot;
 use gpui::{
-    div, prelude::*, px, Context, Entity, EventEmitter, FocusHandle, FontWeight, IntoElement,
-    SharedString, Subscription, Window,
+    div, prelude::*, px, Context, Entity, FocusHandle, FontWeight, IntoElement, SharedString,
+    Subscription, Window,
 };
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
-use gpui_component::{Disableable, Selectable, Sizable};
+use gpui_component::{Disableable, Sizable};
 use gpui_kit_assets::IconName;
 
 use crate::session::Session;
@@ -96,13 +97,6 @@ pub fn sentence_at(fraction: f32, sentence_count: usize) -> Option<usize> {
     Some(((f * sentence_count as f32) as usize).min(sentence_count - 1))
 }
 
-/// Ce que la barre demande à la fenêtre.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BarEvent {
-    /// L'écrou : ouvrir (ou fermer) les réglages.
-    Settings,
-}
-
 pub struct ReaderBar {
     session: Arc<Session>,
     /// Où rendre le focus après un geste sur la frise ou le menu.
@@ -113,12 +107,8 @@ pub struct ReaderBar {
     /// Vrai pendant qu'on fait glisser la frise : la lecture ne la ramène
     /// pas en arrière.
     scrubbing: bool,
-    /// Les réglages sont ouverts : l'écrou est marqué.
-    settings_open: bool,
     _timeline: Subscription,
 }
-
-impl EventEmitter<BarEvent> for ReaderBar {}
 
 impl ReaderBar {
     pub fn new(
@@ -149,7 +139,6 @@ impl ReaderBar {
             sentence_count: 0,
             timeline,
             scrubbing: false,
-            settings_open: false,
             _timeline: subscription,
         }
     }
@@ -173,19 +162,6 @@ impl ReaderBar {
         self.snapshot = snapshot.clone();
         self.sentence_count = sentence_count;
         cx.notify();
-    }
-
-    /// L'écrou montre les réglages ouverts.
-    pub fn settings_open(&self) -> bool {
-        self.settings_open
-    }
-
-    /// Marque l'écrou quand les réglages sont ouverts.
-    pub fn set_settings_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if self.settings_open != open {
-            self.settings_open = open;
-            cx.notify();
-        }
     }
 
     fn send(&self, command: Command) {
@@ -318,22 +294,6 @@ impl Render for ReaderBar {
         );
         let play = self.play_button(cx);
         let speed = self.speed_menu();
-        let settings = div().debug_selector(|| "settings".to_string()).child(
-            Button::new("settings")
-                .ghost()
-                .icon(IconName::Settings)
-                .with_size(px(16.0))
-                .size(px(TARGET))
-                .rounded(px(10.0))
-                .tab_stop(false)
-                .selected(self.settings_open)
-                .tooltip(format!(
-                    "{} ({})",
-                    dysflow::tr!("Settings", "Réglages"),
-                    crate::inputs::command_label(",")
-                ))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(BarEvent::Settings))),
-        );
         div()
             .flex()
             .items_center()
@@ -366,7 +326,6 @@ impl Render for ReaderBar {
             )
             .child(figures(remaining(s.elapsed, s.total)))
             .child(speed)
-            .child(settings)
     }
 }
 

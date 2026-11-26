@@ -1,6 +1,6 @@
-//! La fenêtre principale : l'en-tête, la barre de recherche, le sommaire,
-//! la vue de lecture (ou, à sa place, l'éditeur du texte), les réglages à
-//! droite, la barre de lecture, la barre d'état et l'aide.
+//! La fenêtre principale : l'en-tête (et la recherche, qui s'y ouvre), le
+//! sommaire, la vue de lecture (ou, à sa place, l'éditeur du texte), les
+//! réglages à droite, la barre de lecture, les lignes d'état et l'aide.
 //!
 //! Le focus est d'ordinaire sur la fenêtre (la vue de lecture) : les touches
 //! y arrivent et passent par `keymap::action`. Le champ de recherche, quand
@@ -11,7 +11,7 @@
 //! champ de recherche (Entrée y va à la ligne) ; Échap y valide. Ouvrir un
 //! fichier ou lire le presse-papiers attend le lecteur sur l'exécuteur d'arrière-plan
 //! de GPUI, jamais sur le fil de l'interface ; le résultat revient par
-//! `update`, et une erreur reste dans la barre d'état jusqu'à la prochaine
+//! `update`, et une erreur reste dans les lignes d'état jusqu'à la prochaine
 //! ouverture réussie. Les réglages, quand ils ont le focus, gardent leurs
 //! touches (Espace y presse un bouton) ; Échap les ferme, ⌘, aussi.
 //!
@@ -29,31 +29,32 @@ use dysflow::reader::command::Command;
 use dysflow::reader::handle::Request;
 use dysflow::reader::view::Snapshot;
 use gpui::{
-    div, prelude::*, px, App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
-    FontWeight, IntoElement, KeyDownEvent, MouseButton, SharedString, Task, Window,
+    div, prelude::*, px, App, ClipboardItem, Context, Decorations, Entity, ExternalPaths,
+    FocusHandle, FontWeight, IntoElement, KeyDownEvent, MouseButton, SharedString, Task, Window,
     WindowAppearance,
 };
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::{Disableable, Selectable, Sizable};
+use gpui_component::Sizable;
 use gpui_kit_assets::IconName;
 
 use crate::contents::{ContentsEvent, ContentsPanel};
 use crate::editor::{ask_draft, play_if_paused, EditorEvent, Outcome, TextEditor};
+use crate::frame::{self, BOTTOM_PAD, HEADER_TOP, PANEL_PAD, PANEL_RADIUS, STACK_GAP};
 use crate::help;
 use crate::inputs::{self, command_modifier, key_press, open_path, paste_with, prompt_options};
 use crate::keymap::{action, Action, Modifier};
+use crate::kit::{self, BarButton};
 use crate::reading::ReadingView;
 use crate::search::{SearchBar, SearchEvent};
 use crate::session::{Reply, Session};
 use crate::settings::{SettingsEvent, SettingsPage};
-use crate::startup::{first_launch, retry_label, VoiceStatus};
+use crate::startup::{first_launch, model_line, retry_label, VoiceStatus};
 use crate::theme;
-use crate::transport::{BarEvent, ReaderBar};
+use crate::transport::ReaderBar;
 
 /// Le temps qu'un message passager (« Phrase copiée ») reste affiché.
 const MESSAGE: Duration = Duration::from_secs(3);
 
-/// Ce que dit la barre d'état, dans l'ordre de ce qui compte : l'erreur de
+/// Ce que disent les lignes d'état, dans l'ordre de ce qui compte : l'erreur de
 /// la dernière ouverture ou du dernier collage (le refus d'`OpenFile` revient
 /// par sa réponse, pas par l'instantané), la voix qui s'installe ou ne va
 /// pas (`startup::VoiceStatus`), le message du lecteur, puis l'avis à lire.
@@ -100,7 +101,7 @@ pub struct MainWindow {
     contents: Entity<ContentsPanel>,
     editor: Entity<TextEditor>,
     settings: Entity<SettingsPage>,
-    /// La barre de recherche est ouverte.
+    /// La recherche est ouverte dans l'en-tête.
     searching: bool,
     /// Le presse-papiers lu par ⌘V : celui du système, sauf dans les essais.
     clipboard: Clipboard,
@@ -114,6 +115,8 @@ pub struct MainWindow {
     /// Un message passager : « Phrase copiée ».
     message: Option<SharedString>,
     title: String,
+    /// Le titre de l'en-tête : la section lue et ses parents.
+    breadcrumb: String,
     /// La lecture reprend le focus au prochain passage (l'éditeur fermé
     /// sans fenêtre à portée).
     refocus: bool,
@@ -125,7 +128,6 @@ pub struct MainWindow {
     _contents: gpui::Subscription,
     _editor: gpui::Subscription,
     _settings: gpui::Subscription,
-    _bar: gpui::Subscription,
     _appearance: gpui::Subscription,
     _activation: gpui::Subscription,
     /// La question au lecteur qui ouvre l'éditeur.
@@ -180,9 +182,6 @@ impl MainWindow {
                     SettingsEvent::Close => this.close_settings(window, cx),
                 },
             );
-        let bar_events = cx.subscribe_in(&bar, window, |this, _, event, window, cx| match event {
-            BarEvent::Settings => this.toggle_settings(window, cx),
-        });
         // Le thème : posé au démarrage (`theme::install`), sinon ici ; puis
         // l'apparence du système, et chacun de ses changements.
         crate::theme::ensure(cx);
@@ -258,6 +257,7 @@ impl MainWindow {
             opening: None,
             message: None,
             title: String::new(),
+            breadcrumb: String::new(),
             refocus: false,
             renders: 0,
             _opening: Task::ready(()),
@@ -267,7 +267,6 @@ impl MainWindow {
             _contents: contents_events,
             _editor: editor_events,
             _settings: settings_events,
-            _bar: bar_events,
             _appearance: appearance,
             _activation: activation,
             _editing: Task::ready(()),
@@ -314,7 +313,7 @@ impl MainWindow {
         self.panel == Some(Panel::Edit)
     }
 
-    /// La barre de recherche est ouverte.
+    /// La recherche est ouverte dans l'en-tête.
     pub fn search_visible(&self) -> bool {
         self.searching
     }
@@ -338,6 +337,17 @@ impl MainWindow {
     /// La barre de lecture.
     pub fn bar(&self) -> &Entity<ReaderBar> {
         &self.bar
+    }
+
+    /// L'écrou de l'en-tête est choisi : les réglages sont ouverts.
+    pub fn gear_selected(&self) -> bool {
+        self.panel == Some(Panel::Settings)
+    }
+
+    /// Le fil d'Ariane de l'en-tête (`frame::breadcrumb`) : vide sans
+    /// document, l'en-tête dit alors « Dysflow ».
+    pub fn breadcrumb(&self) -> &str {
+        &self.breadcrumb
     }
 
     /// `e` a demandé le texte au lecteur ; sa réponse n'est pas arrivée.
@@ -366,7 +376,7 @@ impl MainWindow {
         crate::desktop::refresh(cx);
     }
 
-    /// ⌘, ou l'écrou : les réglages s'ouvrent à droite de la lecture, avec
+    /// ⌘, ou l'écrou de l'en-tête : les réglages s'ouvrent à droite de la lecture, avec
     /// le clavier ; leurs valeurs se lisent sans bloquer.
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing() {
@@ -380,8 +390,6 @@ impl MainWindow {
             page.load(cx);
             page.focus(window, cx);
         });
-        self.bar
-            .update(cx, |bar, cx| bar.set_settings_open(true, cx));
         cx.notify();
     }
 
@@ -389,8 +397,6 @@ impl MainWindow {
     pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.panel == Some(Panel::Settings) {
             self.panel = None;
-            self.bar
-                .update(cx, |bar, cx| bar.set_settings_open(false, cx));
             cx.notify();
         }
         self.focus.focus(window, cx);
@@ -471,14 +477,14 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// L'installation de la voix a échoué : la barre d'état offre
+    /// L'installation de la voix a échoué : les lignes d'état offrent
     /// « Réessayer ».
     pub fn can_retry_voice(&self) -> bool {
         self.voice_status(&self.session.snapshot())
             .is_some_and(|v| v.can_retry())
     }
 
-    /// Le focus du bouton « Réessayer » de la barre d'état.
+    /// Le focus du bouton « Réessayer » des lignes d'état.
     pub fn retry_focus(&self) -> &FocusHandle {
         &self.retry_focus
     }
@@ -487,26 +493,26 @@ impl MainWindow {
         VoiceStatus::current(snapshot, self.voice_setup.as_deref())
     }
 
-    /// La ligne de la barre d'état : le message passager, sinon ce qui
+    /// Tout ce que disent les lignes d'état, en une ligne : le message passager, sinon ce qui
     /// s'ouvre, sinon `status_text` (avec le refus de l'installation de la
     /// voix).
     pub fn status_line_for(&self, snapshot: &Snapshot) -> String {
-        self.status_line_with(snapshot, |v| v.text())
+        self.status_line_with(snapshot, |v| Some(v.text()))
     }
 
-    /// `status_line_for`, la voix dite par `voice` (la barre ôte
-    /// « Réessayer », qu'elle montre en bouton).
+    /// `status_line_for`, la voix dite par `voice` ; `None` la tait (les
+    /// lignes d'état la disent sur sa propre ligne).
     fn status_line_with(
         &self,
         snapshot: &Snapshot,
-        voice: impl Fn(&VoiceStatus) -> String,
+        voice: impl Fn(&VoiceStatus) -> Option<String>,
     ) -> String {
         if let Some(message) = &self.message {
             return message.to_string();
         }
         let status = compose(
             self.error.as_deref(),
-            self.voice_status(snapshot).map(|v| voice(&v)),
+            self.voice_status(snapshot).and_then(|v| voice(&v)),
             snapshot,
         );
         match &self.opening {
@@ -684,10 +690,6 @@ impl MainWindow {
         if !self.reading.read(cx).snapshot().has_document {
             return;
         }
-        if self.panel == Some(Panel::Settings) {
-            self.bar
-                .update(cx, |bar, cx| bar.set_settings_open(false, cx));
-        }
         self.panel = Some(Panel::Contents);
         let reading = self.reading.clone();
         self.sync(&reading, window, cx);
@@ -743,12 +745,8 @@ impl MainWindow {
                     }
                     return;
                 };
-                if this.panel == Some(Panel::Settings) {
-                    // L'éditeur prend la place des réglages : l'écrou de la
-                    // barre ne les montre plus ouverts (comme `toggle_contents`).
-                    this.bar
-                        .update(cx, |bar, cx| bar.set_settings_open(false, cx));
-                }
+                // L'éditeur prend la place des réglages : l'écrou de
+                // l'en-tête ne les montre plus ouverts.
                 this.panel = Some(Panel::Edit);
                 this.editor
                     .update(cx, |e, cx| e.begin(draft, resume, font, window, cx));
@@ -935,16 +933,24 @@ impl MainWindow {
         self.perform(found, window, cx);
     }
 
-    /// Le nouvel état publié : la barre, le titre de la fenêtre.
+    /// Le nouvel état publié : la barre, le titre de la fenêtre et le fil
+    /// d'Ariane de l'en-tête.
     fn sync(&mut self, reading: &Entity<ReadingView>, window: &mut Window, cx: &mut Context<Self>) {
-        let (snapshot, count, title) = {
+        let (snapshot, count, title, breadcrumb) = {
             let r = reading.read(cx);
+            let breadcrumb = if r.snapshot().has_document {
+                frame::breadcrumb(r.document(), r.snapshot().section)
+            } else {
+                String::new()
+            };
             (
                 r.snapshot().clone(),
                 r.document().sentence_count,
                 r.document().title.clone(),
+                breadcrumb,
             )
         };
+        self.breadcrumb = breadcrumb;
         self.bar
             .update(cx, |bar, cx| bar.receive(&snapshot, count, window, cx));
         self.search.update(cx, |s, cx| s.receive(&snapshot, cx));
@@ -982,156 +988,233 @@ impl MainWindow {
         cx.notify();
     }
 
-    fn header(&self, has_document: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// L'en-tête (`ReaderView.swift:96-200`) : la marque, le fil d'Ariane, la
+    /// recherche quand elle est ouverte, les quatre boutons titrés (Coller,
+    /// Sommaire, Rechercher, Modifier), puis Ouvrir, Aide et Réglages en
+    /// icônes seules. Le `TitleBar` de gpui-component tient le déplacement
+    /// de la fenêtre ; sous Windows et Linux, il dessine aussi Réduire,
+    /// Agrandir et Fermer. Trop étroit (`frame::header_compact`), les boutons
+    /// perdent leurs intitulés et le titre se coupe.
+    fn header(
+        &self,
+        has_document: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = theme::colors(cx);
-        let title = if has_document && !self.title.is_empty() {
-            self.title.clone()
-        } else {
+        let mac = cfg!(target_os = "macos");
+        let caption = caption_buttons(window);
+        let paddings = gpui_component::window_paddings(window);
+        let width = f32::from(window.viewport_size().width - paddings.left - paddings.right);
+        let compact = frame::header_compact(frame::header_width(width, caption), self.searching);
+        // Les boutons du système prennent 102 de plus : étroit, la marque
+        // part et les groupes se serrent, pour que rien ne sorte.
+        let tight = compact && caption;
+        let title = if self.breadcrumb.is_empty() {
             "Dysflow".to_string()
+        } else {
+            self.breadcrumb.clone()
         };
-        let button = |id: &'static str, icon: IconName, label: &'static str, tip: String| {
-            Button::new(id)
-                .ghost()
+        let titled = |id: &'static str,
+                      icon: IconName,
+                      label: &'static str,
+                      selected: bool,
+                      tip: String,
+                      cx: &App| {
+            kit::bar_button(id, selected, cx)
                 .icon(icon)
-                .label(label)
-                .with_size(gpui_component::Size::Medium)
-                .h(px(32.0))
-                .rounded(px(10.0))
-                .tab_stop(false)
+                .when(!compact, |b| b.label(label))
+                // L'intitulé reste dit, même caché.
+                .accessibility_label(label)
                 .tooltip(tip)
         };
-        div()
+        let iconic = |id: &'static str, icon: IconName, selected: bool, tip: String, cx: &App| {
+            kit::bar_button(id, selected, cx).icon(icon).tooltip(tip)
+        };
+        let paste = titled(
+            "paste",
+            IconName::ClipboardPaste,
+            dysflow::tr!("Paste", "Coller"),
+            false,
+            format!(
+                "{} ({})",
+                dysflow::tr!("Read the clipboard", "Lire le presse-papiers"),
+                inputs::command_label("v")
+            ),
+            cx,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.paste(cx)));
+        let contents = titled(
+            "header-contents",
+            IconName::List,
+            dysflow::tr!("Contents", "Sommaire"),
+            self.panel == Some(Panel::Contents),
+            format!("{} (t)", dysflow::tr!("Contents", "Sommaire")),
+            cx,
+        )
+        .enabled(has_document)
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_contents(window, cx)));
+        let search = titled(
+            "header-search",
+            IconName::Search,
+            dysflow::tr!("Search", "Rechercher"),
+            self.searching,
+            format!(
+                "{} (/ {} {})",
+                dysflow::tr!("Search", "Rechercher"),
+                dysflow::tr!("or", "ou"),
+                inputs::command_label("f")
+            ),
+            cx,
+        )
+        .enabled(has_document)
+        .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx)));
+        let edit = titled(
+            "header-edit",
+            IconName::Pencil,
+            dysflow::tr!("Edit", "Modifier"),
+            self.editing(),
+            format!("{} (e)", dysflow::tr!("Edit the text", "Modifier le texte")),
+            cx,
+        )
+        .enabled(has_document)
+        .on_click(cx.listener(|this, _, window, cx| {
+            if this.editing() {
+                this.finish_editing(true, window, cx);
+            } else {
+                this.begin_editing(window, cx);
+            }
+        }));
+        let open = iconic(
+            "open",
+            IconName::FolderOpen,
+            false,
+            format!(
+                "{} ({})",
+                dysflow::tr!("Open a file", "Ouvrir un fichier"),
+                inputs::command_label("o")
+            ),
+            cx,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx)));
+        let help = iconic(
+            "help",
+            IconName::CircleQuestionMark,
+            self.help,
+            dysflow::tr!("Shortcuts (?)", "Raccourcis (?)").to_string(),
+            cx,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.help = !this.help;
+            cx.notify();
+        }));
+        let settings = iconic(
+            "settings",
+            IconName::Settings,
+            self.gear_selected(),
+            format!(
+                "{} ({})",
+                dysflow::tr!("Settings", "Réglages"),
+                inputs::command_label(",")
+            ),
+            cx,
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)));
+        let group_gap = if tight { 0.0 } else { 4.0 };
+        // Hors du flux : la rangée du `TitleBar` (qui ne rétrécit pas) prend
+        // ainsi la largeur de la fenêtre, et non celle du titre entier ; le
+        // titre peut se couper.
+        let row = div()
+            .absolute()
+            .inset_0()
             .flex()
-            .flex_none()
             .items_center()
-            .gap(px(6.0))
-            .h(px(48.0))
-            .px(px(16.0))
-            .border_b_1()
-            .border_color(p.border())
+            .gap(px(group_gap))
+            .overflow_hidden()
             .text_size(px(13.0))
             .text_color(p.chrome())
+            .when(!tight, |row| {
+                row.child(
+                    gpui::svg()
+                        .path("icons/dysflow-mark-small.svg")
+                        .flex_none()
+                        .size(px(16.0))
+                        .mr(px(4.0))
+                        .text_color(p.past()),
+                )
+            })
             .child(
+                // Le titre prend la place qui reste (l'espace souple, au
+                // moins 8) : il se coupe avant que le champ de recherche ou
+                // les boutons ne perdent la leur. GPUI ne coupe qu'en fin de
+                // ligne.
                 div()
+                    .debug_selector(|| "breadcrumb".to_string())
                     .flex_1()
                     .min_w(px(0.0))
+                    .mr(px(8.0))
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .text_size(px(14.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text())
                     .child(title),
             )
-            .child(
-                button(
-                    "open",
-                    IconName::FolderOpen,
-                    dysflow::tr!("Open", "Ouvrir"),
-                    format!(
-                        "{} ({})",
-                        dysflow::tr!("Open a file", "Ouvrir un fichier"),
-                        inputs::command_label("o")
-                    ),
+            .when(self.searching, |row| {
+                row.child(
+                    div()
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .child(self.search.clone()),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx))),
-            )
+            })
             .child(
-                button(
-                    "paste",
-                    IconName::ClipboardPaste,
-                    dysflow::tr!("Paste", "Coller"),
-                    format!(
-                        "{} ({})",
-                        dysflow::tr!("Read the clipboard", "Lire le presse-papiers"),
-                        inputs::command_label("v")
-                    ),
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.paste(cx))),
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(selector("paste", paste))
+                    .child(selector("header-contents", contents))
+                    .child(selector("header-search", search))
+                    .child(selector("header-edit", edit)),
             )
             .child(
                 div()
-                    .debug_selector(|| "header-contents".to_string())
-                    .child(
-                        Button::new("header-contents")
-                            .ghost()
-                            .icon(IconName::TableOfContents)
-                            .label(dysflow::tr!("Contents", "Sommaire"))
-                            .with_size(gpui_component::Size::Medium)
-                            .h(px(32.0))
-                            .rounded(px(10.0))
-                            .tab_stop(false)
-                            .selected(self.panel == Some(Panel::Contents))
-                            .disabled(!has_document)
-                            .tooltip(format!("{} (t)", dysflow::tr!("Contents", "Sommaire")))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_contents(window, cx)),
-                            ),
-                    ),
-            )
-            .child(
-                div().debug_selector(|| "header-search".to_string()).child(
-                    Button::new("header-search")
-                        .ghost()
-                        .icon(IconName::Search)
-                        .label(dysflow::tr!("Search", "Rechercher"))
-                        .with_size(gpui_component::Size::Medium)
-                        .h(px(32.0))
-                        .rounded(px(10.0))
-                        .tab_stop(false)
-                        .selected(self.searching)
-                        .disabled(!has_document)
-                        .tooltip(format!(
-                            "{} (/ {} {})",
-                            dysflow::tr!("Search", "Rechercher"),
-                            dysflow::tr!("or", "ou"),
-                            inputs::command_label("f")
-                        ))
-                        .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx))),
-                ),
-            )
-            .child(
-                div().debug_selector(|| "header-edit".to_string()).child(
-                    Button::new("header-edit")
-                        .ghost()
-                        .icon(IconName::Pencil)
-                        .with_size(px(16.0))
-                        .size(px(32.0))
-                        .rounded(px(10.0))
-                        .tab_stop(false)
-                        .selected(self.editing())
-                        .disabled(!has_document)
-                        .tooltip(format!(
-                            "{} (e)",
-                            dysflow::tr!("Edit the text", "Modifier le texte")
-                        ))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if this.editing() {
-                                this.finish_editing(true, window, cx);
-                            } else {
-                                this.begin_editing(window, cx);
-                            }
-                        })),
-                ),
-            )
-            .child(
-                Button::new("help")
-                    .ghost()
-                    .icon(IconName::CircleQuestionMark)
-                    .with_size(px(16.0))
-                    .size(px(32.0))
-                    .rounded(px(10.0))
-                    .tab_stop(false)
-                    .selected(self.help)
-                    .tooltip(dysflow::tr!("Shortcuts (?)", "Raccourcis (?)"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.help = !this.help;
-                        cx.notify();
-                    })),
-            )
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(selector("open", open))
+                    .child(selector("help", help))
+                    .child(selector("settings", settings)),
+            );
+        gpui_component::TitleBar::new()
+            .h(px(HEADER_TOP + kit::TARGET + STACK_GAP))
+            .pt(px(HEADER_TOP))
+            .pb(px(STACK_GAP))
+            .bg(p.background())
+            .border_b_0()
+            .map(|bar| {
+                if mac {
+                    // La marge gauche de 80 laisse la place aux feux ; les
+                    // coins suivent le cadre arrondi, au filet près.
+                    bar.pr(px(PANEL_PAD))
+                        .rounded_tl(px(PANEL_RADIUS - 1.0))
+                        .rounded_tr(px(PANEL_RADIUS - 1.0))
+                } else {
+                    // Les boutons du système, quand ils y sont, touchent le
+                    // bord.
+                    bar.pl(px(PANEL_PAD))
+                        .pr(px(if caption { 0.0 } else { PANEL_PAD }))
+                }
+            })
+            .child(row)
     }
 
-    /// Sans document : l'invitation, comme le lecteur vide de l'app Mac.
+    /// Sans document : la marque, puis une ligne, comme le lecteur vide de
+    /// l'app Mac (`ReaderView.swift:76-91`).
     fn invitation(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::colors(cx);
         div()
@@ -1142,127 +1225,142 @@ impl MainWindow {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(14.0))
+            .gap(px(10.0))
             .child(
-                div()
-                    .text_size(px(20.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text())
-                    .child(dysflow::tr!("Nothing to read", "Rien à lire")),
+                gpui::svg()
+                    .path("icons/dysflow-mark.svg")
+                    .size(px(28.0))
+                    .text_color(p.past()),
             )
             .child(
                 div()
-                    .text_size(px(14.0))
-                    .text_color(p.muted())
+                    .text_size(px(13.0))
+                    .text_color(p.chrome())
                     .child(dysflow::tr!(
                         en = "Paste some text ({}) or drop in a file",
                         fr = "Colle un texte ({}) ou dépose un fichier",
                         inputs::command_label("v")
                     )),
             )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.0))
-                    .child(
-                        Button::new("invitation-open")
-                            .outline()
-                            .icon(IconName::FolderOpen)
-                            .label(dysflow::tr!("Open a file", "Ouvrir un fichier"))
-                            .tab_stop(false)
-                            .on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx))),
-                    )
-                    .child(
-                        Button::new("invitation-paste")
-                            .outline()
-                            .icon(IconName::ClipboardPaste)
-                            .label(dysflow::tr!("Paste", "Coller"))
-                            .tab_stop(false)
-                            .on_click(cx.listener(|this, _, _, cx| this.paste(cx))),
-                    ),
-            )
     }
 
-    fn status_bar(
+    /// Les lignes d'état sous la barre (`ReaderView.swift:31-42`) : le
+    /// message (sa hauteur toujours réservée), le modèle qui lit, puis la
+    /// voix quand elle n'est pas prête.
+    fn status_lines(
         &self,
         snapshot: &Snapshot,
         p: &theme::Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let voice = self
-            .voice_status(snapshot)
-            .filter(|_| self.message.is_none());
-        let retry = voice.as_ref().is_some_and(|v| v.can_retry());
-        let progress = voice.as_ref().and_then(|v| v.fraction());
-        let line = self.status_line_with(snapshot, |v| v.message());
-        let failing = (self.error.is_some() || retry) && self.message.is_none();
+        let line = self.status_line_with(snapshot, |_| None);
+        let failing = self.error.is_some() && self.message.is_none();
+        let (model, fallback) = model_line(snapshot);
+        let voice = self.voice_status(snapshot);
+        let one_line = || {
+            div()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+        };
         div()
             .flex()
             .flex_none()
-            .items_center()
-            .gap(px(6.0))
-            .h(px(28.0))
-            .px(px(16.0))
-            .text_size(px(12.0))
-            .text_color(if failing { p.error() } else { p.muted() })
-            .when(failing, |this| {
-                this.child(
-                    gpui_component::Icon::new(IconName::TriangleAlert)
-                        .with_size(px(14.0))
-                        .text_color(p.error()),
-                )
-            })
-            .when_some(progress, |this, fraction| {
-                // L'avancement de l'installation, comme la jauge de l'app
-                // Mac : une piste au filet, remplie à l'accent.
-                this.child(
-                    div()
-                        .debug_selector(|| "voice-progress".to_string())
-                        .flex_none()
-                        .w(px(80.0))
-                        .h(px(4.0))
-                        .rounded_full()
-                        .bg(p.border())
-                        .child(
-                            div()
-                                .h_full()
-                                .rounded_full()
-                                .bg(p.accent())
-                                .w(px(80.0 * fraction.clamp(0.0, 1.0))),
-                        ),
-                )
-            })
+            .flex_col()
+            .px(px(4.0))
+            .text_color(p.chrome())
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(line),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .h(px(16.0))
+                    .text_size(px(13.0))
+                    .when(failing, |this| {
+                        this.text_color(p.error()).child(
+                            gpui_component::Icon::new(IconName::TriangleAlert)
+                                .with_size(px(14.0))
+                                .text_color(p.error()),
+                        )
+                    })
+                    .child(one_line().child(line)),
             )
-            .when(retry, |this| {
+            .child(
+                one_line()
+                    .text_size(px(11.0))
+                    .when(fallback, |this| {
+                        this.font_weight(FontWeight::SEMIBOLD).text_color(p.error())
+                    })
+                    .child(model),
+            )
+            .when_some(voice, |this, voice| {
+                let retry = voice.can_retry();
                 this.child(
-                    div().debug_selector(|| "voice-retry".to_string()).child(
-                        Button::new("voice-retry")
-                            .ghost()
-                            .xsmall()
-                            .label(retry_label())
-                            .track_focus(&self.retry_focus)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.retry_voice(cx);
-                                // Le bouton disparaît : les touches reviennent
-                                // à la lecture.
-                                this.focus.focus(window, cx);
-                            })),
-                    ),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(12.0))
+                        .when_some(voice.fraction(), |this, fraction| {
+                            // L'avancement de l'installation : la piste, la
+                            // part faite à l'accent.
+                            this.child(
+                                div()
+                                    .debug_selector(|| "voice-progress".to_string())
+                                    .flex_none()
+                                    .w(px(100.0))
+                                    .h(px(4.0))
+                                    .rounded_full()
+                                    .bg(p.track())
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(p.accent())
+                                            .w(px(100.0 * fraction.clamp(0.0, 1.0))),
+                                    ),
+                            )
+                        })
+                        .child(one_line().child(voice.message()))
+                        .when(retry, |this| {
+                            this.child(
+                                div().debug_selector(|| "voice-retry".to_string()).child(
+                                    kit::bar_button("voice-retry", false, cx)
+                                        .label(retry_label())
+                                        // Le seul bouton que Tab atteint.
+                                        .tab_stop(true)
+                                        .track_focus(&self.retry_focus)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.retry_voice(cx);
+                                            // Le bouton disparaît : les touches
+                                            // reviennent à la lecture.
+                                            this.focus.focus(window, cx);
+                                        })),
+                                ),
+                            )
+                        }),
                 )
             })
     }
 }
 
+/// Un bouton que les essais retrouvent par son nom (`debug_bounds`).
+fn selector(id: &'static str, button: impl IntoElement) -> impl IntoElement {
+    div().debug_selector(move || id.to_string()).child(button)
+}
+
+/// La barre de titre dessine Réduire, Agrandir et Fermer : toujours sous
+/// Windows, sous Linux quand la fenêtre est décorée par le client
+/// (`gpui_component::TitleBar`).
+fn caption_buttons(window: &Window) -> bool {
+    cfg!(target_os = "windows")
+        || (cfg!(target_os = "linux")
+            && matches!(window.window_decorations(), Decorations::Client { .. }))
+}
+
 impl Render for MainWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::colors(cx);
         self.renders += 1;
         let snapshot = self.reading.read(cx).snapshot().clone();
@@ -1293,6 +1391,8 @@ impl Render for MainWindow {
                         .child(help::card(command_modifier(), p)),
                 )
             });
+        // La pile du lecteur (`ReaderView.swift:11`, `PanelContent.swift`) :
+        // l'en-tête et son filet, le corps, la barre, les lignes d'état.
         div()
             .id("fenetre")
             .track_focus(&self.focus)
@@ -1307,15 +1407,31 @@ impl Render for MainWindow {
             .size_full()
             .flex()
             .flex_col()
+            .pb(px(BOTTOM_PAD))
             .bg(p.background())
             .text_color(p.text())
-            .child(self.header(has_document, cx))
-            .when(self.searching, |this| this.child(self.search.clone()))
+            // Sur le Mac, la fenêtre est transparente : le lecteur est un
+            // rectangle arrondi, cerné d'un filet. Ailleurs, le système (ou
+            // `window_border` sous Linux) pose les coins.
+            .when(cfg!(target_os = "macos"), |this| {
+                this.rounded(px(PANEL_RADIUS))
+                    .border_1()
+                    .border_color(p.border())
+            })
+            .child(self.header(has_document, window, cx))
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(1.0))
+                    .mx(px(PANEL_PAD))
+                    .bg(p.border()),
+            )
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h(px(0.0))
+                    .mt(px(STACK_GAP))
                     .when(self.panel == Some(Panel::Contents), |this| {
                         this.child(self.contents.clone())
                     })
@@ -1327,17 +1443,23 @@ impl Render for MainWindow {
             )
             .child(
                 div()
+                    .flex()
                     .flex_none()
-                    .px(px(16.0))
-                    .pt(px(8.0))
-                    // Un clic à côté des boutons rend aussi les touches à la
-                    // lecture.
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
+                    .flex_col()
+                    .gap(px(6.0))
+                    .px(px(PANEL_PAD))
+                    .mt(px(STACK_GAP))
+                    .child(
+                        div()
+                            // Un clic à côté des boutons rend aussi les
+                            // touches à la lecture.
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
+                            )
+                            .child(self.bar.clone()),
                     )
-                    .child(self.bar.clone()),
+                    .child(self.status_lines(&snapshot, p, cx)),
             )
-            .child(self.status_bar(&snapshot, p, cx))
     }
 }

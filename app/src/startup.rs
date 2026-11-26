@@ -124,6 +124,23 @@ impl VoiceStatus {
     }
 }
 
+/// La ligne du modèle (`ModelName`, `VoiceStatus.swift:75-107`) : ce qui
+/// parle (`engine`), au repos le modèle choisi ; toujours nommé, un repli ne
+/// passe pas inaperçu. Le booléen : le modèle choisi ne lit pas (la voix du
+/// système le remplace, ou rien ne sort).
+pub fn model_line(s: &Snapshot) -> (String, bool) {
+    let name = if s.engine.is_empty() {
+        &s.model
+    } else {
+        &s.engine
+    };
+    let fallback = matches!(
+        s.voice,
+        VoiceState::Fallback { .. } | VoiceState::Unavailable { .. }
+    );
+    (tr!(en = "Model: {}", fr = "Modèle : {}", name), fallback)
+}
+
 /// Le libellé du bouton qui relance l'installation.
 pub fn retry_label() -> String {
     tr!("Retry", "Réessayer").to_string()

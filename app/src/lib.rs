@@ -4,9 +4,11 @@ pub mod contents;
 pub mod desktop;
 pub mod editor;
 pub mod fonts;
+pub mod frame;
 pub mod help;
 pub mod inputs;
 pub mod keymap;
+pub mod kit;
 pub mod layout;
 pub mod motion;
 pub mod reading;
@@ -28,16 +30,13 @@ use std::sync::Arc;
 use dysflow::config::{Config, Theme};
 use dysflow::reader::build::app_reader;
 use dysflow::reader::handle::ReaderHandle;
-use gpui::{
-    px, size, App, AppContext, AssetSource, Bounds, Entity, SharedString, WindowBounds,
-    WindowOptions,
-};
+use gpui::{App, AppContext, AssetSource, Entity, SharedString, Styled};
 
 use crate::session::Session;
 use crate::window::MainWindow;
 
 // Les icônes de la barre qui ne sont pas dans le jeu par défaut de
-// gpui-component.
+// gpui-component (`FolderOpen` et `Settings` y sont déjà).
 gpui_kit_assets::icon_assets!(
     ExtraIcons,
     [
@@ -45,18 +44,35 @@ gpui_kit_assets::icon_assets!(
         SkipForward,
         ClipboardPaste,
         CircleQuestionMark,
-        TableOfContents,
+        List,
         Pencil,
         Monitor,
         Download
     ]
 );
 
-/// Les icônes de l'app : celles de gpui-component, plus celles de la barre.
+/// Les dessins propres à l'app (`app/assets/icons`), embarqués : la marque
+/// de Dysflow, en une encre que GPUI teinte.
+const OWN_ICONS: &[(&str, &[u8])] = &[
+    (
+        "icons/dysflow-mark.svg",
+        include_bytes!("../assets/icons/dysflow-mark.svg"),
+    ),
+    (
+        "icons/dysflow-mark-small.svg",
+        include_bytes!("../assets/icons/dysflow-mark-small.svg"),
+    ),
+];
+
+/// Les icônes de l'app : celles de gpui-component, celles de la barre, et
+/// les siennes.
 struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if let Some((_, bytes)) = OWN_ICONS.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
         match gpui_kit_assets::Assets.load(path)? {
             Some(found) => Ok(Some(found)),
             None => ExtraIcons.load(path),
@@ -66,6 +82,13 @@ impl AssetSource for Assets {
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
         let mut all = gpui_kit_assets::Assets.list(path)?;
         all.extend(ExtraIcons.list(path)?);
+        all.extend(
+            OWN_ICONS
+                .iter()
+                .map(|(name, _)| *name)
+                .filter(|name| name.starts_with(path))
+                .map(SharedString::from),
+        );
         Ok(all)
     }
 }
@@ -168,21 +191,26 @@ pub fn run(path: Option<PathBuf>) {
                 }
             })
             .detach();
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(900.0), px(680.0)),
-                    cx,
-                ))),
-                ..Default::default()
-            };
+            // La partie visible de l'écran principal (sans la barre des
+            // menus ni le Dock) : la fenêtre s'y place comme sur le Mac.
+            let display = cx.primary_display().map(|d| d.visible_bounds());
+            let options = frame::window_options(display);
             let slot: Rc<RefCell<Option<Entity<MainWindow>>>> = Rc::default();
             let out = Rc::clone(&slot);
             let shared = Arc::clone(&session);
             let opened = cx.open_window(options, move |window, cx| {
                 let main = MainWindow::build(shared, path, window, cx);
                 *out.borrow_mut() = Some(main.clone());
-                cx.new(|cx| gpui_component::Root::new(main, window, cx))
+                cx.new(|cx| {
+                    let root = gpui_component::Root::new(main, window, cx);
+                    // Sur le Mac, la fenêtre est transparente : seul le
+                    // rectangle arrondi du lecteur se peint (`MainWindow`).
+                    if cfg!(target_os = "macos") {
+                        root.bg(gpui::transparent_black())
+                    } else {
+                        root
+                    }
+                })
             });
             // Ici, l'échec de la fenêtre est une erreur rendue : Metal
             // (« accessing a compatible Metal device »), wgpu sous Linux,

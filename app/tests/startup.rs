@@ -25,7 +25,9 @@ use dysflow::tts::silent::SilentEngine;
 use dysflow::tts::TtsEngine;
 use dysflow_app::session::Session;
 use dysflow_app::settings::ui_lang_choice;
-use dysflow_app::startup::{download_label, first_launch, no_gpu_message, no_window, panic_reason};
+use dysflow_app::startup::{
+    download_label, first_launch, model_line, no_gpu_message, no_window, panic_reason,
+};
 use dysflow_app::transport::can_play;
 use dysflow_app::window::MainWindow;
 use gpui::{px, size, Entity, TestAppContext, VisualTestContext};
@@ -142,6 +144,54 @@ fn download_label_shows_percent_and_failure() {
 }
 
 static INSTALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// La ligne du modèle : ce qui parle, au repos le modèle choisi ; en repli,
+/// marquée.
+#[test]
+fn model_line_names_what_speaks() {
+    let resting = Snapshot {
+        model: "Kokoro".into(),
+        ..Snapshot::default()
+    };
+    assert_eq!(
+        with_ui_lang(UiLang::Fr, || model_line(&resting)),
+        ("Modèle : Kokoro".to_string(), false)
+    );
+    assert_eq!(
+        with_ui_lang(UiLang::En, || model_line(&resting)),
+        ("Model: Kokoro".to_string(), false)
+    );
+    let speaking = Snapshot {
+        engine: "Kokoro · MLX".into(),
+        voice: VoiceState::Ready,
+        ..resting.clone()
+    };
+    assert_eq!(
+        with_ui_lang(UiLang::En, || model_line(&speaking)).0,
+        "Model: Kokoro · MLX"
+    );
+    for voice in [
+        VoiceState::Fallback {
+            reason: "pas de modèle".into(),
+        },
+        VoiceState::Unavailable {
+            reason: "aucune voix".into(),
+        },
+    ] {
+        let s = Snapshot {
+            voice,
+            ..speaking.clone()
+        };
+        assert!(model_line(&s).1, "le repli se voit");
+    }
+    assert!(
+        !model_line(&Snapshot {
+            voice: VoiceState::Loading,
+            ..speaking
+        })
+        .1
+    );
+}
 
 #[gpui::test]
 fn first_launch_asks_core_to_install(cx: &mut TestAppContext) {

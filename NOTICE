@@ -1,6 +1,8 @@
 dysflow
 Copyright (c) Tharsan Vishnukumar
 
+La marque de Dysflow et les quatre symboles pleins de la barre (`app/assets/icons/`) sont dessinés pour ce projet, sous la licence du dépôt.
+
 Ce logiciel contient la bibliothèque Sonic (third_party/sonic : sonic.c et
 sonic.h, sans modification), Copyright 2010 Bill Cox, distribuée sous
 licence Apache 2.0 — voir third_party/sonic/LICENSE.
