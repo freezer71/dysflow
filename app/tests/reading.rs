@@ -8,10 +8,12 @@ use std::time::{Duration, Instant};
 use dysflow::reader::build::silent_reader;
 use dysflow::reader::command::Command;
 use dysflow::reader::handle::{ReaderHandle, Request};
-use dysflow::reader::settings::SettingsPatch;
+use dysflow::reader::settings::{SettingsPatch, SettingsView};
 use dysflow::reader::view::{BlockView, DocView, SentenceView, Snapshot, WordView};
-use dysflow_app::reading::ReadingView;
+use dysflow_app::desktop::{self, Prefs};
+use dysflow_app::reading::{Mark, Painted, ReadingView, TOP};
 use dysflow_app::session::Session;
+use dysflow_app::theme::{self, CONTRAST, LIGHT};
 use gpui::{
     point, px, size, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
 };
@@ -450,5 +452,435 @@ fn list_marker_is_painted_before_the_first_word(cx: &mut TestAppContext) {
         let marker = line.marker.as_ref().expect("une puce");
         assert_eq!(marker.text, "• ");
         assert!(marker.x < line.words[0].x);
+        // Et elle est peinte, à l'encre du texte à lire.
+        assert_eq!(v.marker_ink(0), Some(LIGHT.text()));
+        // Une ligne sans puce n'en peint pas.
+        assert_eq!(v.marker_ink(1), None);
     });
+}
+
+#[gpui::test]
+fn list_marker_joins_the_past_after_its_first_word(cx: &mut TestAppContext) {
+    let (_session, view, cx) = open(cx, "- un deux\n- trois quatre");
+    let second = view.read_with(cx, |v, _| {
+        v.layout()
+            .lines
+            .iter()
+            .rposition(|l| l.marker.is_some())
+            .expect("deux puces")
+    });
+    assert!(second > 0);
+    // Dans le premier élément : la puce du second est encore à lire.
+    play_at(&view, cx, (0, 1), 0.0, false);
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.marker_ink(0), Some(LIGHT.past()));
+        assert_eq!(v.marker_ink(second), Some(LIGHT.text()));
+    });
+    // À son premier mot, elle reste à lire ; au second, elle est derrière.
+    play_at(&view, cx, (1, 0), 0.0, false);
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.marker_ink(second), Some(LIGHT.text()));
+    });
+    play_at(&view, cx, (1, 1), 0.0, false);
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.marker_ink(second), Some(LIGHT.past()));
+    });
+}
+
+/// Fait lire le mot `at` (phrase, position) à la vue, par un instantané fait
+/// main (même révision). Piège : ne jamais faire tourner la boucle ensuite
+/// (`tick`, `run_until_parked`), elle relirait l'instantané réel.
+fn play_at(
+    view: &Entity<ReadingView>,
+    cx: &mut VisualTestContext,
+    (sentence, word): (usize, usize),
+    progress: f32,
+    playing: bool,
+) {
+    view.update(cx, |v, cx| {
+        let doc = Arc::clone(v.document());
+        let index = doc
+            .blocks
+            .iter()
+            .flat_map(|b| &b.sentences)
+            .find(|s| s.id == sentence)
+            .and_then(|s| s.words.get(word))
+            .map(|w| w.index)
+            .expect("le mot existe");
+        let snapshot = Snapshot {
+            sentence,
+            word: Some(index),
+            word_progress: progress,
+            playing,
+            ..v.snapshot().clone()
+        };
+        v.receive(snapshot, doc, cx);
+    });
+}
+
+fn ruled(on: bool) -> SettingsView {
+    SettingsView {
+        reading_ruler: on,
+        ..Default::default()
+    }
+}
+
+/// Ce qui a été peint de ce genre, à la dernière image.
+fn marks(v: &ReadingView, mark: Mark) -> Vec<Painted> {
+    v.painted()
+        .iter()
+        .filter(|p| p.mark == mark)
+        .cloned()
+        .collect()
+}
+
+fn one(v: &ReadingView, mark: Mark) -> Painted {
+    let found = marks(v, mark);
+    assert_eq!(found.len(), 1, "{mark:?} : {found:?}");
+    found[0].clone()
+}
+
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-3
+}
+
+/// Le haut de la boîte des glyphes de la ligne `line`, en coordonnées de
+/// fenêtre : la hauteur naturelle (1,3 × 22 sur la plateforme de test) posée
+/// au bas de la ligne.
+fn glyph_top(v: &ReadingView, line: usize) -> f32 {
+    let line = &v.layout().lines[line];
+    TOP + line.y - v.scroll_offset() + line.height - 28.6
+}
+
+/// L'abscisse, en fenêtre, de la pastille du mot `word` de la ligne 0.
+fn pill_x(v: &ReadingView, word: usize) -> f32 {
+    v.column().0 + v.layout().lines[0].words[word].x - 5.0
+}
+
+#[gpui::test]
+fn band_and_pill_hug_the_word(cx: &mut TestAppContext) {
+    let (_session, view, cx) = open(cx, "Un deux trois. Quatre cinq six.");
+    view.update(cx, |v, cx| v.set_settings(&ruled(true), cx));
+    play_at(&view, cx, (0, 1), 0.0, false);
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        let (column_x, column_w) = v.column();
+        let top = glyph_top(v, 0);
+        let b = v.layout().lines[0].words[1].clone();
+        let band = one(v, Mark::Band);
+        assert!(close(band.bounds.origin.y.as_f32(), top - 7.0), "{band:?}");
+        assert!(close(band.bounds.size.height.as_f32(), 42.6), "{band:?}");
+        assert!(close(band.bounds.origin.x.as_f32(), column_x - 13.0));
+        assert!(close(band.bounds.size.width.as_f32(), column_w + 26.0));
+        assert_eq!(band.radii, [12.0; 4]);
+        assert_eq!(band.color, LIGHT.band());
+        let pill = one(v, Mark::Pill);
+        assert!(close(pill.bounds.origin.y.as_f32(), top - 4.0), "{pill:?}");
+        assert!(close(pill.bounds.size.height.as_f32(), 36.6), "{pill:?}");
+        assert!(close(pill.bounds.origin.x.as_f32(), column_x + b.x - 5.0));
+        assert!(close(pill.bounds.size.width.as_f32(), b.width + 10.0));
+        assert_eq!(pill.radii, [9.0; 4]);
+        assert_eq!(pill.color, LIGHT.pill());
+        // En pause, rien ne se remplit.
+        assert!(marks(v, Mark::Wipe).is_empty());
+        // La bande et la pastille passent sous le texte.
+        let order: Vec<Mark> = v.painted().iter().map(|p| p.mark).collect();
+        assert_eq!(order, [Mark::Band, Mark::Pill]);
+    });
+}
+
+#[gpui::test]
+fn no_band_without_ruler(cx: &mut TestAppContext) {
+    let (_session, view, cx) = open(cx, "Un deux trois. Quatre cinq six.");
+    view.update(cx, |v, cx| v.set_settings(&ruled(false), cx));
+    play_at(&view, cx, (0, 1), 0.0, false);
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        assert!(marks(v, Mark::Band).is_empty());
+        one(v, Mark::Pill);
+    });
+}
+
+#[gpui::test]
+fn band_holds_the_line_when_no_word_is_read(cx: &mut TestAppContext) {
+    let (_session, view, cx) = open(cx, "Un deux trois. Quatre cinq six.");
+    view.update(cx, |v, cx| v.set_settings(&ruled(true), cx));
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.highlighted(), None);
+        let line = v.layout().lines[0].clone();
+        let band = one(v, Mark::Band);
+        let line_top = TOP + line.y - v.scroll_offset();
+        assert!(close(band.bounds.origin.y.as_f32(), line_top - 2.0));
+        assert!(close(band.bounds.size.height.as_f32(), line.height + 4.0));
+        // Aucun mot lu : ni pastille, ni fond sous la phrase.
+        assert!(marks(v, Mark::Pill).is_empty());
+        assert_eq!(v.painted().len(), 1);
+    });
+}
+
+#[gpui::test]
+fn past_and_word_ink(cx: &mut TestAppContext) {
+    let (_session, view, cx) = open(cx, "Un deux trois. Quatre cinq six.");
+    play_at(&view, cx, (1, 1), 0.0, false);
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.ink_of(0, 2), Some(LIGHT.past()));
+        assert_eq!(v.ink_of(1, 0), Some(LIGHT.past()));
+        assert_eq!(v.ink_of(1, 1), Some(LIGHT.word_text()));
+        assert_eq!(v.ink_of(1, 2), Some(LIGHT.text()));
+        assert_eq!(v.ink_of(1, 9), None);
+    });
+}
+
+#[gpui::test]
+fn wipe_only_while_playing_and_never_in_contrast(cx: &mut TestAppContext) {
+    let (_session, view, cx) = open(cx, "Un deux trois. Quatre cinq six.");
+    play_at(&view, cx, (0, 1), 0.5, true);
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        let b = v.layout().lines[0].words[1].clone();
+        let pill = one(v, Mark::Pill);
+        let wipe = one(v, Mark::Wipe);
+        assert!(
+            close(wipe.bounds.size.width.as_f32(), 0.5 * b.width + 5.0 + 5.0),
+            "{wipe:?}"
+        );
+        assert_eq!(wipe.bounds.origin, pill.bounds.origin);
+        assert_eq!(wipe.bounds.size.height, pill.bounds.size.height);
+        assert_eq!(wipe.color, LIGHT.wipe().unwrap());
+        assert_eq!(wipe.radii, [9.0, 0.0, 0.0, 9.0]);
+        // Peint au-dessus de la pastille (et de la bande, s'il y en a une).
+        let order: Vec<Mark> = v.painted().iter().map(|p| p.mark).collect();
+        assert!(order.ends_with(&[Mark::Pill, Mark::Wipe]), "{order:?}");
+    });
+    // Dans le même mot, la voix ne recule pas.
+    play_at(&view, cx, (0, 1), 0.2, true);
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        let b = v.layout().lines[0].words[1].clone();
+        let wipe = one(v, Mark::Wipe);
+        assert!(close(wipe.bounds.size.width.as_f32(), 0.5 * b.width + 10.0));
+    });
+    // Le thème contrasté passe par celui de gpui-component.
+    cx.update(|_, cx| {
+        gpui_component::init(cx);
+        theme::set_increase_contrast(true, cx);
+    });
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        assert!(marks(v, Mark::Wipe).is_empty());
+        assert_eq!(one(v, Mark::Pill).color, CONTRAST.pill());
+    });
+}
+
+/// Fait passer les images demandées ; rend leur nombre.
+fn frames(cx: &mut VisualTestContext) -> usize {
+    cx.update(|window, cx| window.simulate_next_frame(cx))
+}
+
+/// Joue le mot A (0, 0), puis le mot B (0, 2) de la même ligne, et avance de
+/// 80 ms : la pastille est en chemin. Rend les abscisses de A et de B.
+///
+/// Avancer l'horloge fait tourner la boucle de rafraîchissement, qui relit
+/// l'instantané réel. Le lecteur muet est donc d'abord mené sur A puis sur B :
+/// quand la boucle relit, elle ne change que `playing` (la lecture se met en
+/// pause), pas le mot.
+fn mid_glide(
+    session: &Session,
+    view: &Entity<ReadingView>,
+    cx: &mut VisualTestContext,
+) -> (f32, f32) {
+    seek(session, cx, 0, 0);
+    play_at(view, cx, (0, 0), 0.0, true);
+    draw(cx);
+    session.send(Request::Command(Command::SeekToWord {
+        sentence: 0,
+        word: 2,
+    }));
+    wait_word(session, "le mot B", (0, 2));
+    play_at(view, cx, (0, 2), 0.0, true);
+    draw(cx);
+    assert!(frames(cx) >= 1, "la glissade demande des images");
+    cx.executor().advance_clock(Duration::from_millis(80));
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        let (a, b) = (pill_x(v, 0), pill_x(v, 2));
+        let x = one(v, Mark::Pill).bounds.origin.x.as_f32();
+        assert!(v.animating());
+        assert!(a < x && x < b, "{a} < {x} < {b}");
+        (a, b)
+    })
+}
+
+#[gpui::test]
+fn glide_ends_and_stops_asking_for_frames(cx: &mut TestAppContext) {
+    let (session, view, cx) = open(cx, "Un deux trois. Quatre cinq six.");
+    let (_, b) = mid_glide(&session, &view, cx);
+    assert!(frames(cx) >= 1, "toujours en chemin");
+    cx.executor().advance_clock(Duration::from_millis(250));
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        assert!(close(one(v, Mark::Pill).bounds.origin.x.as_f32(), b));
+        assert!(!v.animating());
+    });
+    // Arrivée : plus aucune image demandée.
+    frames(cx);
+    draw(cx);
+    assert_eq!(frames(cx), 0, "une glissade finie ne demande plus d'image");
+    let updates = view.read_with(cx, |v, _| v.updates());
+    cx.executor().advance_clock(Duration::from_millis(250));
+    draw(cx);
+    assert_eq!(frames(cx), 0);
+    view.read_with(cx, |v, _| assert_eq!(v.updates(), updates));
+}
+
+#[gpui::test]
+fn reduce_motion_mid_glide_jumps_to_target(cx: &mut TestAppContext) {
+    let (session, view, cx) = open(cx, "Un deux trois. Quatre cinq six.");
+    let (_, b) = mid_glide(&session, &view, cx);
+    cx.update(|_, cx| {
+        gpui_component::init(cx);
+        desktop::apply(
+            Prefs {
+                reduce_motion: true,
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        let pill = one(v, Mark::Pill);
+        assert!(close(pill.bounds.origin.x.as_f32(), b));
+        assert!(!v.animating());
+    });
+    frames(cx);
+    draw(cx);
+    assert_eq!(frames(cx), 0, "réduire les animations arrête les images");
+    // Le mot suivant se pose, sans glisser.
+    play_at(&view, cx, (1, 0), 0.0, true);
+    draw(cx);
+    view.read_with(cx, |v, _| assert!(!v.animating()));
+    assert_eq!(frames(cx), 0);
+}
+
+#[gpui::test]
+fn reduce_motion_fills_the_whole_word(cx: &mut TestAppContext) {
+    let (_session, view, cx) = open(cx, "Un deux trois. Quatre cinq six.");
+    cx.update(|_, cx| {
+        gpui_component::init(cx);
+        desktop::apply(
+            Prefs {
+                reduce_motion: true,
+                ..Default::default()
+            },
+            cx,
+        )
+    });
+    play_at(&view, cx, (0, 1), 0.3, true);
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        // Le remplissage saute au bout du mot : toute la pastille.
+        let pill = one(v, Mark::Pill);
+        let wipe = one(v, Mark::Wipe);
+        assert!(close(
+            wipe.bounds.size.width.as_f32(),
+            pill.bounds.size.width.as_f32()
+        ));
+        assert_eq!(wipe.radii, [9.0; 4]);
+    });
+}
+
+#[gpui::test]
+fn pause_never_glides(cx: &mut TestAppContext) {
+    let (_session, view, cx) = open(cx, "Un deux trois. Quatre cinq six.");
+    play_at(&view, cx, (0, 0), 0.0, false);
+    draw(cx);
+    play_at(&view, cx, (0, 2), 0.0, false);
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        assert!(!v.animating());
+        assert!(close(
+            one(v, Mark::Pill).bounds.origin.x.as_f32(),
+            pill_x(v, 2)
+        ));
+    });
+    frames(cx);
+    draw(cx);
+    assert_eq!(frames(cx), 0, "en pause, rien ne demande d'image");
+}
+
+#[gpui::test]
+fn scroll_glides_to_the_line_then_stops(cx: &mut TestAppContext) {
+    let (session, view, cx) = open(cx, &paragraphs(40));
+    // Comme `mid_glide` : le lecteur muet est mené sur chaque mot, pour que
+    // la boucle, quand l'horloge avance, ne ramène pas un autre mot.
+    seek(&session, cx, 25, 0);
+    play_at(&view, cx, (25, 0), 0.0, true);
+    draw(cx);
+    let start = view.read_with(cx, |v, _| v.scroll_offset());
+    assert!(start > 0.0);
+    session.send(Request::Command(Command::SeekToWord {
+        sentence: 28,
+        word: 0,
+    }));
+    wait_word(&session, "trois lignes plus bas", (28, 0));
+    play_at(&view, cx, (28, 0), 0.0, true);
+    draw(cx);
+    cx.executor().advance_clock(Duration::from_millis(100));
+    draw(cx);
+    let midway = view.read_with(cx, |v, _| {
+        assert!(v.animating());
+        v.scroll_offset()
+    });
+    assert!(midway > start, "{start} < {midway}");
+    cx.executor().advance_clock(Duration::from_millis(250));
+    draw(cx);
+    let end = view.read_with(cx, |v, _| {
+        assert!(!v.animating());
+        v.scroll_offset()
+    });
+    assert!(midway < end, "{midway} < {end}");
+    frames(cx);
+    draw(cx);
+    assert_eq!(
+        frames(cx),
+        0,
+        "un défilement arrivé ne demande plus d'image"
+    );
+    // Arrivé là où `follow()` pose la ligne, à 35 %.
+    view.update(cx, |v, cx| v.follow(cx));
+    draw(cx);
+    view.read_with(cx, |v, _| assert_eq!(v.scroll_offset(), end));
+}
+
+#[gpui::test]
+fn wheel_stops_the_scroll_glide(cx: &mut TestAppContext) {
+    let (session, view, cx) = open(cx, &paragraphs(40));
+    seek(&session, cx, 25, 0);
+    play_at(&view, cx, (25, 0), 0.0, true);
+    draw(cx);
+    play_at(&view, cx, (28, 0), 0.0, true);
+    draw(cx);
+    let at = view.read_with(cx, |v, _| {
+        assert!(v.animating());
+        v.scroll_offset()
+    });
+    cx.simulate_event(ScrollEvent {
+        position: point(px(300.0), px(150.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(40.0))),
+        ..Default::default()
+    });
+    draw(cx);
+    view.read_with(cx, |v, _| {
+        assert!(!v.animating(), "la molette arrête la glissade");
+        assert_eq!(v.scroll_offset(), at - 40.0);
+    });
+    frames(cx);
+    draw(cx);
+    assert_eq!(frames(cx), 0);
 }

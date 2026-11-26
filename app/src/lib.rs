@@ -8,6 +8,7 @@ pub mod help;
 pub mod inputs;
 pub mod keymap;
 pub mod layout;
+pub mod motion;
 pub mod reading;
 pub mod search;
 pub mod session;

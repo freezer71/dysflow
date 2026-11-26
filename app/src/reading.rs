@@ -1,5 +1,15 @@
-//! La vue de lecture : le document mis en lignes, le mot lu sur un fond
-//! arrondi, la règle sous la ligne lue, et la vue qui suit la lecture.
+//! La vue de lecture : le document mis en lignes et la vue qui suit la
+//! lecture, comme le lecteur Mac (style Felt).
+//!
+//! Sous le texte, deux calques arrondis : la bande, sous la ligne lue
+//! (réglage « règle »), et la pastille, serrée aux glyphes du mot lu. Pendant
+//! la lecture, ils glissent d'un mot à l'autre (`motion`) et la pastille se
+//! remplit jusqu'au point de la voix ; ailleurs, ils se posent. La règle bleue
+//! d'avant n'existe plus : la bande la remplace. Le texte déjà lu passe à
+//! l'encre `past`, le mot lu à `word_text`.
+//!
+//! Une image de plus n'est demandée que tant qu'un calque ou le défilement
+//! glisse ; arrivés, plus rien ne tourne.
 //!
 //! Le fil du lecteur publie un instantané ; une tâche GPUI le relit (16 ms
 //! pendant la lecture, 250 ms sinon) et ne redessine que s'il a changé. La
@@ -18,14 +28,15 @@ use dysflow::reader::handle::Request;
 use dysflow::reader::settings::SettingsView;
 use dysflow::reader::view::{BlockKindView, DocView, Snapshot, WordView};
 use gpui::{
-    div, fill, font, point, px, relative, size, App, Bounds, ContentMask, Context, DispatchPhase,
-    Element, ElementId, Entity, Font, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    div, fill, font, point, px, relative, size, App, Bounds, ContentMask, Context, Corners,
+    DispatchPhase, Element, ElementId, Entity, Font, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels,
     Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style,
-    Styled, Task, TextAlign, TextRun, Window, WindowTextSystem,
+    Styled, Task, TextAlign, TextRun, UnderlineStyle, Window, WindowTextSystem,
 };
 
 use crate::layout::{felt_space, lay_out, BlockSpace, Layout, Line, Measure, WordBox};
+use crate::motion::{is_far, wipe_rect, Rect, Track, BAND_GLIDE, PILL_GLIDE, SCROLL_GLIDE};
 use crate::session::Session;
 use crate::theme::{self, Palette};
 
@@ -39,7 +50,16 @@ pub const TOP: f32 = 4.0;
 pub const COLUMN_MAX: f32 = 760.0 - 2.0 * SIDE;
 /// L'air autour du mot, dans son fond arrondi (`ReadingTextView.pillPadding`).
 const PILL_PAD: (f32, f32) = (5.0, 4.0);
-const PILL_RADIUS: f32 = 6.0;
+/// Le rayon le plus grand de la pastille et de la bande ; au-dessous, la
+/// moitié de leur hauteur (`ReadingUnderlay.swift:56-59`).
+const PILL_RADIUS: f32 = 9.0;
+const BAND_RADIUS: f32 = 12.0;
+/// La bande déborde la boîte des glyphes de 7 en hauteur (`pad.height + 3`,
+/// `ReadingTextView.swift:342`).
+const BAND_PAD: f32 = PILL_PAD.1 + 3.0;
+/// …et la colonne de 13 de chaque côté : le bord de la vue de texte du Mac
+/// (8 + 5).
+const BAND_SIDE: f32 = 13.0;
 /// La ligne lue se tient à 35 % de la hauteur de la vue
 /// (`ReadingTextView.keepLineInPlace`) : dans le tiers haut.
 const ANCHOR: f32 = 0.35;
@@ -213,18 +233,29 @@ impl Fonts {
         f
     }
 
-    fn run(&self, style: TextStyle, len: usize, word: Option<&WordView>, p: &Palette) -> TextRun {
-        // Les liens gardent la couleur du texte (Felt) ; leur trait vient plus tard.
-        let color = p.text();
+    /// Un texte à l'encre `ink`. Un lien garde son encre et prend un trait
+    /// de `line` (`DocumentLayout.swift:85-88`) ; le barré est à l'encre.
+    fn run(
+        &self,
+        style: TextStyle,
+        len: usize,
+        word: Option<&WordView>,
+        ink: Hsla,
+        line: Hsla,
+    ) -> TextRun {
         TextRun {
             len,
             font: self.font(style),
-            color,
+            color: ink,
             background_color: None,
-            underline: None,
+            underline: word.filter(|w| w.link).map(|_| UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(line),
+                wavy: false,
+            }),
             strikethrough: word.filter(|w| w.struck).map(|_| StrikethroughStyle {
                 thickness: px(1.0),
-                color: Some(color),
+                color: Some(ink),
             }),
         }
     }
@@ -255,7 +286,8 @@ impl Measure for GpuiMeasure<'_> {
             return *w;
         }
         // La couleur ne change pas la largeur.
-        let run = self.fonts.run(style, text.len(), None, &theme::LIGHT);
+        let ink = theme::LIGHT.text();
+        let run = self.fonts.run(style, text.len(), None, ink, ink);
         let width = self
             .text
             .layout_line(text, px(style.size as f32 / 100.0), &[run], None)
@@ -309,12 +341,41 @@ pub fn natural_height(ascent: f32, descent: f32) -> f32 {
     ascent + descent.abs()
 }
 
+/// Ce qui se peint sous le texte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// La bande sous la ligne lue.
+    Band,
+    /// La pastille sous le mot lu.
+    Pill,
+    /// La part dite du mot, sur la pastille.
+    Wipe,
+}
+
+/// Un calque peint, en coordonnées de fenêtre ; ses rayons dans l'ordre
+/// haut gauche, haut droit, bas droit, bas gauche.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Painted {
+    pub mark: Mark,
+    pub bounds: Bounds<Pixels>,
+    pub color: Hsla,
+    pub radii: [f32; 4],
+}
+
 /// Ce que la vue peint à une image : préparé en `prepaint`, peint ensuite.
 struct Plan {
     hitbox: Hitbox,
     bounds: Bounds<Pixels>,
-    quads: Vec<(Bounds<Pixels>, Hsla, f32)>,
+    marks: Vec<Painted>,
     texts: Vec<Text>,
+}
+
+/// Le défilement qui glisse vers la ligne lue.
+#[derive(Debug, Clone, Copy)]
+struct ScrollGlide {
+    from: f32,
+    to: f32,
+    start: Instant,
 }
 
 /// Un texte façonné, à peindre à `origin` sur une ligne de `height`,
@@ -350,6 +411,21 @@ pub struct ReadingView {
     policy: FollowPolicy,
     /// Le haut de la ligne tenue et la hauteur de la vue, la dernière fois.
     anchor_y: Option<(f32, f32)>,
+    /// Le défilement en route vers la ligne lue ; `scroll` est la valeur
+    /// peinte.
+    scroll_glide: Option<ScrollGlide>,
+    /// La bande et la pastille, en coordonnées du texte : `x` depuis le bord
+    /// de la colonne, `y` depuis le haut du texte (sans défilement).
+    band: Track,
+    pill: Track,
+    /// Le mot rempli et sa part dite, qui ne recule pas dans un même mot.
+    wipe_progress: Option<((usize, usize), f32)>,
+    /// La palette, les calques et l'encre des puces de la dernière image.
+    palette: &'static Palette,
+    painted: Vec<Painted>,
+    marker_inks: Vec<(usize, Hsla)>,
+    /// Vrai si la dernière image a demandé la suivante.
+    animating: bool,
     _refresh: Task<()>,
     _settings: Task<()>,
 }
@@ -386,6 +462,14 @@ impl ReadingView {
             bounds: None,
             policy: FollowPolicy::default(),
             anchor_y: None,
+            scroll_glide: None,
+            band: Track::default(),
+            pill: Track::default(),
+            wipe_progress: None,
+            palette: &theme::LIGHT,
+            painted: Vec::new(),
+            marker_inks: Vec::new(),
+            animating: false,
             _refresh: refresh,
             _settings: Task::ready(()),
         };
@@ -403,7 +487,8 @@ impl ReadingView {
     pub fn follow(&mut self, cx: &mut Context<Self>) {
         self.policy.resume();
         self.anchor_y = None;
-        self.place(true);
+        let now = cx.background_executor().now();
+        self.place(true, false, now);
         cx.notify();
     }
 
@@ -449,7 +534,7 @@ impl ReadingView {
         column(self.bounds.map_or(0.0, |b| b.size.width.as_f32()))
     }
 
-    /// Vrai si la règle sous la ligne lue est montrée.
+    /// Vrai si la bande sous la ligne lue est montrée (le réglage « règle »).
     pub fn ruler(&self) -> bool {
         self.ruler
     }
@@ -509,8 +594,45 @@ impl ReadingView {
         self.updates
     }
 
+    /// Le défilement peint à la dernière image.
     pub fn scroll_offset(&self) -> f32 {
         self.scroll
+    }
+
+    /// La bande, la pastille et le remplissage peints à la dernière image,
+    /// dans l'ordre de la peinture.
+    pub fn painted(&self) -> &[Painted] {
+        &self.painted
+    }
+
+    /// L'encre du mot `word` de la phrase `sentence`, dans la palette de la
+    /// dernière image.
+    pub fn ink_of(&self, sentence: usize, word: usize) -> Option<Hsla> {
+        let index = self
+            .document
+            .blocks
+            .iter()
+            .flat_map(|b| &b.sentences)
+            .find(|s| s.id == sentence)?
+            .words
+            .get(word)?
+            .index;
+        Some(self.word_ink((sentence, word), index, self.past_bound(), self.palette))
+    }
+
+    /// L'encre de la puce (ou du numéro) peinte sur la ligne `line` à la
+    /// dernière image ; `None` sans puce peinte.
+    pub fn marker_ink(&self, line: usize) -> Option<Hsla> {
+        self.marker_inks
+            .iter()
+            .find(|(l, _)| *l == line)
+            .map(|(_, ink)| *ink)
+    }
+
+    /// Vrai si quelque chose glissait à la dernière image, qui a donc
+    /// demandé la suivante.
+    pub fn animating(&self) -> bool {
+        self.animating
     }
 
     /// Le centre du mot, en coordonnées de fenêtre, à la dernière image.
@@ -551,7 +673,8 @@ impl ReadingView {
         self.highlight = self.locate();
         let now = cx.background_executor().now();
         self.policy.should_follow(new_sentence, now);
-        self.place(false);
+        let animate = self.snapshot.playing && !cx.reduce_motion();
+        self.place(false, animate, now);
         cx.notify();
     }
 
@@ -595,6 +718,8 @@ impl ReadingView {
         if dy == 0.0 || !dy.is_finite() {
             return;
         }
+        // La molette arrête la glissade là où elle est.
+        self.scroll_glide = None;
         self.scroll = (self.scroll - dy).clamp(0.0, self.max_scroll());
         self.policy.user_scrolled(cx.background_executor().now());
         self.anchor_y = None;
@@ -676,7 +801,9 @@ impl ReadingView {
 
     /// Tient la ligne lue à 35 % de la hauteur, si l'on suit la lecture et
     /// que cette ligne ou la hauteur de la vue a changé (ou si `force`).
-    fn place(&mut self, force: bool) {
+    /// `animate`, on y glisse (`SCROLL_GLIDE`), sauf si `force` ou au premier
+    /// placement ; sinon on y saute.
+    fn place(&mut self, force: bool, animate: bool, now: Instant) {
         if self.policy.suspended || self.layout_key.is_none() {
             return;
         }
@@ -690,9 +817,136 @@ impl ReadingView {
         if !force && self.anchor_y == Some((y, viewport)) {
             return;
         }
+        let first = self.anchor_y.is_none();
         self.anchor_y = Some((y, viewport));
-        let wanted = TOP + y + height / 2.0 - viewport * ANCHOR;
-        self.scroll = wanted.clamp(0.0, self.max_scroll());
+        let wanted = (TOP + y + height / 2.0 - viewport * ANCHOR).clamp(0.0, self.max_scroll());
+        if animate && !force && !first && wanted != self.scroll {
+            self.scroll_glide = Some(ScrollGlide {
+                from: self.scroll,
+                to: wanted,
+                start: now,
+            });
+        } else {
+            self.scroll_glide = None;
+            self.scroll = wanted;
+        }
+    }
+
+    /// Avance le défilement qui glisse jusqu'à `now` (`gpui::ease_in_out`,
+    /// le défaut de `NSAnimationContext`) ; `reduce`, il saute au bout. Rend
+    /// vrai s'il n'est pas arrivé.
+    fn settle_scroll(&mut self, now: Instant, reduce: bool) -> bool {
+        let Some(glide) = self.scroll_glide else {
+            return false;
+        };
+        let t =
+            now.saturating_duration_since(glide.start).as_secs_f32() / SCROLL_GLIDE.as_secs_f32();
+        let max = self.max_scroll();
+        if reduce || t >= 1.0 {
+            self.scroll = glide.to.clamp(0.0, max);
+            self.scroll_glide = None;
+            return false;
+        }
+        let at = glide.from + (glide.to - glide.from) * gpui::ease_in_out(t);
+        self.scroll = at.clamp(0.0, max);
+        true
+    }
+
+    /// La borne du déjà-lu : l'index global du mot lu ; sans mot lu, celui
+    /// du premier mot de la phrase lue (ou d'après, pour un bloc de code ou
+    /// un tableau, qui n'a pas de mots). Tout mot d'index inférieur est lu
+    /// (`ReadingView.swift:82`).
+    fn past_bound(&self) -> usize {
+        if let Some(word) = self.snapshot.word {
+            return word;
+        }
+        let mut found = false;
+        for sentence in self.document.blocks.iter().flat_map(|b| &b.sentences) {
+            found |= sentence.id == self.snapshot.sentence;
+            if found {
+                if let Some(word) = sentence.words.first() {
+                    return word.index;
+                }
+            }
+        }
+        // Une phrase sans mots en fin de texte : tout est derrière.
+        if found {
+            usize::MAX
+        } else {
+            0
+        }
+    }
+
+    /// L'encre d'un mot (`ReadingTextView.swift:465-501`).
+    fn word_ink(&self, at: (usize, usize), index: usize, bound: usize, p: &Palette) -> Hsla {
+        if index < bound {
+            p.past()
+        } else if self.highlight == Some(at) {
+            p.word_text()
+        } else {
+            p.text()
+        }
+    }
+
+    /// Où vont la bande et la pastille, en coordonnées du texte, et la
+    /// boîte du mot lu (`ReadingTextView.swift:330-349`).
+    fn targets(
+        &self,
+        column_w: f32,
+        text: &WindowTextSystem,
+    ) -> (Option<Rect>, Option<Rect>, Option<WordBox>) {
+        let word = self.highlight.and_then(|(s, w)| {
+            let i = self.layout.line_of(s, w)?;
+            let b = self.layout.lines[i]
+                .words
+                .iter()
+                .find(|b| (b.sentence, b.word) == (s, w))?;
+            Some((i, b.clone()))
+        });
+        let Some(i) = word
+            .as_ref()
+            .map(|(i, _)| *i)
+            .or_else(|| self.anchor_line())
+        else {
+            return (None, None, None);
+        };
+        let line = &self.layout.lines[i];
+        let line_top = TOP + line.y;
+        // Les glyphes posent au bas de la ligne, sur leur hauteur naturelle.
+        let glyph = self
+            .document
+            .blocks
+            .get(line.block)
+            .map_or(line.height, |block| {
+                let style = self.fonts.style(None, &block.kind);
+                self.fonts.natural(style, text, &self.metrics)
+            });
+        let boxed = word.as_ref().map(|(_, b)| Rect {
+            x: b.x,
+            y: line_top + line.height - glyph,
+            w: b.width,
+            h: glyph,
+        });
+        let pill = boxed.map(|r| Rect {
+            x: r.x - PILL_PAD.0,
+            y: r.y - PILL_PAD.1,
+            w: r.w + 2.0 * PILL_PAD.0,
+            h: r.h + 2.0 * PILL_PAD.1,
+        });
+        let band = self.ruler.then(|| {
+            let (y, h) = match boxed {
+                Some(r) => (r.y - BAND_PAD, r.h + 2.0 * BAND_PAD),
+                // Une phrase annoncée, du code : la ligne tenue.
+                None => (line_top - 2.0, line.height + 4.0),
+            };
+            Rect {
+                x: -BAND_SIDE,
+                y,
+                w: column_w + 2.0 * BAND_SIDE,
+                h,
+            }
+        });
+        (band, pill, word.map(|(_, b)| b))
     }
 
     /// Refait la mise en page si ce dont elle dépend a changé.
@@ -737,32 +991,108 @@ impl ReadingView {
         self.scroll = self.scroll.clamp(0.0, self.max_scroll());
     }
 
-    /// Mise en page, suivi, puis tout ce qu'il faut peindre.
+    /// Mise en page, suivi, calques, puis tout ce qu'il faut peindre, à
+    /// l'heure `now`. `reduce` : réduire les animations.
     fn prepare(
         &mut self,
         bounds: Bounds<Pixels>,
         hitbox: Hitbox,
         window: &Window,
-        p: &Palette,
+        p: &'static Palette,
+        now: Instant,
+        reduce: bool,
     ) -> Plan {
         self.bounds = Some(bounds);
+        self.palette = p;
         let (column_x, width) = column(bounds.size.width.as_f32());
         self.ensure_layout(width, window);
-        self.place(false);
+        let animate = self.snapshot.playing && !reduce;
+        self.place(false, animate, now);
+        let scrolling = self.settle_scroll(now, reduce);
+        let text = window.text_system().clone();
+
+        // La bande et la pastille : « loin » se juge depuis la bande
+        // affichée (sinon la pastille) vers sa cible
+        // (`ReadingTextView.swift:307-314`).
+        let (band_to, pill_to, word) = self.targets(width, &text);
+        let far = match (self.band.at(now).or(self.pill.at(now)), band_to.or(pill_to)) {
+            (Some(from), Some(to)) => is_far(from, to),
+            _ => true,
+        };
+        let glide = animate && !far;
+        self.band.set(band_to, glide, now, BAND_GLIDE);
+        self.pill.set(pill_to, glide, now, PILL_GLIDE);
+        if reduce {
+            // En pleine glissade, on saute au bout.
+            self.band.rest();
+            self.pill.rest();
+        }
+        self.animating = scrolling || self.band.moving(now) || self.pill.moving(now);
+        if self.animating {
+            window.request_animation_frame();
+        }
+
+        let origin_x = bounds.origin.x.as_f32() + column_x;
+        let shown_y = bounds.origin.y.as_f32() - self.scroll;
+        let on_window = |r: Rect| rect(origin_x + r.x, shown_y + r.y, r.w, r.h);
+        let mut marks = Vec::new();
+        if let Some(band) = self.band.at(now) {
+            marks.push(Painted {
+                mark: Mark::Band,
+                bounds: on_window(band),
+                color: p.band(),
+                radii: [BAND_RADIUS.min(band.h / 2.0); 4],
+            });
+        }
+        if let Some(pill) = self.pill.at(now) {
+            let radius = PILL_RADIUS.min(pill.h / 2.0);
+            marks.push(Painted {
+                mark: Mark::Pill,
+                bounds: on_window(pill),
+                color: p.pill(),
+                radii: [radius; 4],
+            });
+            // Le remplissage : pendant la lecture, et jamais en contraste.
+            if let (true, Some(color), Some(b)) = (self.snapshot.playing, p.wipe(), &word) {
+                let at = (b.sentence, b.word);
+                // Avec « réduire les animations », le mot entier
+                // (`CursorLine.swift`).
+                let live = if reduce {
+                    1.0
+                } else {
+                    self.snapshot.word_progress
+                };
+                let live = if live.is_nan() { 0.0 } else { live };
+                let progress = match self.wipe_progress {
+                    Some((word, before)) if word == at => before.max(live),
+                    _ => live,
+                };
+                self.wipe_progress = Some((at, progress));
+                if let Some((wipe, radii)) = wipe_rect(pill, b.x, b.width, progress, radius) {
+                    marks.push(Painted {
+                        mark: Mark::Wipe,
+                        bounds: on_window(wipe),
+                        color,
+                        radii,
+                    });
+                }
+            }
+        }
+        self.painted = marks.clone();
+        self.marker_inks.clear();
 
         let mut plan = Plan {
             hitbox,
             bounds,
-            quads: Vec::new(),
+            marks,
             texts: Vec::new(),
         };
         let top = self.scroll - TOP;
         let bottom = self.scroll + bounds.size.height.as_f32();
-        let origin_x = bounds.origin.x.as_f32() + column_x;
         let origin_y = bounds.origin.y.as_f32() + TOP - self.scroll;
         let first = self.layout.lines.partition_point(|l| l.y + l.height < top);
-        let anchor = self.anchor_line();
-        let text = window.text_system().clone();
+        let bound = self.past_bound();
+        let read_block = self.block_of(self.snapshot.sentence);
 
         for i in first..self.layout.lines.len() {
             let line = &self.layout.lines[i];
@@ -782,21 +1112,6 @@ impl ReadingView {
             let glyph = self.fonts.natural(block_style, &text, &self.metrics);
             let glyph_top = line_top + line.height - glyph;
             let baseline = line_top + line.height - block_descent;
-            let pill_top = glyph_top - PILL_PAD.1;
-            let pill_height = glyph + 2.0 * PILL_PAD.1;
-
-            if self.ruler && anchor == Some(i) {
-                plan.quads.push((
-                    rect(
-                        bounds.origin.x.as_f32(),
-                        line_top - 2.0,
-                        bounds.size.width.as_f32(),
-                        line.height + 4.0,
-                    ),
-                    p.band(),
-                    0.0,
-                ));
-            }
 
             if line.words.is_empty() {
                 // Code, tableau : la ligne telle quelle, sans mots suivis.
@@ -811,23 +1126,17 @@ impl ReadingView {
                     .get(k)
                     .map(|s| s.replace(['\n', '\r'], " "))
                     .unwrap_or_default();
-                if self.highlight.is_none()
-                    && self.block_of(self.snapshot.sentence) == Some(line.block)
-                {
-                    plan.quads.push((
-                        rect(
-                            origin_x - PILL_PAD.0,
-                            pill_top,
-                            width + 2.0 * PILL_PAD.0,
-                            pill_height,
-                        ),
-                        p.band(),
-                        PILL_RADIUS,
-                    ));
-                }
-                let style = self.fonts.style(None, kind);
-                let run = self.fonts.run(style, shown.len(), None, p);
-                let shaped = text.shape_line(shown.into(), px(style_size(style)), &[run], None);
+                // Lue si son bloc précède celui de la phrase lue.
+                let ink = if read_block.is_some_and(|read| line.block < read) {
+                    p.past()
+                } else {
+                    p.text()
+                };
+                let run = self
+                    .fonts
+                    .run(block_style, shown.len(), None, ink, p.line());
+                let shaped =
+                    text.shape_line(shown.into(), px(style_size(block_style)), &[run], None);
                 plan.texts.push(Text {
                     origin: point(px(origin_x), px(glyph_top)),
                     line: shaped,
@@ -838,12 +1147,26 @@ impl ReadingView {
             }
 
             if let Some(marker) = &line.marker {
-                // La puce ou le numéro, dans la police du bloc.
-                let style = self.fonts.style(None, kind);
-                let run = self.fonts.run(style, marker.text.len(), None, p);
+                // La puce ou le numéro, dans la police du bloc : lue si le
+                // premier mot de son bloc l'est.
+                let first_word = block
+                    .sentences
+                    .iter()
+                    .flat_map(|s| &s.words)
+                    .map(|w| w.index)
+                    .next();
+                let ink = if first_word.is_some_and(|w| w < bound) {
+                    p.past()
+                } else {
+                    p.text()
+                };
+                self.marker_inks.push((i, ink));
+                let run = self
+                    .fonts
+                    .run(block_style, marker.text.len(), None, ink, p.line());
                 let shaped = text.shape_line(
                     marker.text.clone().into(),
-                    px(style_size(style)),
+                    px(style_size(block_style)),
                     &[run],
                     None,
                 );
@@ -864,25 +1187,6 @@ impl ReadingView {
                 else {
                     continue;
                 };
-                let lit = if self.highlight == Some((b.sentence, b.word)) {
-                    Some(p.pill())
-                } else if self.highlight.is_none() && b.sentence == self.snapshot.sentence {
-                    Some(p.band())
-                } else {
-                    None
-                };
-                if let Some(color) = lit {
-                    plan.quads.push((
-                        rect(
-                            origin_x + b.x - PILL_PAD.0,
-                            pill_top,
-                            b.width + 2.0 * PILL_PAD.0,
-                            pill_height,
-                        ),
-                        color,
-                        PILL_RADIUS,
-                    ));
-                }
                 // Un mot coupé sur plusieurs lignes : chaque boîte montre sa
                 // part du mot entier, décalé de ce que montrent les boîtes
                 // d'avant.
@@ -893,7 +1197,10 @@ impl ReadingView {
                 let (ascent, descent) = self.fonts.metrics(style, &text, &self.metrics);
                 let word_top = baseline - ascent;
                 let word_glyph = ascent + descent;
-                let run = self.fonts.run(style, word.text.len(), Some(word), p);
+                let ink = self.word_ink((b.sentence, b.word), word.index, bound, p);
+                let run = self
+                    .fonts
+                    .run(style, word.text.len(), Some(word), ink, p.line());
                 let shaped = text.shape_line(
                     word.text.clone().into(),
                     px(style_size(style)),
@@ -979,7 +1286,7 @@ impl Render for ReadingView {
     }
 }
 
-/// L'élément qui peint le texte, le mot lu et la règle, et reçoit clic et
+/// L'élément qui peint la bande, la pastille et le texte, et reçoit clic et
 /// molette.
 struct ReadingElement {
     view: Entity<ReadingView>,
@@ -1022,7 +1329,11 @@ impl Element for ReadingElement {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         self.view.update(cx, |view, cx| {
             let p = theme::colors(cx);
-            view.prepare(bounds, hitbox, window, p)
+            let now = cx.background_executor().now();
+            // Réduire les animations : lu ici seulement, que
+            // `desktop::apply` pose.
+            let reduce = cx.reduce_motion();
+            view.prepare(bounds, hitbox, window, p, now, reduce)
         })
     }
 
@@ -1038,8 +1349,14 @@ impl Element for ReadingElement {
     ) {
         let bounds = plan.bounds;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for (quad, color, radius) in &plan.quads {
-                window.paint_quad(fill(*quad, *color).corner_radii(px(*radius)));
+            for mark in &plan.marks {
+                let [top_left, top_right, bottom_right, bottom_left] = mark.radii.map(px);
+                window.paint_quad(fill(mark.bounds, mark.color).corner_radii(Corners {
+                    top_left,
+                    top_right,
+                    bottom_right,
+                    bottom_left,
+                }));
             }
             for text in &plan.texts {
                 // Un mot coupé se rogne à sa boîte ; le reste, au cadre.
