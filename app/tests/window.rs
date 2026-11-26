@@ -412,6 +412,120 @@ fn transport_buttons_send_commands(cx: &mut TestAppContext) {
     );
 }
 
+/// Un clic au milieu d'un élément de la barre, puis un rendu.
+fn click_on(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} est affiché"));
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+}
+
+#[gpui::test]
+fn timeline_click_seeks_to_the_sentence(cx: &mut TestAppContext) {
+    let session = session();
+    open_text(&session, "Un deux. Trois quatre. Cinq six. Sept huit.");
+    let (main, cx) = window(cx, &session, None);
+    tick(cx);
+    let focus = main.read_with(cx, |m, _| m.focus_handle().clone());
+    let timeline = cx
+        .debug_bounds("transport-timeline")
+        .expect("la frise est affichée");
+    assert!(timeline.size.width > px(80.0), "la frise prend la place");
+    // Aux trois quarts de la frise : la phrase 3 (sur 0…3).
+    let at = point(
+        timeline.origin.x + timeline.size.width * 0.75,
+        timeline.center().y,
+    );
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    wait_for(&session, "la phrase sous le clic", |s| s.sentence == 3);
+    assert!(
+        cx.update(|window, _| focus.is_focused(window)),
+        "la frise ne prend pas le focus"
+    );
+}
+
+#[gpui::test]
+fn volume_popover_mutes(cx: &mut TestAppContext) {
+    let session = session();
+    open_text(&session, "Un deux. Trois quatre.");
+    let (_main, cx) = window(cx, &session, None);
+    tick(cx);
+    assert!(!session.snapshot().muted);
+    click_on(cx, "transport-volume");
+    assert!(
+        cx.debug_bounds("volume-slider").is_some(),
+        "la bulle montre le curseur"
+    );
+    click_on(cx, "volume-mute");
+    wait_for(&session, "le son coupé", |s| s.muted);
+}
+
+#[gpui::test]
+fn volume_slider_sets_and_saves_the_volume(cx: &mut TestAppContext) {
+    let session = session();
+    open_text(&session, "Un deux. Trois quatre.");
+    session.send(Request::Command(Command::SetVolume(0.5)));
+    wait_for(&session, "le volume de départ", |s| {
+        (s.volume - 0.5).abs() < 0.001
+    });
+    let (_main, cx) = window(cx, &session, None);
+    tick(cx);
+    click_on(cx, "transport-volume");
+    // Les trois quarts du curseur : 150 %, au pas de 5 %.
+    let slider = cx.debug_bounds("volume-slider").expect("le curseur");
+    let at = point(
+        slider.origin.x + slider.size.width * 0.75,
+        slider.center().y,
+    );
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    draw(cx);
+    wait_for(&session, "le volume du geste", |s| {
+        (s.volume - 1.5).abs() < 0.001
+    });
+    let saved = session.settings().expect("les réglages").volume;
+    assert!(
+        (saved - 1.5).abs() < 0.001,
+        "le volume s'enregistre : {saved}"
+    );
+}
+
+#[gpui::test]
+fn output_menu_lists_the_injected_devices(cx: &mut TestAppContext) {
+    let session = session();
+    open_text(&session, "Un deux. Trois quatre.");
+    let (main, cx) = window(cx, &session, None);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let bar = main.read_with(cx, |m, _| m.bar().clone());
+    bar.update(cx, |bar, cx| {
+        bar.set_output_source(
+            Arc::new(move || {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                vec!["Casque".into()]
+            }),
+            cx,
+        )
+    });
+    tick(cx);
+    assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    assert_eq!(bar.read_with(cx, |b, _| b.outputs().to_vec()), ["Casque"]);
+    let focus = main.read_with(cx, |m, _| m.focus_handle().clone());
+
+    click_on(cx, "transport-output");
+    click_on(cx, "output-Casque");
+    let chosen = session.settings().expect("les réglages").output_device;
+    assert_eq!(chosen, "Casque");
+    assert!(
+        cx.update(|window, _| focus.is_focused(window)),
+        "le menu des sorties rend le focus à la lecture"
+    );
+}
+
 #[gpui::test]
 fn close_key_pauses_and_closes_the_window(cx: &mut TestAppContext) {
     let session = session();

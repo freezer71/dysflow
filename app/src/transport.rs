@@ -1,46 +1,64 @@
-//! La barre de lecture, reprise de la barre du lecteur de l'app Mac
-//! (`ReaderBar`, `MiniPlayerView`, spec des modes d'affichage) :
+//! La barre de lecture du mode moyen, reprise du lecteur Mac (`ReaderBar`,
+//! `ReaderView.swift:204-246`), une pilule posée sous la page :
 //!
 //! ```text
-//! ⏮ (▶) ⏭   0:56 ━━━━━━━━━──────── -2:00   1,1×
+//! ⏮ ▶ ⏭  ━━━━━━━━━╸──┃────────  0:56 / ~2:56  1,1×  🔊  🎧
 //! ```
 //!
-//! Le transport à gauche (phrase précédente, lecture/pause en disque
-//! d'accent, seule touche de couleur de la barre, phrase suivante), puis le
-//! temps écoulé, la frise cliquable, le temps restant estimé, la vitesse
-//! (un menu des vitesses usuelles) ; l'écrou des réglages est dans
-//! l'en-tête, comme sur le Mac. Cibles de 32 px
-//! au moins, pictogrammes de 16 px, disque de 36 px (pictogramme de 18 px) ;
-//! chiffres à chasse fixe (`tnum` d'Atkinson Hyperlegible). Sans document, tout est désactivé (pas caché).
+//! Le transport (phrase précédente, lecture ou pause, phrase suivante), des
+//! boutons de barre ordinaires ; la frise (`timeline::Timeline`), avec les
+//! repères de section, sur toute la place qui reste ; le temps écoulé et la
+//! durée estimée ; la vitesse (un menu des vitesses usuelles) ; le volume,
+//! un curseur dans une bulle ; la sortie audio, un menu. Pictogrammes de
+//! 16 sur des cibles de 32 ; chiffres à chasse fixe (`tnum` de la police
+//! du système). Sans document, tout est désactivé (à 40 %, pas caché).
 //!
 //! Aucun contrôle ne garde le focus : un clic laisse les touches à la vue
 //! de lecture (sinon Espace rappuierait le bouton au lieu de lire).
+//!
+//! La liste des sorties audio vient d'une source posée par `run`
+//! (`set_output_source`) ; les essais n'en posent pas, ou une à eux : aucun
+//! n'énumère les vrais appareils.
 
 use std::sync::Arc;
 
 use dysflow::reader::command::Command;
 use dysflow::reader::handle::Request;
-use dysflow::reader::view::Snapshot;
+use dysflow::reader::settings::SettingsPatch;
+use dysflow::reader::view::{DocView, Snapshot};
 use gpui::{
-    div, prelude::*, px, Context, Entity, FocusHandle, FontWeight, IntoElement, SharedString,
-    Subscription, Window,
+    div, prelude::*, px, Anchor, Context, FocusHandle, FontWeight, IntoElement, SharedString, Task,
+    Window,
 };
-use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_component::slider::{Slider, SliderEvent, SliderState};
-use gpui_component::{Disableable, Sizable};
+use gpui_component::popover::Popover;
+use gpui_component::Icon;
 use gpui_kit_assets::IconName;
 
+use crate::kit::{self, BarButton};
 use crate::session::Session;
 use crate::theme;
+use crate::timeline::{section_marks, Timeline};
 
 /// Les vitesses du menu, comme l'app Mac.
 pub const SPEEDS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
 
-/// La cible de chaque bouton de barre.
-const TARGET: f32 = 32.0;
-/// Le disque de lecture.
-const DISC: f32 = 36.0;
+/// Le volume de l'app, indépendant de celui du système : 0 à 200 %
+/// (`VolumeFormat`, `BarControls.swift:204-222`).
+pub const VOLUME_MAX: f32 = 2.0;
+/// Le pas du volume : 5 %.
+pub const VOLUME_STEP: f32 = 0.05;
+
+/// La largeur du curseur du volume, et le diamètre de son pouce.
+const VOLUME_WIDTH: f32 = 180.0;
+const VOLUME_KNOB: f32 = 14.0;
+/// La place du pourcentage, qui ne fait pas bouger la bulle.
+const VOLUME_TEXT: f32 = 44.0;
+/// La largeur minimale de la frise.
+const TIMELINE_MIN: f32 = 80.0;
+
+/// La sortie qui s'entend : la liste des appareils de sortie, par leur nom.
+pub type OutputSource = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 /// Le temps, à la seconde : « 2:05 », « –:–– » tant qu'il n'est pas connu.
 pub fn time(seconds: Option<f64>) -> String {
@@ -97,144 +115,274 @@ pub fn sentence_at(fraction: f32, sentence_count: usize) -> Option<usize> {
     Some(((f * sentence_count as f32) as usize).min(sentence_count - 1))
 }
 
+/// Le temps écoulé et la durée estimée : « 0:56 / ~2:56 »
+/// (`ReaderView.swift:225`).
+pub fn elapsed_total(elapsed: Option<f64>, total: Option<f64>) -> String {
+    format!("{} / ~{}", time(elapsed), time(total))
+}
+
+/// Le volume sous le pointeur, au pas de 5 %, borné à 0…200 %
+/// (`BarControls.swift:208-222`).
+pub fn volume_at(x: f32, width: f32) -> f32 {
+    if width <= 0.0 || !width.is_finite() || !x.is_finite() {
+        return 0.0;
+    }
+    let raw = (x / width).clamp(0.0, 1.0) * VOLUME_MAX;
+    ((raw / VOLUME_STEP).round() * VOLUME_STEP).clamp(0.0, VOLUME_MAX)
+}
+
+/// Le volume en pour cent : « 85 % ».
+pub fn volume_text(v: f32) -> String {
+    dysflow::tr!(en = "{}%", fr = "{} %", (v * 100.0).round() as i32)
+}
+
+/// Le haut-parleur, barré quand on n'entend rien.
+pub fn volume_icon(volume: f32, muted: bool) -> IconName {
+    if muted || volume <= 0.0 {
+        IconName::VolumeX
+    } else {
+        IconName::Volume2
+    }
+}
+
+/// Un choix du menu des sorties audio.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputChoice {
+    pub title: String,
+    /// Le nom de la sortie ; vide : celle du système.
+    pub value: String,
+}
+
+/// « Sortie du système » en tête, les sorties branchées ensuite ; une sortie
+/// choisie mais débranchée reste listée, et le dit
+/// (`AudioOutput.swift:16-23`).
+pub fn output_choices(devices: &[String], chosen: &str) -> Vec<OutputChoice> {
+    let mut list = vec![OutputChoice {
+        title: dysflow::tr!("System output", "Sortie du système").into(),
+        value: String::new(),
+    }];
+    list.extend(devices.iter().map(|d| OutputChoice {
+        title: d.clone(),
+        value: d.clone(),
+    }));
+    if !chosen.is_empty() && !devices.iter().any(|d| d == chosen) {
+        list.push(OutputChoice {
+            title: dysflow::tr!(en = "{} (disconnected)", fr = "{} (débranchée)", chosen),
+            value: chosen.to_string(),
+        });
+    }
+    list
+}
+
+/// L'icône de la sortie choisie : des écouteurs, sinon une sortie diffusée,
+/// jamais un haut-parleur (c'est celle du volume, sa voisine)
+/// (`AudioOutput.swift:40-44`).
+pub fn output_icon(chosen: &str) -> IconName {
+    let name = chosen.to_lowercase();
+    let worn = [
+        "airpods",
+        "casque",
+        "écouteur",
+        "ecouteur",
+        "headphone",
+        "buds",
+        "beats",
+    ];
+    if worn.iter().any(|w| name.contains(w)) {
+        IconName::Headphones
+    } else {
+        IconName::Cast
+    }
+}
+
+/// L'identifiant d'un choix de sortie, pour les essais : `output-Casque`,
+/// `output-system` pour celle du système.
+fn output_id(value: &str) -> String {
+    if value.is_empty() {
+        "output-system".to_string()
+    } else {
+        format!("output-{value}")
+    }
+}
+
+/// Un pictogramme plein dessiné pour l'app (`app/assets/icons`).
+fn glyph(name: &str) -> Icon {
+    Icon::empty().path(format!("icons/{name}.svg"))
+}
+
 pub struct ReaderBar {
     session: Arc<Session>,
-    /// Où rendre le focus après un geste sur la frise ou le menu.
+    /// Où rendre le focus après un geste sur un menu.
     focus: FocusHandle,
     snapshot: Snapshot,
     sentence_count: usize,
-    timeline: Entity<SliderState>,
-    /// Vrai pendant qu'on fait glisser la frise : la lecture ne la ramène
-    /// pas en arrière.
-    scrubbing: bool,
-    _timeline: Subscription,
+    /// Les repères de section de la frise.
+    marks: Vec<f32>,
+    /// La liste des sorties audio ; sans source, vide.
+    output_source: Option<OutputSource>,
+    outputs: Vec<String>,
+    /// La sortie enregistrée (vide : celle du système).
+    output_device: String,
+    _outputs: Task<()>,
+    /// La bulle du volume est ouverte : son bouton reste choisi.
+    volume_open: bool,
+    /// Le volume du geste, gardé jusqu'à ce que le lecteur le rende : le
+    /// curseur ne revient pas en arrière entre-temps.
+    volume_held: Option<f32>,
 }
 
 impl ReaderBar {
     pub fn new(
         session: Arc<Session>,
         focus: FocusHandle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
     ) -> Self {
-        let timeline = cx.new(|_| SliderState::new().min(0.0).max(1.0).step(0.001));
-        let subscription = cx.subscribe_in(
-            &timeline,
-            window,
-            |bar: &mut Self, _, event: &SliderEvent, window, cx| match event {
-                SliderEvent::Change(_) => bar.scrubbing = true,
-                SliderEvent::Release(value) => {
-                    bar.scrubbing = false;
-                    if let Some(sentence) = sentence_at(value.end(), bar.sentence_count) {
-                        bar.send(Command::SeekTo(sentence));
-                    }
-                    bar.focus.focus(window, cx);
-                }
-            },
-        );
         ReaderBar {
             session,
             focus,
             snapshot: Snapshot::default(),
             sentence_count: 0,
-            timeline,
-            scrubbing: false,
-            _timeline: subscription,
+            marks: Vec::new(),
+            output_source: None,
+            outputs: Vec::new(),
+            output_device: String::new(),
+            _outputs: Task::ready(()),
+            volume_open: false,
+            volume_held: None,
         }
     }
 
     /// Le nouvel état du lecteur ; ne redessine que ce qui a changé.
-    pub fn receive(
-        &mut self,
-        snapshot: &Snapshot,
-        sentence_count: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if *snapshot == self.snapshot && sentence_count == self.sentence_count {
+    pub fn receive(&mut self, snapshot: &Snapshot, document: &DocView, cx: &mut Context<Self>) {
+        let marks = section_marks(document);
+        if *snapshot == self.snapshot
+            && document.sentence_count == self.sentence_count
+            && marks == self.marks
+        {
             return;
         }
-        let progress = snapshot.progress.clamp(0.0, 1.0);
-        if !self.scrubbing && (progress - self.timeline.read(cx).value().end()).abs() > 1e-4 {
-            self.timeline
-                .update(cx, |state, cx| state.set_value(progress, window, cx));
+        // Le lecteur a rendu le volume du geste : il reprend la main.
+        if self
+            .volume_held
+            .is_some_and(|held| (held - snapshot.volume).abs() < 0.001)
+        {
+            self.volume_held = None;
         }
         self.snapshot = snapshot.clone();
-        self.sentence_count = sentence_count;
+        self.sentence_count = document.sentence_count;
+        self.marks = marks;
         cx.notify();
+    }
+
+    /// Pose la source des sorties audio (`run` : les vrais appareils), et
+    /// relit la liste.
+    pub fn set_output_source(&mut self, source: OutputSource, cx: &mut Context<Self>) {
+        self.output_source = Some(source);
+        self.refresh_outputs(cx);
+    }
+
+    /// Relit, sur l'exécuteur d'arrière-plan, les sorties audio et celle
+    /// qui est enregistrée : à la pose de la source et à chaque activation
+    /// de la fenêtre, jamais à intervalles.
+    pub fn refresh_outputs(&mut self, cx: &mut Context<Self>) {
+        let source = self.output_source.clone();
+        let session = Arc::clone(&self.session);
+        self._outputs = cx.spawn(async move |this, cx| {
+            let (devices, chosen) = cx
+                .background_executor()
+                .spawn(async move {
+                    let devices = source.map(|read| read()).unwrap_or_default();
+                    (devices, session.settings().map(|s| s.output_device))
+                })
+                .await;
+            let _ = this.update(cx, |bar, cx| {
+                let chosen = chosen.unwrap_or_else(|| bar.output_device.clone());
+                if bar.outputs != devices || bar.output_device != chosen {
+                    bar.outputs = devices;
+                    bar.output_device = chosen;
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    /// Les sorties audio connues (celles de la source).
+    pub fn outputs(&self) -> &[String] {
+        &self.outputs
     }
 
     fn send(&self, command: Command) {
         self.session.send(Request::Command(command));
     }
 
-    fn icon_button(
+    fn transport_button(
         &self,
         id: &'static str,
-        icon: IconName,
+        icon: Icon,
         tooltip: String,
         command: Command,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let enabled = self.snapshot.has_document;
         div().debug_selector(|| id.to_string()).child(
-            Button::new(id)
-                .ghost()
+            kit::bar_button(id, false, cx)
                 .icon(icon)
-                .with_size(px(16.0))
-                .size(px(TARGET))
-                .rounded(px(10.0))
-                .tab_stop(false)
                 .tooltip(tooltip)
-                .disabled(!enabled)
+                .enabled(self.snapshot.has_document)
                 .on_click(cx.listener(move |bar, _, _, _| bar.send(command.clone()))),
         )
     }
 
     fn play_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = theme::colors(cx);
         let s = &self.snapshot;
         let (icon, label) = if s.playing {
-            (IconName::Pause, dysflow::tr!("Pause", "Pause"))
+            ("pause-fill", dysflow::tr!("Pause", "Pause"))
         } else {
-            (IconName::Play, dysflow::tr!("Play", "Lecture"))
+            ("play-fill", dysflow::tr!("Play", "Lecture"))
         };
-        let disc = ButtonCustomVariant::new(cx)
-            .color(p.accent())
-            .foreground(p.on_accent())
-            .hover(p.accent().opacity(0.85))
-            .active(p.accent().opacity(0.7));
         div().debug_selector(|| "transport-play".to_string()).child(
-            Button::new("transport-play")
-                .custom(disc)
-                .icon(icon)
-                .with_size(px(18.0))
-                .size(px(DISC))
-                .rounded_full()
-                .tab_stop(false)
+            kit::bar_button("transport-play", false, cx)
+                .icon(glyph(icon))
                 .tooltip(format!("{label} ({})", dysflow::tr!("Space", "Espace")))
-                .disabled(!can_play(s))
+                .enabled(can_play(s))
                 .on_click(cx.listener(|bar, _, _, _| bar.send(Command::TogglePlay))),
         )
     }
 
-    fn speed_menu(&self) -> impl IntoElement {
+    fn timeline(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = self.snapshot.has_document;
+        let bar = cx.weak_entity();
+        div()
+            .debug_selector(|| "transport-timeline".to_string())
+            .flex_1()
+            .min_w(px(TIMELINE_MIN))
+            .when(!enabled, |d| d.opacity(kit::DISABLED_OPACITY))
+            .child(
+                Timeline::new("transport-timeline", self.snapshot.progress)
+                    .marks(self.marks.clone())
+                    .enabled(enabled)
+                    .on_seek(move |fraction, _, cx| {
+                        let _ = bar.update(cx, |bar, _| {
+                            if let Some(sentence) = sentence_at(fraction, bar.sentence_count) {
+                                bar.send(Command::SeekTo(sentence));
+                            }
+                        });
+                    }),
+            )
+    }
+
+    fn speed_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.snapshot.speed;
         let session = Arc::clone(&self.session);
         let focus = self.focus.clone();
         div()
             .debug_selector(|| "transport-speed".to_string())
             .child(
-                Button::new("transport-speed")
-                    .ghost()
+                kit::bar_button("transport-speed", false, cx)
                     .label(SharedString::from(speed(current)))
-                    .h(px(TARGET))
-                    .min_w(px(52.0))
-                    .rounded(px(10.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .tab_stop(false)
                     .tooltip(dysflow::tr!("Speed (+ −)", "Vitesse (+ −)"))
-                    .disabled(!self.snapshot.has_document)
+                    .enabled(self.snapshot.has_document)
                     .dropdown_menu(move |menu, _, _| {
                         SPEEDS.iter().fold(menu, |menu, &value| {
                             let session = Arc::clone(&session);
@@ -258,6 +406,201 @@ impl ReaderBar {
                     }),
             )
     }
+
+    /// Le volume : son bouton, choisi tant que la bulle est ouverte. Le
+    /// glyphe tient dans 22 de large, sur une cible de 32 : la barre ne
+    /// bouge pas quand le son se coupe.
+    fn volume_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = &self.snapshot;
+        let enabled = s.has_document;
+        let button = kit::bar_button("transport-volume", self.volume_open && enabled, cx)
+            .icon(volume_icon(s.volume, s.muted))
+            .tooltip(dysflow::tr!("Volume", "Volume"))
+            .enabled(enabled);
+        let trigger = div().debug_selector(|| "transport-volume".to_string());
+        if !enabled {
+            return trigger.child(button);
+        }
+        let bar = cx.weak_entity();
+        let opened = bar.clone();
+        let session = Arc::clone(&self.session);
+        let shown = if s.muted {
+            0.0
+        } else {
+            self.volume_held.unwrap_or(s.volume)
+        };
+        let muted = s.muted;
+        let volume = s.volume;
+        trigger.child(
+            Popover::new("transport-volume-popover")
+                .anchor(Anchor::BottomLeft)
+                .p(px(12.0))
+                .trigger(button)
+                .on_open_change(move |open, _, cx| {
+                    let _ = opened.update(cx, |bar, cx| {
+                        bar.volume_open = *open;
+                        cx.notify();
+                    });
+                })
+                .content(move |_, _, cx| {
+                    volume_popover(
+                        VolumeState {
+                            shown,
+                            volume,
+                            muted,
+                        },
+                        bar.clone(),
+                        Arc::clone(&session),
+                        cx,
+                    )
+                }),
+        )
+    }
+
+    /// La sortie audio : son icône, et la liste au clic.
+    fn output_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chosen = self.output_device.clone();
+        let shown = if chosen.is_empty() {
+            dysflow::tr!("System", "Système").to_string()
+        } else {
+            chosen.clone()
+        };
+        let choices = output_choices(&self.outputs, &chosen);
+        let session = Arc::clone(&self.session);
+        let focus = self.focus.clone();
+        let bar = cx.weak_entity();
+        div()
+            .debug_selector(|| "transport-output".to_string())
+            .child(
+                kit::bar_button("transport-output", false, cx)
+                    .icon(output_icon(&chosen))
+                    .tooltip(dysflow::tr!(
+                        en = "Audio output: {}",
+                        fr = "Sortie audio : {}",
+                        shown
+                    ))
+                    .enabled(self.snapshot.has_document)
+                    .dropdown_menu(move |menu, _, _| {
+                        choices.iter().fold(menu, |menu, choice| {
+                            let session = Arc::clone(&session);
+                            let focus = focus.clone();
+                            let bar = bar.clone();
+                            let title = choice.title.clone();
+                            let value = choice.value.clone();
+                            let id = output_id(&value);
+                            menu.item(
+                                PopupMenuItem::element(move |_, _| {
+                                    let id = id.clone();
+                                    div().debug_selector(move || id).child(title.clone())
+                                })
+                                .checked(choice.value == chosen)
+                                .on_click(move |_, window, cx| {
+                                    let patch = SettingsPatch {
+                                        output_device: Some(value.clone()),
+                                        ..Default::default()
+                                    };
+                                    let _ = session.post(move |reader| {
+                                        reader.update_settings(&patch, std::time::Instant::now())
+                                    });
+                                    let _ = bar.update(cx, |bar, cx| {
+                                        // Une relecture en cours rendrait l'ancienne sortie.
+                                        bar._outputs = Task::ready(());
+                                        bar.output_device = value.clone();
+                                        cx.notify();
+                                    });
+                                    focus.focus(window, cx);
+                                }),
+                            )
+                        })
+                    }),
+            )
+    }
+}
+
+/// Ce que montre la bulle du volume.
+struct VolumeState {
+    /// Le volume affiché : 0 son coupé, sinon celui du geste ou du lecteur.
+    shown: f32,
+    /// Le volume du lecteur, pour l'icône.
+    volume: f32,
+    muted: bool,
+}
+
+/// La bulle du volume (`VolumePopover`, `BarControls.swift:268-298`) :
+/// couper le son, le curseur, le pourcentage.
+fn volume_popover(
+    state: VolumeState,
+    bar: gpui::WeakEntity<ReaderBar>,
+    session: Arc<Session>,
+    cx: &mut gpui::App,
+) -> impl IntoElement {
+    let label = if state.muted {
+        dysflow::tr!("Unmute", "Rétablir le son")
+    } else {
+        dysflow::tr!("Mute", "Couper le son")
+    };
+    let mute = Arc::clone(&session);
+    let changed = bar.clone();
+    let committed = bar;
+    div()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .text_size(px(13.0))
+        .text_color(theme::colors(cx).chrome())
+        .child(
+            div().debug_selector(|| "volume-mute".to_string()).child(
+                kit::bar_button("volume-mute", false, cx)
+                    .icon(volume_icon(state.volume, state.muted))
+                    .tooltip(label)
+                    .on_click(move |_, _, _| {
+                        mute.send(Request::Command(Command::ToggleMute));
+                    }),
+            ),
+        )
+        .child(
+            div()
+                .debug_selector(|| "volume-slider".to_string())
+                .w(px(VOLUME_WIDTH))
+                .child(
+                    Timeline::new("volume-slider", state.shown / VOLUME_MAX)
+                        .knob(VOLUME_KNOB)
+                        .on_change(move |fraction, _, cx| {
+                            let v = volume_at(fraction, 1.0);
+                            let _ = changed.update(cx, |bar, cx| {
+                                if bar.volume_held != Some(v) {
+                                    bar.volume_held = Some(v);
+                                    bar.send(Command::SetVolume(v));
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .on_seek(move |fraction, _, cx| {
+                            let v = volume_at(fraction, 1.0);
+                            let _ = committed.update(cx, |bar, cx| {
+                                bar.volume_held = Some(v);
+                                bar.send(Command::SetVolume(v));
+                                let patch = SettingsPatch {
+                                    volume: Some(v),
+                                    ..Default::default()
+                                };
+                                let _ = bar.session.post(move |reader| {
+                                    reader.update_settings(&patch, std::time::Instant::now())
+                                });
+                                cx.notify();
+                            });
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .min_w(px(VOLUME_TEXT))
+                .flex()
+                .justify_end()
+                .font_weight(FontWeight::MEDIUM)
+                .font_features(crate::settings::tabular())
+                .child(volume_text(state.shown)),
+        )
 }
 
 impl Render for ReaderBar {
@@ -265,35 +608,25 @@ impl Render for ReaderBar {
         let p = theme::colors(cx);
         let s = self.snapshot.clone();
         let enabled = s.has_document;
-        let figures = |text: String| {
-            div()
-                .flex_none()
-                .min_w(px(40.0))
-                .text_color(p.muted())
-                .font_weight(FontWeight::MEDIUM)
-                // Les chiffres ne dansent pas d'une seconde à l'autre : ceux
-                // à chasse fixe de la police de l'interface (embarquée,
-                // partout la même), pas une police du système.
-                .font_features(crate::settings::tabular())
-                .text_size(px(12.0))
-                .child(text)
-        };
-        let previous = self.icon_button(
+        let previous = self.transport_button(
             "transport-previous",
-            IconName::SkipBack,
+            glyph("backward-end-fill"),
             dysflow::tr!("Previous sentence (←)", "Phrase précédente (←)").into(),
             Command::Sentences(-1),
             cx,
         );
-        let next = self.icon_button(
+        let next = self.transport_button(
             "transport-next",
-            IconName::SkipForward,
+            glyph("forward-end-fill"),
             dysflow::tr!("Next sentence (→)", "Phrase suivante (→)").into(),
             Command::Sentences(1),
             cx,
         );
         let play = self.play_button(cx);
-        let speed = self.speed_menu();
+        let timeline = self.timeline(cx);
+        let speed = self.speed_menu(cx);
+        let volume = self.volume_button(cx);
+        let output = self.output_menu(cx);
         div()
             .flex()
             .items_center()
@@ -302,30 +635,32 @@ impl Render for ReaderBar {
             .py(px(6.0))
             .rounded(px(22.0))
             .bg(p.surface())
+            .when_some(p.edge(), |bar, edge| bar.border_1().border_color(edge))
             .text_size(px(13.0))
             .text_color(p.chrome())
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .gap(px(2.0))
                     .child(previous)
                     .child(play)
                     .child(next),
             )
-            .child(figures(time(s.elapsed)))
+            .child(timeline)
             .child(
-                div().flex_1().min_w(px(80.0)).child(
-                    Slider::new(&self.timeline)
-                        .tab_stop(false)
-                        .disabled(!enabled)
-                        .bg(p.accent())
-                        .text_color(p.accent())
-                        .accessibility_label(dysflow::tr!("Progress", "Progression")),
-                ),
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .font_weight(FontWeight::MEDIUM)
+                    // Les chiffres ne dansent pas d'une seconde à l'autre.
+                    .font_features(crate::settings::tabular())
+                    .when(!enabled, |d| d.opacity(kit::DISABLED_OPACITY))
+                    .child(elapsed_total(s.elapsed, s.total)),
             )
-            .child(figures(remaining(s.elapsed, s.total)))
             .child(speed)
+            .child(volume)
+            .child(output)
     }
 }
 
@@ -352,6 +687,23 @@ mod tests {
         assert_eq!(speed(1.25), format!("1{sep}25×"));
         assert_eq!(speed(1.1), format!("1{sep}1×"));
         assert_eq!(speed(0.75), format!("0{sep}75×"));
+    }
+
+    #[test]
+    fn bar_texts_and_choices() {
+        assert_eq!(elapsed_total(Some(56.0), Some(176.0)), "0:56 / ~2:56");
+        assert_eq!(elapsed_total(None, None), "–:–– / ~–:––");
+        assert_eq!(volume_at(90.0, 180.0), 1.0);
+        assert_eq!(volume_at(-5.0, 180.0), 0.0);
+        assert_eq!(volume_at(1000.0, 180.0), 2.0);
+        assert_eq!(volume_icon(0.0, false), IconName::VolumeX);
+        assert_eq!(output_icon("Casque de Léa"), IconName::Headphones);
+        assert_eq!(output_icon("Haut-parleurs"), IconName::Cast);
+        let c = output_choices(&["A".into()], "B");
+        assert_eq!(
+            c.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(),
+            ["", "A", "B"]
+        );
     }
 
     #[test]

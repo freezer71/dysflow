@@ -17,7 +17,8 @@
 //!
 //! La fenêtre suit l'apparence du système (`observe_window_appearance`) et,
 //! à chaque activation, relit ses réglages d'accessibilité
-//! (`desktop::refresh` : contraste, animations) ;
+//! (`desktop::refresh` : contraste, animations) et les sorties audio de la
+//! barre (`ReaderBar::refresh_outputs`) ;
 //! le thème choisi dans les réglages, la langue de l'interface et les
 //! réglages de lecture s'appliquent dès qu'ils sont enregistrés.
 
@@ -371,9 +372,11 @@ impl MainWindow {
     }
 
     /// La fenêtre redevient active (l'utilisateur revient, par exemple, des
-    /// Réglages Système) : les réglages d'accessibilité se relisent.
+    /// Réglages Système) : les réglages d'accessibilité se relisent, et la
+    /// barre relit les sorties audio (un casque branché entre-temps).
     pub fn window_activated(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         crate::desktop::refresh(cx);
+        self.bar.update(cx, |bar, cx| bar.refresh_outputs(cx));
     }
 
     /// ⌘, ou l'écrou de l'en-tête : les réglages s'ouvrent à droite de la lecture, avec
@@ -936,7 +939,7 @@ impl MainWindow {
     /// Le nouvel état publié : la barre, le titre de la fenêtre et le fil
     /// d'Ariane de l'en-tête.
     fn sync(&mut self, reading: &Entity<ReadingView>, window: &mut Window, cx: &mut Context<Self>) {
-        let (snapshot, count, title, breadcrumb) = {
+        let (snapshot, document, title, breadcrumb) = {
             let r = reading.read(cx);
             let breadcrumb = if r.snapshot().has_document {
                 frame::breadcrumb(r.document(), r.snapshot().section)
@@ -945,14 +948,14 @@ impl MainWindow {
             };
             (
                 r.snapshot().clone(),
-                r.document().sentence_count,
+                Arc::clone(r.document()),
                 r.document().title.clone(),
                 breadcrumb,
             )
         };
         self.breadcrumb = breadcrumb;
         self.bar
-            .update(cx, |bar, cx| bar.receive(&snapshot, count, window, cx));
+            .update(cx, |bar, cx| bar.receive(&snapshot, &document, cx));
         self.search.update(cx, |s, cx| s.receive(&snapshot, cx));
         if self.panel == Some(Panel::Settings) {
             self.settings

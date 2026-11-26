@@ -17,6 +17,7 @@ pub mod session;
 pub mod settings;
 pub mod startup;
 pub mod theme;
+pub mod timeline;
 pub mod transport;
 pub mod window;
 
@@ -36,12 +37,15 @@ use crate::session::Session;
 use crate::window::MainWindow;
 
 // Les icônes de la barre qui ne sont pas dans le jeu par défaut de
-// gpui-component (`FolderOpen` et `Settings` y sont déjà).
+// gpui-component (`FolderOpen` et `Settings` y sont déjà). Le transport,
+// lui, a ses symboles pleins (`OWN_ICONS`).
 gpui_kit_assets::icon_assets!(
     ExtraIcons,
     [
-        SkipBack,
-        SkipForward,
+        Volume2,
+        VolumeX,
+        Headphones,
+        Cast,
         ClipboardPaste,
         CircleQuestionMark,
         List,
@@ -52,7 +56,8 @@ gpui_kit_assets::icon_assets!(
 );
 
 /// Les dessins propres à l'app (`app/assets/icons`), embarqués : la marque
-/// de Dysflow, en une encre que GPUI teinte.
+/// de Dysflow et les symboles pleins du transport, en une encre que GPUI
+/// teinte.
 const OWN_ICONS: &[(&str, &[u8])] = &[
     (
         "icons/dysflow-mark.svg",
@@ -61,6 +66,22 @@ const OWN_ICONS: &[(&str, &[u8])] = &[
     (
         "icons/dysflow-mark-small.svg",
         include_bytes!("../assets/icons/dysflow-mark-small.svg"),
+    ),
+    (
+        "icons/play-fill.svg",
+        include_bytes!("../assets/icons/play-fill.svg"),
+    ),
+    (
+        "icons/pause-fill.svg",
+        include_bytes!("../assets/icons/pause-fill.svg"),
+    ),
+    (
+        "icons/backward-end-fill.svg",
+        include_bytes!("../assets/icons/backward-end-fill.svg"),
+    ),
+    (
+        "icons/forward-end-fill.svg",
+        include_bytes!("../assets/icons/forward-end-fill.svg"),
     ),
 ];
 
@@ -225,7 +246,14 @@ pub fn run(path: Option<PathBuf>) {
             // modèle de voix ne servirait à rien.
             let reply = startup::first_launch(&session);
             if let Some(main) = slot.borrow().clone() {
-                main.update(cx, |m, cx| m.watch_voice_setup(reply, cx));
+                main.update(cx, |m, cx| {
+                    m.watch_voice_setup(reply, cx);
+                    // Les vraies sorties audio : ici seulement, les essais
+                    // n'en énumèrent jamais.
+                    m.bar().clone().update(cx, |bar, cx| {
+                        bar.set_output_source(Arc::new(dysflow::audio::player::output_devices), cx)
+                    });
+                });
             }
             cx.activate(true);
         });
