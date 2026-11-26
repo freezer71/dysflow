@@ -1272,7 +1272,6 @@ impl Render for MainWindow {
                         .items_center()
                         .justify_center()
                         .p(px(16.0))
-                        .bg(p.overlay())
                         .child(help::card(command_modifier(), p)),
                 )
             });
@@ -1287,7 +1286,6 @@ impl Render for MainWindow {
                     this.open(path.clone(), cx);
                 }
             }))
-            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(p.drop_target()))
             .size_full()
             .flex()
             .flex_col()

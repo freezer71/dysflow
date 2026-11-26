@@ -167,11 +167,8 @@ impl Fonts {
     }
 
     fn run(&self, style: TextStyle, len: usize, word: Option<&WordView>, p: &Palette) -> TextRun {
-        let color = if word.is_some_and(|w| w.link) {
-            p.link()
-        } else {
-            p.text()
-        };
+        // Les liens gardent la couleur du texte (Felt) ; leur trait vient plus tard.
+        let color = p.text();
         TextRun {
             len,
             font: self.font(style),
@@ -691,7 +688,7 @@ impl ReadingView {
                         bounds.size.width.as_f32(),
                         line.height + 4.0,
                     ),
-                    p.ruler(),
+                    p.band(),
                     0.0,
                 ));
             }
@@ -719,7 +716,7 @@ impl ReadingView {
                             width + 2.0 * PILL_PAD.0,
                             pill_height,
                         ),
-                        p.sentence(),
+                        p.band(),
                         PILL_RADIUS,
                     ));
                 }
@@ -745,9 +742,9 @@ impl ReadingView {
                     continue;
                 };
                 let lit = if self.highlight == Some((b.sentence, b.word)) {
-                    Some(p.word())
+                    Some(p.pill())
                 } else if self.highlight.is_none() && b.sentence == self.snapshot.sentence {
-                    Some(p.sentence())
+                    Some(p.band())
                 } else {
                     None
                 };

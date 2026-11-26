@@ -353,6 +353,35 @@ fn theme_system_follows_appearance(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn increase_contrast_overrides_an_imposed_theme(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let component_background = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| gpui_component::Theme::global(cx).background)
+    };
+
+    // « Augmenter le contraste » passe devant un thème imposé.
+    let page = open_settings(&main, cx);
+    page.update(cx, |p, cx| p.set_theme(Theme::Light, cx));
+    settle(cx);
+    cx.update(|_, cx| theme::set_increase_contrast(true, cx));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| theme::appearance(cx)),
+        Appearance::Contrast
+    );
+    assert_eq!(component_background(cx), theme::CONTRAST.background());
+    assert!(cx.update(|_, cx| gpui_component::Theme::global(cx).is_dark()));
+
+    // Le contraste retiré, le thème imposé revient.
+    cx.update(|_, cx| theme::set_increase_contrast(false, cx));
+    settle(cx);
+    assert_eq!(cx.update(|_, cx| theme::appearance(cx)), Appearance::Light);
+    assert_eq!(component_background(cx), theme::LIGHT.background());
+}
+
+#[gpui::test]
 fn preview_never_plays_in_tests(cx: &mut TestAppContext) {
     let _serial = serial();
     let session = session();

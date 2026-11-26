@@ -117,7 +117,7 @@ impl ListDelegate for ContentsDelegate {
             } else {
                 FontWeight::NORMAL
             })
-            .text_color(if enabled { p.text() } else { p.disabled() })
+            .text_color(if enabled { p.text() } else { p.muted() })
             .child(if row.title.trim().is_empty() {
                 dysflow::tr!("Untitled", "Sans titre").to_string()
             } else {

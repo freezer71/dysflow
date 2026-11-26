@@ -1365,7 +1365,7 @@ impl Render for SettingsPage {
                             .mt(px(16.0))
                             .p(px(12.0))
                             .rounded(px(10.0))
-                            .bg(p.drop_target())
+                            .bg(p.hover())
                             .text_size(px(12.0))
                             .text_color(p.text())
                             .child(tr!(

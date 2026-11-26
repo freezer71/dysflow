@@ -4,9 +4,9 @@
 //!
 //! Elles s'enregistrent au démarrage dans le système de texte de GPUI
 //! (`register`) : le texte s'affiche pareil sous macOS, Windows et Linux,
-//! qu'elles soient installées ou non. Atkinson Hyperlegible sert aussi à
-//! l'interface (`theme::UI_FONT`), ses chiffres à chasse fixe (`tnum`) au
-//! temps de la barre de lecture.
+//! qu'elles soient installées ou non. L'interface, elle, n'est plus en
+//! Atkinson Hyperlegible : elle prend la police du système
+//! (`theme::UI_FONT`), comme l'app Mac.
 
 use std::borrow::Cow;
 
