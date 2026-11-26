@@ -25,12 +25,18 @@ use gpui::{
     Styled, Task, TextAlign, TextRun, Window, WindowTextSystem,
 };
 
-use crate::layout::{lay_out, Layout, Line, Measure, WordBox};
+use crate::layout::{felt_space, lay_out, BlockSpace, Layout, Line, Measure, WordBox};
 use crate::session::Session;
 use crate::theme::{self, Palette};
 
-/// Marge autour du texte, en pixels.
-const PAD: f32 = 24.0;
+/// Le bord du texte de chaque côté, comme sur le Mac : 22
+/// (`PanelGeometry.horizontalPadding`) + 8 (`textContainerInset`) + 5
+/// (`lineFragmentPadding`).
+pub const SIDE: f32 = 35.0;
+/// L'air au-dessus du texte, et sous lui (`textContainerInset`).
+pub const TOP: f32 = 4.0;
+/// La colonne la plus large : la fenêtre du Mac fait 760 au plus.
+pub const COLUMN_MAX: f32 = 760.0 - 2.0 * SIDE;
 /// L'air autour du mot, dans son fond arrondi (`ReadingTextView.pillPadding`).
 const PILL_PAD: (f32, f32) = (5.0, 4.0);
 const PILL_RADIUS: f32 = 6.0;
@@ -40,6 +46,8 @@ const ANCHOR: f32 = 0.35;
 /// Relecture de l'instantané pendant la lecture, et sinon.
 const FAST: Duration = Duration::from_millis(16);
 const SLOW: Duration = Duration::from_millis(250);
+/// La taille du code (en bloc et en ligne), en part de la taille de lecture.
+const MONO_SCALE: f32 = 0.85;
 /// Au-delà, le cache des largeurs repart de zéro.
 const CACHE_LIMIT: usize = 100_000;
 
@@ -122,17 +130,22 @@ impl Fonts {
         }
     }
 
+    /// La taille du texte d'un bloc : les titres plus grands, le code et
+    /// les tableaux à 0,85 (`DocumentLayout.swift:43`).
     fn size_of(&self, kind: &BlockKindView) -> f32 {
         match kind {
             BlockKindView::Heading { level: 1 } => self.size * 1.6,
             BlockKindView::Heading { level: 2 } => self.size * 1.35,
             BlockKindView::Heading { .. } => self.size * 1.15,
+            BlockKindView::Code { .. } | BlockKindView::TableRow { .. } => self.size * MONO_SCALE,
             _ => self.size,
         }
     }
 
-    fn line_height(&self, kind: &BlockKindView) -> f32 {
-        self.size_of(kind) * self.line_multiple
+    /// La hauteur de ligne avant toute mesure de la police : une hauteur
+    /// naturelle estimée à 1,3 fois la taille.
+    fn estimated_line_height(&self, kind: &BlockKindView) -> f32 {
+        1.3 * self.size_of(kind) * self.line_multiple
     }
 
     fn style(&self, word: Option<&WordView>, kind: &BlockKindView) -> TextStyle {
@@ -140,14 +153,48 @@ impl Fonts {
             kind,
             BlockKindView::Code { .. } | BlockKindView::TableRow { .. }
         );
+        let mono = verbatim || word.is_some_and(|w| w.code);
+        // Le code en ligne aussi, même dans un titre.
+        let size = if mono {
+            self.size * MONO_SCALE
+        } else {
+            self.size_of(kind)
+        };
         TextStyle {
             bold: matches!(kind, BlockKindView::Heading { .. })
                 || matches!(kind, BlockKindView::TableRow { header: true })
                 || word.is_some_and(|w| w.strong),
             italic: word.is_some_and(|w| w.italic),
-            mono: verbatim || word.is_some_and(|w| w.code),
-            size: (self.size_of(kind) * 100.0).round() as u32,
+            mono,
+            size: (size * 100.0).round() as u32,
         }
+    }
+
+    /// L'ascendante et la descendante (positive) d'un style, lues dans la
+    /// police réelle (en cache).
+    fn metrics(
+        &self,
+        style: TextStyle,
+        text: &WindowTextSystem,
+        cache: &RefCell<Metrics>,
+    ) -> (f32, f32) {
+        if let Some(m) = cache.borrow().get(&style) {
+            return *m;
+        }
+        let id = text.resolve_font(&self.font(style));
+        let size = px(style_size(style));
+        let m = (
+            text.ascent(id, size).as_f32(),
+            text.descent(id, size).as_f32().abs(),
+        );
+        cache.borrow_mut().insert(style, m);
+        m
+    }
+
+    /// La hauteur naturelle d'un style.
+    fn natural(&self, style: TextStyle, text: &WindowTextSystem, cache: &RefCell<Metrics>) -> f32 {
+        let (ascent, descent) = self.metrics(style, text, cache);
+        natural_height(ascent, descent)
     }
 
     fn font(&self, style: TextStyle) -> Font {
@@ -184,6 +231,8 @@ impl Fonts {
 }
 
 type Widths = HashMap<TextStyle, HashMap<String, f32>>;
+/// Ascendante et descendante, par style.
+type Metrics = HashMap<TextStyle, (f32, f32)>;
 
 /// La mesure par le système de texte de GPUI, avec cache : la largeur d'un
 /// texte dans un style (l'espace comprise) ne se demande qu'une fois.
@@ -191,6 +240,7 @@ struct GpuiMeasure<'a> {
     text: &'a WindowTextSystem,
     fonts: &'a Fonts,
     widths: &'a RefCell<Widths>,
+    metrics: &'a RefCell<Metrics>,
 }
 
 impl Measure for GpuiMeasure<'_> {
@@ -219,8 +269,15 @@ impl Measure for GpuiMeasure<'_> {
         width
     }
 
+    /// La hauteur naturelle de la police du bloc, multipliée comme le
+    /// `lineHeightMultiple` du Mac (`DocumentLayout.swift:176`).
     fn line_height(&self, kind: &BlockKindView) -> f32 {
-        self.fonts.line_height(kind)
+        let style = self.fonts.style(None, kind);
+        self.fonts.natural(style, self.text, self.metrics) * self.fonts.line_multiple
+    }
+
+    fn space(&self, kind: &BlockKindView) -> BlockSpace {
+        felt_space(kind, self.fonts.size)
     }
 }
 
@@ -231,6 +288,25 @@ struct LayoutKey {
     /// Largeur au demi-pixel.
     width: i64,
     fonts: Fonts,
+}
+
+/// La colonne du texte dans une vue de `view_width` : son abscisse et sa
+/// largeur. Elle fait au plus `COLUMN_MAX`, centrée, à `SIDE` des bords au
+/// moins.
+pub fn column(view_width: f32) -> (f32, f32) {
+    let w = if view_width.is_finite() {
+        view_width
+    } else {
+        0.0
+    };
+    let width = COLUMN_MAX.min(w - 2.0 * SIDE).max(0.0);
+    (SIDE.max((w - width) / 2.0), width)
+}
+
+/// La hauteur naturelle d'une police, celle que TextKit multiplie par
+/// `lineHeightMultiple`.
+pub fn natural_height(ascent: f32, descent: f32) -> f32 {
+    ascent + descent.abs()
 }
 
 /// Ce que la vue peint à une image : préparé en `prepaint`, peint ensuite.
@@ -257,7 +333,11 @@ pub struct ReadingView {
     fonts: Fonts,
     ruler: bool,
     widths: RefCell<Widths>,
+    /// Les métriques des polices, par style.
+    metrics: RefCell<Metrics>,
     layout: Layout,
+    /// La hauteur de ligne d'un paragraphe, à la dernière mise en page.
+    paragraph_line: Option<f32>,
     layout_key: Option<LayoutKey>,
     layout_passes: usize,
     updates: usize,
@@ -295,7 +375,9 @@ impl ReadingView {
             fonts: Fonts::of(&settings, cx),
             ruler: settings.reading_ruler,
             widths: RefCell::default(),
+            metrics: RefCell::default(),
             layout: Layout::default(),
+            paragraph_line: None,
             layout_key: None,
             layout_passes: 0,
             updates: 0,
@@ -351,8 +433,20 @@ impl ReadingView {
         crate::editor::EditorFont {
             family: self.fonts.family.clone(),
             size: self.fonts.size_of(&kind),
-            line_height: self.fonts.line_height(&kind),
+            line_height: self.paragraph_line_height(),
         }
+    }
+
+    /// La hauteur de ligne d'un paragraphe : celle de la dernière mise en
+    /// page, ou une estimée avant la première.
+    fn paragraph_line_height(&self) -> f32 {
+        self.paragraph_line
+            .unwrap_or_else(|| self.fonts.estimated_line_height(&BlockKindView::Paragraph))
+    }
+
+    /// La colonne du texte à la dernière image (`column` de sa largeur).
+    pub fn column(&self) -> (f32, f32) {
+        column(self.bounds.map_or(0.0, |b| b.size.width.as_f32()))
     }
 
     /// Vrai si la règle sous la ligne lue est montrée.
@@ -428,9 +522,10 @@ impl ReadingView {
                 .find(|b| b.sentence == sentence && b.word == word)
                 .map(|b| (line, b))
         })?;
+        let (column_x, _) = self.column();
         Some(point(
-            bounds.origin.x + px(PAD + b.x + b.width / 2.0),
-            bounds.origin.y + px(PAD + line.y - self.scroll + line.height / 2.0),
+            bounds.origin.x + px(column_x + b.x + b.width / 2.0),
+            bounds.origin.y + px(TOP + line.y - self.scroll + line.height / 2.0),
         ))
     }
 
@@ -487,15 +582,15 @@ impl ReadingView {
 
     fn click_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(bounds) = self.bounds else { return };
-        let x = (position.x - bounds.origin.x).as_f32() - PAD;
-        let y = (position.y - bounds.origin.y).as_f32() - PAD + self.scroll;
+        let x = (position.x - bounds.origin.x).as_f32() - self.column().0;
+        let y = (position.y - bounds.origin.y).as_f32() - TOP + self.scroll;
         if let Some((sentence, word)) = self.layout.hit(x, y) {
             self.seek(sentence, word, cx);
         }
     }
 
     fn scroll_by(&mut self, delta: ScrollDelta, cx: &mut Context<Self>) {
-        let line = px(self.fonts.line_height(&BlockKindView::Paragraph));
+        let line = px(self.paragraph_line_height());
         let dy = delta.pixel_delta(line).y.as_f32();
         if dy == 0.0 || !dy.is_finite() {
             return;
@@ -508,7 +603,7 @@ impl ReadingView {
 
     fn max_scroll(&self) -> f32 {
         let viewport = self.bounds.map_or(0.0, |b| b.size.height.as_f32());
-        (self.layout.height + 2.0 * PAD - viewport).max(0.0)
+        (self.layout.height + 2.0 * TOP - viewport).max(0.0)
     }
 
     /// Le mot lu, d'après l'instantané : `Snapshot.word` est l'index global
@@ -596,7 +691,7 @@ impl ReadingView {
             return;
         }
         self.anchor_y = Some((y, viewport));
-        let wanted = PAD + y + height / 2.0 - viewport * ANCHOR;
+        let wanted = TOP + y + height / 2.0 - viewport * ANCHOR;
         self.scroll = wanted.clamp(0.0, self.max_scroll());
     }
 
@@ -610,10 +705,12 @@ impl ReadingView {
         if self.layout_key.as_ref() == Some(&key) {
             return;
         }
-        let font_changed = self
-            .layout_key
-            .as_ref()
-            .is_none_or(|old| old.fonts.family != key.fonts.family);
+        let font_changed = self.layout_key.as_ref().is_none_or(|old| {
+            old.fonts.family != key.fonts.family || old.fonts.mono != key.fonts.mono
+        });
+        if font_changed {
+            self.metrics.borrow_mut().clear();
+        }
         if font_changed
             || self
                 .widths
@@ -630,9 +727,11 @@ impl ReadingView {
             text: &text,
             fonts: &self.fonts,
             widths: &self.widths,
+            metrics: &self.metrics,
         };
         // L'interligne est déjà dans la hauteur de ligne de la mesure.
         self.layout = lay_out(&self.document, width, 0, &measure);
+        self.paragraph_line = Some(measure.line_height(&BlockKindView::Paragraph));
         self.layout_passes += 1;
         self.layout_key = Some(key);
         self.scroll = self.scroll.clamp(0.0, self.max_scroll());
@@ -647,7 +746,7 @@ impl ReadingView {
         p: &Palette,
     ) -> Plan {
         self.bounds = Some(bounds);
-        let width = bounds.size.width.as_f32() - 2.0 * PAD;
+        let (column_x, width) = column(bounds.size.width.as_f32());
         self.ensure_layout(width, window);
         self.place(false);
 
@@ -657,10 +756,10 @@ impl ReadingView {
             quads: Vec::new(),
             texts: Vec::new(),
         };
-        let top = self.scroll - PAD;
+        let top = self.scroll - TOP;
         let bottom = self.scroll + bounds.size.height.as_f32();
-        let origin_x = bounds.origin.x.as_f32() + PAD;
-        let origin_y = bounds.origin.y.as_f32() + PAD - self.scroll;
+        let origin_x = bounds.origin.x.as_f32() + column_x;
+        let origin_y = bounds.origin.y.as_f32() + TOP - self.scroll;
         let first = self.layout.lines.partition_point(|l| l.y + l.height < top);
         let anchor = self.anchor_line();
         let text = window.text_system().clone();
@@ -675,9 +774,15 @@ impl ReadingView {
             };
             let kind = &block.kind;
             let line_top = origin_y + line.y;
-            let size = self.fonts.size_of(kind);
-            let glyph = size * 1.3;
-            let pill_top = line_top + (line.height - glyph) / 2.0 - PILL_PAD.1;
+            // Les glyphes posent au bas de la ligne, sur leur hauteur
+            // naturelle, comme TextKit avec `lineHeightMultiple` : c'est la
+            // boîte des glyphes, de `glyph_top` sur `glyph`.
+            let block_style = self.fonts.style(None, kind);
+            let (_, block_descent) = self.fonts.metrics(block_style, &text, &self.metrics);
+            let glyph = self.fonts.natural(block_style, &text, &self.metrics);
+            let glyph_top = line_top + line.height - glyph;
+            let baseline = line_top + line.height - block_descent;
+            let pill_top = glyph_top - PILL_PAD.1;
             let pill_height = glyph + 2.0 * PILL_PAD.1;
 
             if self.ruler && anchor == Some(i) {
@@ -722,14 +827,32 @@ impl ReadingView {
                 }
                 let style = self.fonts.style(None, kind);
                 let run = self.fonts.run(style, shown.len(), None, p);
-                let shaped = text.shape_line(shown.into(), px(size), &[run], None);
+                let shaped = text.shape_line(shown.into(), px(style_size(style)), &[run], None);
                 plan.texts.push(Text {
-                    origin: point(px(origin_x), px(line_top)),
+                    origin: point(px(origin_x), px(glyph_top)),
                     line: shaped,
-                    height: px(line.height),
+                    height: px(glyph),
                     clip: None,
                 });
                 continue;
+            }
+
+            if let Some(marker) = &line.marker {
+                // La puce ou le numéro, dans la police du bloc.
+                let style = self.fonts.style(None, kind);
+                let run = self.fonts.run(style, marker.text.len(), None, p);
+                let shaped = text.shape_line(
+                    marker.text.clone().into(),
+                    px(style_size(style)),
+                    &[run],
+                    None,
+                );
+                plan.texts.push(Text {
+                    origin: point(px(origin_x + marker.x), px(glyph_top)),
+                    line: shaped,
+                    height: px(glyph),
+                    clip: None,
+                });
             }
 
             for (j, b) in line.words.iter().enumerate() {
@@ -765,14 +888,24 @@ impl ReadingView {
                 // d'avant.
                 let offset = if j == 0 { self.split_offset(i, b) } else { 0.0 };
                 let style = self.fonts.style(Some(word), kind);
+                // Un mot d'une autre police (le code en ligne) garde la
+                // ligne de base du bloc.
+                let (ascent, descent) = self.fonts.metrics(style, &text, &self.metrics);
+                let word_top = baseline - ascent;
+                let word_glyph = ascent + descent;
                 let run = self.fonts.run(style, word.text.len(), Some(word), p);
-                let shaped = text.shape_line(word.text.clone().into(), px(size), &[run], None);
+                let shaped = text.shape_line(
+                    word.text.clone().into(),
+                    px(style_size(style)),
+                    &[run],
+                    None,
+                );
                 let clip = (offset > 0.0 || self.is_split(i, b))
                     .then(|| rect(origin_x + b.x, line_top, b.width, line.height));
                 plan.texts.push(Text {
-                    origin: point(px(origin_x + b.x - offset), px(line_top)),
+                    origin: point(px(origin_x + b.x - offset), px(word_top)),
                     line: shaped,
-                    height: px(line.height),
+                    height: px(word_glyph),
                     clip,
                 });
             }
@@ -822,6 +955,11 @@ fn continues(old: &DocView, new: &DocView) -> bool {
     new.blocks.len() >= old.blocks.len()
         && new.blocks[..before.len()] == *before
         && new.blocks[before.len()].id == last.id
+}
+
+/// La taille de police d'un style, en pixels.
+fn style_size(style: TextStyle) -> f32 {
+    style.size as f32 / 100.0
 }
 
 fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {

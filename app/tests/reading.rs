@@ -407,3 +407,48 @@ fn reload_settings_applies_a_new_size_and_lays_out_again(cx: &mut TestAppContext
         assert!(v.layout().height < height);
     });
 }
+
+#[gpui::test]
+fn column_is_capped_and_centered(cx: &mut TestAppContext) {
+    let (_session, view, cx) = open(cx, "Un deux trois.");
+    cx.simulate_resize(size(px(1200.0), px(300.0)));
+    draw(cx);
+    view.read_with(cx, |v, _| assert_eq!(v.column(), (255.0, 690.0)));
+    cx.simulate_resize(size(px(600.0), px(300.0)));
+    draw(cx);
+    view.read_with(cx, |v, _| assert_eq!(v.column(), (35.0, 530.0)));
+    // La fonction pure, que l'éditeur appelle avec sa propre largeur.
+    assert_eq!(dysflow_app::reading::column(1200.0), (255.0, 690.0));
+    assert_eq!(dysflow_app::reading::column(20.0), (35.0, 0.0));
+}
+
+#[gpui::test]
+fn lines_follow_the_font_metrics(cx: &mut TestAppContext) {
+    let (session, view, cx) = open(cx, "Un deux.\n\nTrois quatre.");
+    cx.run_until_parked();
+    draw(cx);
+    let n = session.settings().unwrap().line_spacing as f32;
+    let h = 1.3 * 22.0 * (1.35 + 0.25 * n);
+    view.read_with(cx, |v, _| {
+        let lines = &v.layout().lines;
+        assert_eq!(lines.len(), 2);
+        assert!(
+            (lines[0].height - h).abs() < 1e-3,
+            "{} ≠ {h}",
+            lines[0].height
+        );
+        assert!((lines[1].y - (lines[0].y + h + 22.0 * 0.6)).abs() < 1e-3);
+        assert!((v.editor_font().line_height - h).abs() < 1e-3);
+    });
+}
+
+#[gpui::test]
+fn list_marker_is_painted_before_the_first_word(cx: &mut TestAppContext) {
+    let (_session, view, cx) = open(cx, "- un deux");
+    view.read_with(cx, |v, _| {
+        let line = &v.layout().lines[0];
+        let marker = line.marker.as_ref().expect("une puce");
+        assert_eq!(marker.text, "• ");
+        assert!(marker.x < line.words[0].x);
+    });
+}
