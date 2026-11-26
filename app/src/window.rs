@@ -50,7 +50,7 @@ use crate::session::{Reply, Session};
 use crate::settings::{SettingsEvent, SettingsPage};
 use crate::startup::{first_launch, model_line, retry_label, VoiceStatus};
 use crate::theme;
-use crate::transport::ReaderBar;
+use crate::transport::{BarEvent, ReaderBar};
 
 /// Le temps qu'un message passager (« Phrase copiée ») reste affiché.
 const MESSAGE: Duration = Duration::from_secs(3);
@@ -128,6 +128,7 @@ pub struct MainWindow {
     _search: gpui::Subscription,
     _contents: gpui::Subscription,
     _editor: gpui::Subscription,
+    _bar: gpui::Subscription,
     _settings: gpui::Subscription,
     _appearance: gpui::Subscription,
     _activation: gpui::Subscription,
@@ -196,6 +197,10 @@ impl MainWindow {
             if window.is_window_active() {
                 this.window_activated(window, cx);
             }
+        });
+        // Un réglage de la barre refusé se dit dans les lignes d'état.
+        let bar_events = cx.subscribe(&bar, |this, _, event: &BarEvent, cx| match event {
+            BarEvent::NotSaved(message) => this.say(message.clone(), cx),
         });
         let editor_events =
             cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
@@ -267,6 +272,7 @@ impl MainWindow {
             _search: search_events,
             _contents: contents_events,
             _editor: editor_events,
+            _bar: bar_events,
             _settings: settings_events,
             _appearance: appearance,
             _activation: activation,

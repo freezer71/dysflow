@@ -21,6 +21,7 @@
 //! n'énumère les vrais appareils.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use dysflow::reader::command::Command;
 use dysflow::reader::handle::Request;
@@ -210,6 +211,24 @@ fn glyph(name: &str) -> Icon {
     Icon::empty().path(format!("icons/{name}.svg"))
 }
 
+/// Ce que la barre dit à la fenêtre.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BarEvent {
+    /// Un réglage de la barre (volume, sortie) n'a pas pu s'écrire : le
+    /// message, pour les lignes d'état.
+    NotSaved(String),
+}
+
+/// Un réglage de la barre en cours d'enregistrement.
+enum Saving {
+    Volume(f32),
+    /// La sortie choisie, et celle d'avant, où revenir en cas de refus.
+    Output {
+        value: String,
+        previous: String,
+    },
+}
+
 pub struct ReaderBar {
     session: Arc<Session>,
     /// Où rendre le focus après un geste sur un menu.
@@ -305,6 +324,91 @@ impl ReaderBar {
                 }
             });
         });
+    }
+
+    /// Choisit la sortie audio : la barre la montre tout de suite, et elle
+    /// s'enregistre (`save`).
+    pub fn choose_output(&mut self, value: String, cx: &mut Context<Self>) {
+        let previous = std::mem::replace(&mut self.output_device, value.clone());
+        // Une relecture en cours rendrait l'ancienne sortie.
+        self._outputs = Task::ready(());
+        self.save(Saving::Output { value, previous }, cx);
+        cx.notify();
+    }
+
+    /// Enregistre un réglage de la barre : la requête part au lecteur, sa
+    /// réponse s'attend sur l'exécuteur d'arrière-plan, jamais sur le fil
+    /// de l'interface. Un refus se dit (`BarEvent::NotSaved`, que la fenêtre
+    /// montre dans ses lignes d'état) ; une sortie refusée revient à la
+    /// précédente, comme sur le Mac (`ReaderModel.swift:332-359`).
+    fn save(&mut self, saving: Saving, cx: &mut Context<Self>) {
+        let patch = match &saving {
+            Saving::Volume(v) => SettingsPatch {
+                volume: Some(*v),
+                ..Default::default()
+            },
+            Saving::Output { value, .. } => SettingsPatch {
+                output_device: Some(value.clone()),
+                ..Default::default()
+            },
+        };
+        let reply = self.session.post(move |reader| {
+            reader
+                .update_settings(&patch, Instant::now())
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}"))
+        });
+        cx.spawn(async move |this, cx| {
+            let answer = cx
+                .background_executor()
+                .spawn(async move { reply.wait_unbounded() })
+                .await;
+            // Le lecteur arrêté ne répond plus : rien à dire.
+            let Some(Err(error)) = answer else {
+                return;
+            };
+            let _ = this.update(cx, |bar, cx| bar.not_saved(saving, error, cx));
+        })
+        .detach();
+    }
+
+    fn not_saved(&mut self, saving: Saving, error: String, cx: &mut Context<Self>) {
+        let message = match saving {
+            Saving::Volume(_) => dysflow::tr!(
+                en = "Volume not saved: {}",
+                fr = "Volume non enregistré : {}",
+                error
+            ),
+            Saving::Output { value, previous } => {
+                // Le cœur a appliqué la sortie avant d'échouer à l'écrire :
+                // le son revient à la précédente, que la barre remontre
+                // (seulement si rien n'a été choisi depuis). Le refus
+                // d'écrire de ce retour est celui qu'on dit déjà.
+                if self.output_device == value {
+                    self.output_device = previous.clone();
+                    let patch = SettingsPatch {
+                        output_device: Some(previous),
+                        ..Default::default()
+                    };
+                    let _ = self
+                        .session
+                        .post(move |reader| reader.update_settings(&patch, Instant::now()).is_ok());
+                    cx.notify();
+                }
+                dysflow::tr!(
+                    en = "Audio output not saved: {}",
+                    fr = "Sortie audio non enregistrée : {}",
+                    error
+                )
+            }
+        };
+        cx.emit(BarEvent::NotSaved(message));
+    }
+
+    /// La sortie audio enregistrée, telle que la barre la montre (vide :
+    /// celle du système).
+    pub fn output_device(&self) -> &str {
+        &self.output_device
     }
 
     /// Les sorties audio connues (celles de la source).
@@ -466,7 +570,6 @@ impl ReaderBar {
             chosen.clone()
         };
         let choices = output_choices(&self.outputs, &chosen);
-        let session = Arc::clone(&self.session);
         let focus = self.focus.clone();
         let bar = cx.weak_entity();
         div()
@@ -482,7 +585,6 @@ impl ReaderBar {
                     .enabled(self.snapshot.has_document)
                     .dropdown_menu(move |menu, _, _| {
                         choices.iter().fold(menu, |menu, choice| {
-                            let session = Arc::clone(&session);
                             let focus = focus.clone();
                             let bar = bar.clone();
                             let title = choice.title.clone();
@@ -495,19 +597,8 @@ impl ReaderBar {
                                 })
                                 .checked(choice.value == chosen)
                                 .on_click(move |_, window, cx| {
-                                    let patch = SettingsPatch {
-                                        output_device: Some(value.clone()),
-                                        ..Default::default()
-                                    };
-                                    let _ = session.post(move |reader| {
-                                        reader.update_settings(&patch, std::time::Instant::now())
-                                    });
-                                    let _ = bar.update(cx, |bar, cx| {
-                                        // Une relecture en cours rendrait l'ancienne sortie.
-                                        bar._outputs = Task::ready(());
-                                        bar.output_device = value.clone();
-                                        cx.notify();
-                                    });
+                                    let _ = bar
+                                        .update(cx, |bar, cx| bar.choose_output(value.clone(), cx));
                                     focus.focus(window, cx);
                                 }),
                             )
@@ -580,13 +671,7 @@ fn volume_popover(
                             let _ = committed.update(cx, |bar, cx| {
                                 bar.volume_held = Some(v);
                                 bar.send(Command::SetVolume(v));
-                                let patch = SettingsPatch {
-                                    volume: Some(v),
-                                    ..Default::default()
-                                };
-                                let _ = bar.session.post(move |reader| {
-                                    reader.update_settings(&patch, std::time::Instant::now())
-                                });
+                                bar.save(Saving::Volume(v), cx);
                                 cx.notify();
                             });
                         }),
@@ -602,6 +687,8 @@ fn volume_popover(
                 .child(volume_text(state.shown)),
         )
 }
+
+impl gpui::EventEmitter<BarEvent> for ReaderBar {}
 
 impl Render for ReaderBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

@@ -526,6 +526,91 @@ fn output_menu_lists_the_injected_devices(cx: &mut TestAppContext) {
     );
 }
 
+/// Un lecteur muet qui veut écrire ses réglages sans savoir où :
+/// `update_settings` applique, puis refuse (« répertoire de configuration
+/// introuvable »). Rien ne s'écrit sur le disque.
+fn unsaving_session() -> Arc<Session> {
+    Arc::new(Session::new(ReaderHandle::spawn(|| {
+        let mut reader = silent_reader();
+        reader.set_persistent(true);
+        reader.set_config_path(None);
+        reader
+    })))
+}
+
+/// Ce que l'interface dit dans les deux langues, pour un message qui peut
+/// être l'un ou l'autre.
+fn says(status: &str, en: &str, fr: &str) -> bool {
+    status.starts_with(en) || status.starts_with(fr)
+}
+
+#[gpui::test]
+fn refused_output_reverts_and_says_so(cx: &mut TestAppContext) {
+    let session = unsaving_session();
+    open_text(&session, "Un deux. Trois quatre.");
+    let (main, cx) = window(cx, &session, None);
+    let bar = main.read_with(cx, |m, _| m.bar().clone());
+    bar.update(cx, |bar, cx| {
+        bar.set_output_source(Arc::new(|| vec!["Casque".into()]), cx)
+    });
+    tick(cx);
+    let focus = main.read_with(cx, |m, _| m.focus_handle().clone());
+
+    click_on(cx, "transport-output");
+    click_on(cx, "output-Casque");
+    // La réponse du lecteur s'attend sur l'exécuteur d'arrière-plan.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while bar.read_with(cx, |b, _| b.output_device().to_string()) == "Casque" {
+        assert!(
+            Instant::now() < deadline,
+            "la sortie refusée ne revient jamais"
+        );
+        cx.run_until_parked();
+    }
+    draw(cx);
+    assert_eq!(bar.read_with(cx, |b, _| b.output_device().to_string()), "");
+    let status = status(&main, cx);
+    assert!(
+        says(
+            &status,
+            "Audio output not saved: ",
+            "Sortie audio non enregistrée : "
+        ),
+        "les lignes d'état le disent : {status}"
+    );
+    // Le son revient lui aussi à la sortie du système.
+    let applied = session.settings().expect("les réglages").output_device;
+    assert_eq!(applied, "");
+    assert!(cx.update(|window, _| focus.is_focused(window)));
+}
+
+#[gpui::test]
+fn refused_volume_says_so(cx: &mut TestAppContext) {
+    let session = unsaving_session();
+    open_text(&session, "Un deux. Trois quatre.");
+    let (main, cx) = window(cx, &session, None);
+    tick(cx);
+    click_on(cx, "transport-volume");
+    let slider = cx.debug_bounds("volume-slider").expect("le curseur");
+    cx.simulate_click(slider.center(), Modifiers::none());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        let status = status(&main, cx);
+        if says(&status, "Volume not saved: ", "Volume non enregistré : ") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "le refus n'est jamais dit : {status}"
+        );
+    }
+    // Le réglage reste appliqué : le son suit le geste.
+    wait_for(&session, "le volume du geste", |s| {
+        (s.volume - 1.0).abs() < 0.001
+    });
+}
+
 #[gpui::test]
 fn close_key_pauses_and_closes_the_window(cx: &mut TestAppContext) {
     let session = session();
