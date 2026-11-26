@@ -682,6 +682,18 @@ fn empty_reader_is_the_mark_and_one_line(cx: &mut TestAppContext) {
     let (_main, cx) = window(cx, &session, None);
     tick(cx);
     assert!(cx.debug_bounds("invitation").is_some());
+    let mark = cx.debug_bounds("invitation-mark").expect("la marque");
+    assert_eq!(mark.size, size(px(28.0), px(28.0)), "la marque fait 28");
+    let line = cx.debug_bounds("invitation-line").expect("la ligne");
+    // Une seule ligne de 13 (21 de haut ; deux en feraient 42), 10 sous la
+    // marque : le tout tient en 60 au plus. L'ancienne invitation (titre de
+    // 20, ligne, boutons, à 14 d'écart) n'y tenait pas.
+    assert_eq!(line.top() - mark.bottom(), px(10.0), "10 sous la marque");
+    assert!(line.size.height < px(30.0), "une seule ligne : {line:?}");
+    assert!(
+        line.bottom() - mark.top() <= px(60.0),
+        "la marque et une ligne : {mark:?} {line:?}"
+    );
     assert!(cx.debug_bounds("invitation-open").is_none());
     assert!(cx.debug_bounds("invitation-paste").is_none());
 }

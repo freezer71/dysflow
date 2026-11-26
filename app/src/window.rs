@@ -1227,13 +1227,20 @@ impl MainWindow {
             .justify_center()
             .gap(px(10.0))
             .child(
-                gpui::svg()
-                    .path("icons/dysflow-mark.svg")
+                div()
+                    .debug_selector(|| "invitation-mark".to_string())
+                    .flex_none()
                     .size(px(28.0))
-                    .text_color(p.past()),
+                    .child(
+                        gpui::svg()
+                            .path("icons/dysflow-mark.svg")
+                            .size_full()
+                            .text_color(p.past()),
+                    ),
             )
             .child(
                 div()
+                    .debug_selector(|| "invitation-line".to_string())
                     .text_size(px(13.0))
                     .text_color(p.chrome())
                     .child(dysflow::tr!(
@@ -1411,12 +1418,22 @@ impl Render for MainWindow {
             .bg(p.background())
             .text_color(p.text())
             // Sur le Mac, la fenêtre est transparente : le lecteur est un
-            // rectangle arrondi, cerné d'un filet. Ailleurs, le système (ou
-            // `window_border` sous Linux) pose les coins.
-            .when(cfg!(target_os = "macos"), |this| {
-                this.rounded(px(PANEL_RADIUS))
-                    .border_1()
-                    .border_color(p.border())
+            // rectangle arrondi, cerné d'un filet. Ailleurs, les coins sont
+            // ceux du cadre : arrondis sous Linux décoré par le client
+            // (`window_border`), nuls sinon. Les masques de GPUI sont
+            // rectangulaires : le fond doit suivre lui-même ces arrondis.
+            .map(|this| {
+                if cfg!(target_os = "macos") {
+                    this.rounded(px(PANEL_RADIUS))
+                        .border_1()
+                        .border_color(p.border())
+                } else {
+                    let r = gpui_component::window_corner_radii(window, cx);
+                    this.rounded_tl(r.top_left)
+                        .rounded_tr(r.top_right)
+                        .rounded_bl(r.bottom_left)
+                        .rounded_br(r.bottom_right)
+                }
             })
             .child(self.header(has_document, window, cx))
             .child(
