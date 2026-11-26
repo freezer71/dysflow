@@ -4,10 +4,16 @@
 //! un glyphe de 16, transparents au repos, un fond léger au survol (et
 //! quand le bouton est choisi), plus marqué à l'appui ; à 40 % désactivés.
 //! Aucun ne prend le focus au clic : les touches restent à la lecture.
+//!
+//! Puis les pièces des pages de l'interface (`Kit.swift`) : l'échelle des
+//! textes, les cartes pleines et sans bord, leurs lignes à deux colonnes,
+//! les menus locaux, la valeur d'un curseur, les touches et les encadrés.
 
-use gpui::{prelude::*, px, App, ElementId, Hsla};
+use gpui::{div, prelude::*, px, App, Div, ElementId, FontWeight, Hsla, SharedString};
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants};
-use gpui_component::{Disableable, Selectable, Sizable};
+use gpui_component::switch::Switch;
+use gpui_component::{Disableable, Icon, Selectable, Sizable};
+use gpui_kit_assets::IconName;
 
 use crate::theme::{self, Palette};
 
@@ -96,6 +102,214 @@ impl BarButton for Button {
     }
 }
 
+/// L'échelle des textes de l'interface (`Kit.swift:50-57`) : 13 pour tout
+/// ce qu'on lit, jamais moins de 12. Chaque taille avec sa graisse.
+pub mod typo {
+    use gpui::FontWeight;
+
+    pub const PAGE_TITLE: (f32, FontWeight) = (26., FontWeight::EXTRA_BOLD);
+    pub const SECTION_TITLE: (f32, FontWeight) = (14., FontWeight::SEMIBOLD);
+    pub const ROW_TITLE: (f32, FontWeight) = (13., FontWeight::MEDIUM);
+    pub const BODY: (f32, FontWeight) = (13., FontWeight::NORMAL);
+    pub const DETAIL: (f32, FontWeight) = (12., FontWeight::NORMAL);
+    pub const CAPTION: (f32, FontWeight) = (12., FontWeight::MEDIUM);
+}
+
+/// Un texte à une taille de l'échelle (`typo`).
+fn sized(this: Div, (size, weight): (f32, FontWeight)) -> Div {
+    this.text_size(px(size)).font_weight(weight)
+}
+
+/// Le rayon des cartes et des encadrés.
+pub const CARD_RADIUS: f32 = 16.0;
+/// La marge gauche et droite du contenu d'une carte (`Space.inset`).
+pub const INSET: f32 = 20.0;
+/// La hauteur minimale d'une ligne (`Space.row`).
+pub const ROW_HEIGHT: f32 = 56.0;
+
+/// Le filet `edge` des surfaces posées, en contraste seulement : ailleurs,
+/// rien.
+fn edged(this: Div, p: &Palette) -> Div {
+    match p.edge() {
+        Some(edge) => this.border_1().border_color(edge),
+        None => this,
+    }
+}
+
+/// Une carte (`SettingsGroup`, `Kit.swift:104-131`) : pleine, rayon 16,
+/// sans bord, ses lignes en colonne.
+pub fn card(p: &Palette) -> Div {
+    edged(
+        div()
+            .flex()
+            .flex_col()
+            .rounded(px(CARD_RADIUS))
+            .bg(p.card()),
+        p,
+    )
+}
+
+/// Une ligne d'une carte (`SettingRow`, `Kit.swift:140-169`) : le texte à
+/// gauche, le contrôle à droite, centrés sur la hauteur ; 56 au moins,
+/// marges 20 × 14. Sauf la première, un filet `divider` au-dessus, en
+/// retrait de 20 de chaque côté comme sur le Mac.
+pub fn row(p: &Palette, first: bool) -> Div {
+    div()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.0))
+        .min_h(px(ROW_HEIGHT))
+        .px(px(INSET))
+        .py(px(14.0))
+        .when(!first, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(INSET))
+                    .right(px(INSET))
+                    .h(px(1.0))
+                    .bg(p.divider()),
+            )
+        })
+}
+
+/// Le texte d'une ligne : son titre (13 medium, à l'encre), sa description
+/// dessous (12, `muted`) ; il prend la largeur que le contrôle laisse.
+pub fn row_text(p: &Palette, title: SharedString, detail: Option<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(4.0))
+        .child(
+            sized(div(), typo::ROW_TITLE)
+                .text_color(p.ink())
+                .child(title),
+        )
+        .children(detail.map(|detail| {
+            sized(div(), typo::DETAIL)
+                .text_color(p.muted())
+                .child(detail)
+        }))
+}
+
+/// La hauteur d'un menu local.
+pub const MENU_HEIGHT: f32 = 30.0;
+
+/// Le déclencheur d'un menu local (`PopUpPicker`, et le champ plein de
+/// `Kit.swift:356-365`) : plein `control`, sans bord ; `hover` au survol,
+/// `selected` à l'appui ; 30 de haut, rayon 10, marges 10 ; son intitulé
+/// en 13 à l'encre, coupé s'il ne tient pas, puis la double flèche de 12
+/// en `faint`. Le menu se pose par `DropdownMenu::dropdown_menu`.
+pub fn menu_button(id: impl Into<ElementId>, label: SharedString, cx: &App) -> Button {
+    let p = theme::colors(cx);
+    let variant = ButtonCustomVariant::new(cx)
+        .color(p.control())
+        .foreground(p.ink())
+        .hover(p.hover())
+        .active(p.selected());
+    Button::new(id)
+        .custom(variant)
+        // À cette taille, le texte est celui de l'interface (13).
+        .with_size(px(GLYPH / 0.75))
+        .h(px(MENU_HEIGHT))
+        .px(px(10.0))
+        .rounded(px(RADIUS))
+        .text_color(p.ink())
+        .cursor_pointer()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .child(
+            Icon::new(IconName::ChevronsUpDown)
+                .with_size(px(12.0))
+                .text_color(p.faint()),
+        )
+}
+
+/// Un interrupteur (`notionSwitch`, `Kit.swift:374-375`) : petit, citron
+/// allumé ; éteint, la piste `switch` du thème (`selected`).
+pub fn switch(id: impl Into<ElementId>, cx: &App) -> Switch {
+    Switch::new(id)
+        .small()
+        .color(theme::colors(cx).accent())
+        .cursor_pointer()
+}
+
+/// La valeur à côté d'un curseur (`ValueText`, `Kit.swift:385-402`) : 13
+/// en `muted`, à chiffres fixes, alignée à droite sur 48 au moins : une
+/// valeur qui change ne fait pas danser la ligne.
+pub fn value_text(p: &Palette, text: SharedString) -> Div {
+    sized(div(), typo::BODY)
+        .flex()
+        .flex_none()
+        .justify_end()
+        .min_w(px(48.0))
+        .text_color(p.muted())
+        .font_features(crate::settings::tabular())
+        .child(text)
+}
+
+/// Une touche, écrite comme sur le clavier (`Keycap`, `Kit.swift:243-256`) :
+/// 12 medium, marges 5, 20 × 20 au moins, rayon 4, sur le fond `keycap`.
+pub fn keycap(p: &Palette, text: SharedString) -> Div {
+    sized(div(), typo::CAPTION)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .px(px(5.0))
+        .min_w(px(20.0))
+        .min_h(px(20.0))
+        .rounded(px(4.0))
+        .bg(p.keycap())
+        .text_color(p.text())
+        .child(text)
+}
+
+/// Un encadré (`Callout`, `Kit.swift:180-209`) : une icône de 14 dans un
+/// cadre de 18 (en `muted`), le texte en 13 à l'encre, marges 16, fond
+/// `card`, rayon 16, sans bord (le filet `edge` en contraste). Un bandeau
+/// d'avertissement change le fond (`.bg(p.notice())`).
+pub fn callout(p: &Palette, icon: IconName, text: SharedString) -> Div {
+    edged(
+        div()
+            .flex()
+            .items_start()
+            .gap(px(10.0))
+            .p(px(16.0))
+            .rounded(px(CARD_RADIUS))
+            .bg(p.card()),
+        p,
+    )
+    .child(
+        div()
+            .flex()
+            .flex_none()
+            .justify_center()
+            .w(px(18.0))
+            .text_color(p.muted())
+            .child(Icon::new(icon).with_size(px(14.0))),
+    )
+    .child(
+        sized(div(), typo::BODY)
+            .flex_1()
+            .min_w(px(0.0))
+            .text_color(p.ink())
+            .child(text),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +327,26 @@ mod tests {
             assert_eq!(c.foreground, p.chrome());
             assert_eq!(c.selected_foreground, p.text());
         }
+    }
+
+    #[test]
+    fn felt_metrics() {
+        assert_eq!(typo::PAGE_TITLE, (26., FontWeight::EXTRA_BOLD));
+        assert_eq!(typo::SECTION_TITLE, (14., FontWeight::SEMIBOLD));
+        assert_eq!(typo::ROW_TITLE, (13., FontWeight::MEDIUM));
+        assert_eq!(typo::BODY, (13., FontWeight::NORMAL));
+        assert_eq!(typo::DETAIL, (12., FontWeight::NORMAL));
+        assert_eq!(typo::CAPTION, (12., FontWeight::MEDIUM));
+
+        // Une carte pleine, sans bord ; en contraste, le filet `edge`.
+        let mut light = card(&LIGHT);
+        assert_eq!(light.style().background, Some(LIGHT.card().into()));
+        assert_eq!(light.style().border_widths.top, None);
+        let mut dark = card(&DARK);
+        assert_eq!(dark.style().background, Some(DARK.card().into()));
+        assert_eq!(dark.style().border_widths.top, None);
+        let mut contrast = card(&CONTRAST);
+        assert_eq!(contrast.style().border_widths.top, Some(px(1.).into()));
+        assert_eq!(contrast.style().border_color, CONTRAST.edge());
     }
 }

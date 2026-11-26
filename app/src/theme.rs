@@ -486,6 +486,8 @@ impl Palette {
         }
         // `muted` ne se pose jamais sur `selected` (choix de dessin).
         push(self.ink, self.selected, "encre sur une sélection");
+        // Un titre désactivé du sommaire, posé sur la surface.
+        push(self.muted, self.surface, "légende sur la surface");
         push(self.on_primary, self.primary, "bouton principal");
         push(
             self.on_primary,
@@ -503,6 +505,8 @@ impl Palette {
         );
         push(self.on_accent, self.accent, "sur l'accent");
         push(self.background, self.error, "bouton d'alerte");
+        // Les boutons et états « info » de gpui-component (`*_foreground`).
+        push(self.background, self.ink, "bouton d'information");
         pairs
     }
 
@@ -847,7 +851,12 @@ fn paint_over(mut c: ThemeColor, p: &Palette) -> ThemeColor {
     c.slider_bar = p.accent();
     c.slider_thumb = p.ink();
     c.progress_bar = p.accent();
-    c.switch = p.accent();
+    // `switch` est la piste d'un interrupteur éteint ; allumé, il prend
+    // `primary` (l'encre) ou sa `.color(…)` : `kit::switch` lui donne le
+    // citron, comme `notionSwitch` (`Kit.swift:374-375`). Éteint, un gris
+    // neutre : `selected` plutôt que `control`, qui vaut la page le jour
+    // (#F2F2F2) et y disparaîtrait.
+    c.switch = p.selected();
     c.switch_thumb = p.card();
     c.scrollbar = transparent;
     c.scrollbar_thumb = p.scroll_thumb();
@@ -901,6 +910,18 @@ mod tests {
             frame_appearance(Theme::Dark, true),
             Some(WindowAppearance::Dark)
         );
+    }
+
+    #[test]
+    fn switch_is_neutral_off() {
+        for p in [&LIGHT, &DARK, &CONTRAST] {
+            let c = component_colors(p);
+            // Éteint : un gris neutre, jamais le citron ni la page.
+            assert_eq!(c.switch, p.selected(), "{}", p.name);
+            assert_ne!(c.switch, p.accent(), "{}", p.name);
+            assert_ne!(c.switch, p.page(), "{}", p.name);
+            assert_eq!(c.switch_thumb, p.card(), "{}", p.name);
+        }
     }
 
     #[test]

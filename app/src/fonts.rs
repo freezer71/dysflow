@@ -55,7 +55,7 @@ pub fn family(id: &str) -> &'static str {
 /// Le nom d'une police des réglages, tel que la page le montre.
 pub fn label(id: &str) -> &'static str {
     match id {
-        "atkinson" => "Atkinson",
+        "atkinson" => "Atkinson Hyperlegible",
         "openDyslexic" => "OpenDyslexic",
         _ => "Literata",
     }

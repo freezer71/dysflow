@@ -12,9 +12,15 @@
 //! `update`. La fenêtre reçoit `SettingsEvent::Saved` et applique le reste
 //! (vue de lecture, thème, langue de l'interface).
 //!
-//! Tout se fait au clavier : Tab parcourt les contrôles (focus visible,
-//! bleu), Entrée ou Espace les actionnent, ← → déplacent les curseurs,
-//! Échap ferme la page.
+//! La page reprend la grammaire des réglages du Mac (`ReglagesView.swift`,
+//! `Kit.swift:62-169`) : un grand titre, des groupes titrés, chacun sur une
+//! carte pleine et sans bord, des lignes à deux colonnes (le texte à
+//! gauche, le contrôle à droite) ; les choix se font dans des menus locaux.
+//!
+//! Tout se fait au clavier : Tab parcourt les contrôles (focus visible),
+//! Entrée ou Espace les actionnent et ouvrent les menus, ↑ ↓ y passent d'un
+//! choix à l'autre, ← → déplacent les curseurs, Échap ferme un menu ouvert,
+//! puis la page.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,16 +31,17 @@ use dysflow::reader::settings::{SettingsPatch, SettingsView, VoiceChoice, VoiceM
 use dysflow::reader::view::Snapshot;
 use dysflow::tr;
 use gpui::{
-    div, prelude::*, px, App, Context, Entity, EventEmitter, FocusHandle, FontWeight, IntoElement,
-    KeyDownEvent, SharedString, Subscription, Window,
+    div, prelude::*, px, Anchor, App, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    FontWeight, IntoElement, KeyDownEvent, SharedString, Subscription, Window,
 };
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
-use gpui_component::{Disableable, Icon, Selectable, Sizable};
+use gpui_component::{Disableable, Icon, Sizable};
 use gpui_kit_assets::IconName;
 
 use crate::fonts;
+use crate::kit::{self, BarButton};
 use crate::session::Session;
 use crate::theme::{self, Palette};
 use crate::transport::speed as speed_label;
@@ -119,8 +126,8 @@ pub struct SettingsPage {
     error: Option<String>,
     speed: Entity<SliderState>,
     size: Entity<SliderState>,
-    /// Les tuiles des polices, chacune un arrêt de Tab.
-    font_focus: [FocusHandle; 3],
+    /// Les menus locaux, chacun un arrêt de Tab (`SettingsMenu`).
+    menu_focus: [FocusHandle; 5],
     /// Les curseurs reprennent la valeur enregistrée au prochain rendu.
     sync_sliders: bool,
     /// Un curseur est tenu : la lecture ne le ramène pas en arrière.
@@ -187,7 +194,7 @@ impl SettingsPage {
             error: None,
             speed,
             size,
-            font_focus: [(); 3].map(|_| cx.focus_handle().tab_stop(true)),
+            menu_focus: SettingsMenu::ALL.map(|_| cx.focus_handle().tab_stop(true)),
             sync_sliders: false,
             dragging: false,
             sent: 0,
@@ -704,150 +711,245 @@ fn preview_patch(values: &mut SettingsView, patch: &SettingsPatch) {
 
 // Le dessin.
 
-/// Un titre de section : petit, en capitales douces, au-dessus de sa carte.
+/// La marge des côtés de la page : 24 (36 sur le Mac, dont le volet est
+/// plus large que ce panneau).
+const SIDE: f32 = 24.0;
+/// La largeur d'un curseur : les deux tiers des 180 du Mac
+/// (`notionSlider`), comme les marges (24 pour 36). À 180, dans ce panneau
+/// de 380, le titre de la ligne n'aurait plus que 40 de large.
+pub const SLIDER_WIDTH: f32 = 120.0;
+/// La largeur au plus d'un menu dans une ligne : le titre garde sa place,
+/// un intitulé plus long se coupe.
+const MENU_MAX: f32 = 170.0;
+
+/// Le titre d'un groupe, au-dessus de sa carte (`SettingsGroup`) : 14
+/// semibold à l'encre, 28 au-dessus, 10 en dessous, 2 à gauche.
 fn section_title(p: &Palette, text: &'static str) -> impl IntoElement {
+    let (size, weight) = kit::typo::SECTION_TITLE;
     div()
-        .px(px(4.0))
-        .pt(px(18.0))
-        .pb(px(8.0))
-        .text_size(px(12.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.muted())
+        .pl(px(2.0))
+        .pt(px(28.0))
+        .pb(px(10.0))
+        .text_size(px(size))
+        .font_weight(weight)
+        .text_color(p.ink())
         .child(text)
 }
 
-/// Une carte : les réglages d'un groupe, séparés par un filet.
-fn card(p: &Palette) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .rounded(px(14.0))
-        .bg(p.card())
-        .border_1()
-        .border_color(p.border())
-}
-
-/// Une ligne de réglage : son libellé (et sa valeur à droite), son contrôle
-/// dessous, sur toute la largeur.
-fn row(p: &Palette, first: bool) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .px(px(16.0))
-        .py(px(14.0))
-        .when(!first, |this| this.border_t_1().border_color(p.border()))
-}
-
-fn label_line(p: &Palette, label: &'static str, value: Option<SharedString>) -> impl IntoElement {
-    div()
-        .flex()
-        .items_baseline()
-        .justify_between()
-        .child(
-            div()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text())
-                .child(label),
-        )
-        .children(value.map(|value| {
-            div()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.chrome())
-                .font_features(tabular())
-                .child(value)
-        }))
-}
-
-fn detail(p: &Palette, text: impl Into<SharedString>) -> impl IntoElement {
-    div()
-        .text_size(px(12.0))
-        .text_color(p.muted())
-        .child(text.into())
-}
-
-/// Les chiffres à chasse fixe d'Atkinson Hyperlegible : une valeur qui
+/// Les chiffres à chasse fixe de la police de l'interface : une valeur qui
 /// change ne fait pas danser la ligne.
 pub fn tabular() -> gpui::FontFeatures {
     gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
-/// Un choix parmi quelques-uns (thème, langue) : des segments côte à côte,
-/// le choisi posé en carte, en gras et coché (pas seulement par la couleur).
-fn segments<T: Copy + PartialEq + 'static>(
-    p: &'static Palette,
-    id: &'static str,
-    options: Vec<(T, &'static str, Option<IconName>)>,
-    current: T,
-    cx: &mut Context<SettingsPage>,
+/// Un bouton plein (`NotionButtonStyle`, `Kit.swift:293-351`) : 13, 32 de
+/// haut, marges 16, rayon 10. L'action principale à l'encre (88 % au
+/// survol, `primary_pressed` à l'appui) ; un bouton secondaire sur
+/// `control`, puis `hover`, puis `selected`. Désactivé, à 45 %.
+fn notion_button(id: impl Into<ElementId>, primary: bool, enabled: bool, cx: &App) -> Button {
+    let p = theme::colors(cx);
+    let variant = if primary {
+        ButtonCustomVariant::new(cx)
+            .color(p.primary())
+            .foreground(p.on_primary())
+            .hover(p.primary().opacity(0.88))
+            .active(p.primary_pressed())
+    } else {
+        ButtonCustomVariant::new(cx)
+            .color(p.control())
+            .foreground(p.ink())
+            .hover(p.hover())
+            .active(p.selected())
+    };
+    Button::new(id)
+        .custom(variant)
+        // À cette taille, le texte est celui de l'interface (13).
+        .with_size(px(kit::GLYPH / 0.75))
+        .h(px(32.0))
+        .px(px(16.0))
+        .rounded(px(kit::RADIUS))
+        .font_weight(if primary {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .cursor_pointer()
+        .disabled(!enabled)
+        .when(!enabled, |b| b.opacity(0.45).cursor_default())
+}
+
+/// Un choix d'un menu local : sa valeur, son intitulé, ce qui le nomme
+/// pour les essais (`{menu}-{key}`) et, pour une police, sa famille.
+struct Choice<T> {
+    value: T,
+    label: SharedString,
+    key: String,
+    family: Option<&'static str>,
+}
+
+impl<T> Choice<T> {
+    fn new(value: T, label: impl Into<SharedString>, key: impl Into<String>) -> Self {
+        Choice {
+            value,
+            label: label.into(),
+            key: key.into(),
+            family: None,
+        }
+    }
+}
+
+/// Les menus locaux de la page, chacun un arrêt de Tab : Entrée ou Espace
+/// l'ouvre, ↑ ↓ y passent d'un choix à l'autre, Entrée choisit, Échap
+/// referme le menu (pas la page).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsMenu {
+    Voice,
+    VoiceLanguage,
+    Theme,
+    Font,
+    UiLanguage,
+}
+
+impl SettingsMenu {
+    const ALL: [SettingsMenu; 5] = [
+        SettingsMenu::Voice,
+        SettingsMenu::VoiceLanguage,
+        SettingsMenu::Theme,
+        SettingsMenu::Font,
+        SettingsMenu::UiLanguage,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    /// L'identifiant du déclencheur, et le début de celui de ses choix.
+    pub fn id(self) -> &'static str {
+        match self {
+            SettingsMenu::Voice => "settings-voice",
+            SettingsMenu::VoiceLanguage => "settings-voice-language",
+            SettingsMenu::Theme => "settings-theme",
+            SettingsMenu::Font => "settings-font",
+            SettingsMenu::UiLanguage => "settings-ui-language",
+        }
+    }
+
+    /// Son nom, pour les lecteurs d'écran.
+    fn name(self) -> &'static str {
+        match self {
+            SettingsMenu::Voice => tr!("Voice", "Voix"),
+            SettingsMenu::VoiceLanguage => tr!("Voice language", "Langue de la voix"),
+            SettingsMenu::Theme => tr!("Theme", "Thème"),
+            SettingsMenu::Font => tr!("Reading font", "Police de lecture"),
+            SettingsMenu::UiLanguage => tr!("Interface language", "Langue de l'interface"),
+        }
+    }
+}
+
+/// Un menu local : le déclencheur (`kit::menu_button`) montre le choix en
+/// place, le menu coche ce choix. Sans choix, il est désactivé.
+fn local_menu<T: Clone + PartialEq + 'static>(
+    page: &SettingsPage,
+    menu: SettingsMenu,
+    choices: Vec<Choice<T>>,
+    current: Option<T>,
+    fallback: SharedString,
     choose: fn(&mut SettingsPage, T, &mut Context<SettingsPage>),
+    cx: &mut Context<SettingsPage>,
 ) -> impl IntoElement {
-    let chosen = ButtonCustomVariant::new(cx)
-        .color(p.card())
-        .foreground(p.text())
-        .hover(p.card())
-        .active(p.card())
-        .shadow(true);
+    let id = menu.id();
+    let label = choices
+        .iter()
+        .find(|c| Some(&c.value) == current.as_ref())
+        .map_or(fallback, |c| c.label.clone());
+    let enabled = !choices.is_empty();
+    let entity = cx.entity();
     div()
+        .debug_selector(move || id.to_string())
         .flex()
-        .gap(px(2.0))
-        .p(px(3.0))
-        .rounded(px(10.0))
-        .bg(p.hover())
-        .children(
-            options
-                .into_iter()
-                .enumerate()
-                .map(|(i, (value, label, icon))| {
-                    let selected = value == current;
-                    let mut button = Button::new((id, i))
-                        .label(label)
-                        .with_size(gpui_component::Size::Small)
-                        .h(px(30.0))
-                        .flex_1()
-                        .rounded(px(8.0))
-                        .selected(selected)
-                        .on_click(cx.listener(move |page, _, _, cx| choose(page, value, cx)));
-                    button = if selected {
-                        button
-                            .custom(chosen)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .icon(Icon::new(IconName::Check).with_size(px(14.0)))
-                    } else {
-                        let button = button.ghost();
-                        match icon {
-                            Some(icon) => button.icon(Icon::new(icon).with_size(px(14.0))),
-                            None => button,
-                        }
-                    };
-                    div()
-                        .flex_1()
-                        .debug_selector(move || format!("{id}-{i}"))
-                        .child(button)
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
+        .max_w(px(MENU_MAX))
+        .child(
+            kit::menu_button(id, label, cx)
+                .track_focus(&page.menu_focus[menu.index()])
+                .max_w(px(MENU_MAX))
+                .accessibility_label(menu.name())
+                .enabled(enabled)
+                // Le panneau est au bord droit de la fenêtre : le menu
+                // s'aligne sur le bord droit de son déclencheur.
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |popup, _, _| {
+                    let popup = popup.max_h(px(320.0)).scrollable(true).min_w(px(200.0));
+                    choices.iter().fold(popup, |popup, choice| {
+                        let entity = entity.clone();
+                        let value = choice.value.clone();
+                        let label = choice.label.clone();
+                        let family = choice.family;
+                        let key = format!("{id}-{}", choice.key);
+                        popup.item(
+                            // Un élément à soi, pour que l'essai le trouve ;
+                            // une police s'y montre dans son dessin.
+                            PopupMenuItem::element(move |_, _| {
+                                let key = key.clone();
+                                div()
+                                    .debug_selector(move || key.clone())
+                                    .when_some(family, |this, family| this.font_family(family))
+                                    .child(label.clone())
+                            })
+                            .checked(Some(&choice.value) == current.as_ref())
+                            .on_click(move |_, _, cx| {
+                                let value = value.clone();
+                                entity.update(cx, |page, cx| choose(page, value, cx));
+                            }),
+                        )
+                    })
                 }),
         )
 }
 
+/// Un curseur de la page : sa piste de `SLIDER_WIDTH`, puis sa valeur.
+fn slider_control(
+    selector: &'static str,
+    slider: Slider,
+    p: &Palette,
+    value: SharedString,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .debug_selector(move || selector.to_string())
+                .w(px(SLIDER_WIDTH))
+                .child(slider),
+        )
+        .child(kit::value_text(p, value))
+}
+
 impl SettingsPage {
+    /// Le focus d'un menu local (ses essais au clavier le lisent).
+    pub fn menu_focus(&self, menu: SettingsMenu) -> &FocusHandle {
+        &self.menu_focus[menu.index()]
+    }
+
     fn header(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (size, weight) = kit::typo::PAGE_TITLE;
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(8.0))
-            .h(px(56.0))
-            .pl(px(20.0))
-            .pr(px(12.0))
-            .border_b_1()
-            .border_color(p.border())
+            .px(px(SIDE))
+            .pt(px(24.0))
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(17.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(p.text())
+                    .min_w(px(0.0))
+                    .text_size(px(size))
+                    .font_weight(weight)
+                    .text_color(p.ink())
                     .child(self.title()),
             )
             // Discret : le lecteur n'a pas encore répondu (il peut être
@@ -856,18 +958,15 @@ impl SettingsPage {
                 this.child(
                     div()
                         .debug_selector(|| "settings-saving".to_string())
-                        .text_size(px(12.0))
+                        .text_size(px(kit::typo::DETAIL.0))
                         .text_color(p.muted())
                         .child(tr!("Saving…", "Enregistrement…")),
                 )
             })
             .child(
                 div().debug_selector(|| "settings-close".to_string()).child(
-                    Button::new("settings-close")
-                        .ghost()
-                        .icon(Icon::new(IconName::Close).with_size(px(16.0)))
-                        .size(px(32.0))
-                        .rounded(px(10.0))
+                    kit::bar_button("settings-close", false, cx)
+                        .icon(IconName::Close)
                         .tooltip(format!(
                             "{} ({})",
                             tr!("Close the settings", "Fermer les réglages"),
@@ -878,170 +977,144 @@ impl SettingsPage {
             )
     }
 
-    /// La voix : le point fort de la page. Sa langue, la voix elle-même en
-    /// grand, « Écouter » (seul bouton plein de la page), le modèle et la
-    /// vitesse.
+    /// La voix : le point fort de la page. La voix et sa langue en menus, le
+    /// modèle, « Écouter » (seul bouton à l'encre de la page) et la vitesse.
     fn voice_card(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let options = self.voice_options();
-        let current = self.current_voice();
-        let current_label = options
-            .iter()
-            .find(|v| v.id == current)
-            .map(|v| v.label.clone())
-            .unwrap_or_else(|| tr!("Default voice", "Voix par défaut").to_string());
-        let previewing = self.previewing();
         let no_options = options.is_empty();
-        let listen_fill = ButtonCustomVariant::new(cx)
-            .color(p.accent())
-            .foreground(p.on_accent())
-            .hover(p.accent().opacity(0.88))
-            .active(p.accent().opacity(0.76));
+        let current = self.current_voice();
+        let voices = local_menu(
+            self,
+            SettingsMenu::Voice,
+            options
+                .iter()
+                .map(|v| Choice::new(v.id.clone(), v.label.clone(), v.id.clone()))
+                .collect(),
+            Some(current),
+            tr!("Default voice", "Voix par défaut").into(),
+            |page, id, cx| page.choose_voice(&id, cx),
+            cx,
+        );
+        let language = if self.voice_language == "en" {
+            "en"
+        } else {
+            "fr"
+        };
+        let languages = local_menu(
+            self,
+            SettingsMenu::VoiceLanguage,
+            vec![
+                Choice::new("fr", tr!("French", "Français"), "fr"),
+                Choice::new("en", tr!("English", "Anglais"), "en"),
+            ],
+            Some(language),
+            SharedString::default(),
+            |page, language, cx| page.set_voice_language(language, cx),
+            cx,
+        );
+        let previewing = self.previewing();
         let listen = if previewing {
-            Button::new("settings-stop")
-                .custom(listen_fill)
-                .icon(Icon::new(IconName::Square).with_size(px(14.0)))
+            notion_button("settings-stop", true, true, cx)
+                .icon(Icon::new(IconName::Square).with_size(px(12.0)))
                 .label(tr!("Stop", "Arrêter"))
                 .on_click(cx.listener(|page, _, _, cx| page.stop_listening(cx)))
         } else {
-            Button::new("settings-listen")
-                .custom(listen_fill)
-                .icon(Icon::new(IconName::Play).with_size(px(14.0)))
+            notion_button("settings-listen", true, true, cx)
+                .icon(Icon::new(IconName::Play).with_size(px(12.0)))
                 .label(tr!("Listen", "Écouter"))
                 .tooltip(tr!(
                     "Hear a sample sentence with this voice",
                     "Entendre une phrase d'exemple avec cette voix"
                 ))
                 .on_click(cx.listener(|page, _, _, cx| page.listen(cx)))
-        }
-        .h(px(40.0))
-        .px(px(16.0))
-        .rounded(px(10.0))
-        .font_weight(FontWeight::SEMIBOLD);
-        let entity = cx.entity();
-        let picker = Button::new("settings-voice")
-            .outline()
-            .h(px(40.0))
-            .w_full()
-            .rounded(px(10.0))
-            .justify_between()
-            .disabled(no_options)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text())
-                    .child(current_label),
-            )
-            .child(
-                Icon::new(IconName::ChevronDown)
-                    .with_size(px(16.0))
-                    .text_color(p.chrome()),
-            )
-            .accessibility_label(tr!("Voice", "Voix"))
-            .dropdown_menu(move |menu, _, _| {
-                let menu = menu.max_h(px(320.0)).scrollable(true).min_w(px(300.0));
-                options.iter().fold(menu, |menu, voice| {
-                    let id = voice.id.clone();
-                    let entity = entity.clone();
-                    menu.item(
-                        PopupMenuItem::new(voice.label.clone())
-                            .checked(voice.id == current)
-                            .on_click(move |_, _, cx| {
-                                entity.update(cx, |page, cx| page.choose_voice(&id, cx));
-                            }),
-                    )
-                })
-            });
-        let languages = segments(
-            p,
-            "voice-language",
-            vec![
-                ("fr", tr!("French", "Français"), None),
-                ("en", tr!("English", "Anglais"), None),
-            ],
-            if self.voice_language == "en" {
-                "en"
-            } else {
-                "fr"
-            },
-            cx,
-            |page, language, cx| page.set_voice_language(language, cx),
-        );
+        };
+        // Ce que fait l'aperçu, à la place de la description quand il y a
+        // quelque chose à dire.
         let preview = self.preview_line().map(|line| {
             let failed = self.preview_note.is_some() || self.snapshot.preview.error.is_some();
             div()
                 .debug_selector(|| "settings-preview".to_string())
                 .flex()
-                .items_center()
+                .items_start()
                 .gap(px(6.0))
-                .text_size(px(12.0))
+                .text_size(px(kit::typo::DETAIL.0))
                 .text_color(if failed { p.error() } else { p.muted() })
                 .when(failed, |this| {
                     this.child(Icon::new(IconName::CircleAlert).with_size(px(14.0)))
                 })
-                .child(line)
+                .child(div().flex_1().min_w(px(0.0)).child(line))
         });
+        let has_preview = preview.is_some();
         let speed = self.values().map_or(1.0, |v| v.speed);
-        card(p)
+        kit::card(p)
             .debug_selector(|| "settings-voice-card".to_string())
             .child(
-                row(p, true)
-                    .gap(px(12.0))
-                    .child(label_line(p, tr!("Voice", "Voix"), None))
-                    .child(languages)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(div().flex_1().min_w(px(0.0)).child(picker))
-                            .child(
-                                div()
-                                    .debug_selector(|| "settings-listen".to_string())
-                                    .child(listen),
-                            ),
-                    )
-                    .children(preview)
-                    .when(no_options && self.loaded(), |this| {
-                        this.child(detail(
-                            p,
+                kit::row(p, true)
+                    .child(kit::row_text(
+                        p,
+                        tr!("Voice", "Voix").into(),
+                        (no_options && self.loaded()).then(|| {
                             tr!(
                                 "This voice has no choice for this language.",
                                 "Cette voix n'offre pas de choix pour cette langue."
-                            ),
-                        ))
-                    }),
+                            )
+                            .into()
+                        }),
+                    ))
+                    .child(voices),
+            )
+            .child(
+                kit::row(p, false)
+                    .child(kit::row_text(
+                        p,
+                        tr!("Voice language", "Langue de la voix").into(),
+                        None,
+                    ))
+                    .child(languages),
             )
             .child(self.models_row(p, cx))
             .child(
-                row(p, false)
-                    .child(label_line(
-                        p,
-                        tr!("Speed", "Vitesse"),
-                        Some(speed_label(speed).into()),
-                    ))
+                kit::row(p, false)
+                    .child(
+                        kit::row_text(
+                            p,
+                            tr!("Preview", "Aperçu").into(),
+                            (!has_preview).then(|| {
+                                tr!(
+                                    "A sample sentence, with this voice and speed",
+                                    "Une phrase d'exemple, avec cette voix et cette vitesse"
+                                )
+                                .into()
+                            }),
+                        )
+                        .children(preview),
+                    )
                     .child(
                         div()
-                            .debug_selector(|| "settings-speed".to_string())
-                            .px(px(6.0))
-                            .child(
-                                Slider::new(&self.speed).accessibility_label(tr!(
-                                    "Reading speed",
-                                    "Vitesse de lecture"
-                                )),
-                            ),
-                    )
-                    .child(detail(
+                            .flex_none()
+                            .debug_selector(|| "settings-listen".to_string())
+                            .child(listen),
+                    ),
+            )
+            .child(
+                kit::row(p, false)
+                    .child(kit::row_text(
                         p,
-                        tr!(
-                            "In the reader: + and −, or the speed in the bar",
-                            "Dans la lecture : + et −, ou la vitesse de la barre"
+                        tr!("Speed", "Vitesse").into(),
+                        Some(
+                            tr!(
+                                "In the reader: + and −, or the speed in the bar",
+                                "Dans la lecture : + et −, ou la vitesse de la barre"
+                            )
+                            .into(),
                         ),
+                    ))
+                    .child(slider_control(
+                        "settings-speed",
+                        Slider::new(&self.speed)
+                            .accessibility_label(tr!("Reading speed", "Vitesse de lecture")),
+                        p,
+                        speed_label(speed).into(),
                     )),
             )
     }
@@ -1066,9 +1139,9 @@ impl SettingsPage {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text())
+                    .text_size(px(kit::typo::CAPTION.0))
+                    .font_weight(kit::typo::CAPTION.1)
+                    .text_color(p.ink())
                     .child(Icon::new(IconName::CircleCheck).with_size(px(14.0)))
                     .child(tr!("In use", "Utilisée"))
                     .into_any_element()
@@ -1078,27 +1151,18 @@ impl SettingsPage {
                 } else {
                     0
                 };
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.chrome())
-                    .font_features(tabular())
-                    .child(format!("{percent} %"))
-                    .into_any_element()
+                kit::value_text(p, format!("{percent} %").into()).into_any_element()
             } else if m.installed {
                 let id = m.id.clone();
-                Button::new(("settings-use", i))
-                    .outline()
-                    .with_size(gpui_component::Size::Small)
+                notion_button(("settings-use", i), false, true, cx)
                     .label(tr!("Use", "Utiliser"))
                     .on_click(cx.listener(move |page, _, _, cx| page.use_model(&id, cx)))
                     .into_any_element()
             } else {
                 let id = m.id.clone();
-                Button::new(("settings-install", i))
-                    .outline()
-                    .with_size(gpui_component::Size::Small)
-                    .icon(Icon::new(IconName::Download).with_size(px(14.0)))
+                let busy = download.as_ref().is_some_and(|d| d.failed.is_none());
+                notion_button(("settings-install", i), false, !busy, cx)
+                    .icon(Icon::new(IconName::Download).with_size(px(12.0)))
                     .label(tr!("Install", "Installer"))
                     .tooltip(tr!(
                         en = "Download {} ({})",
@@ -1106,7 +1170,6 @@ impl SettingsPage {
                         m.name,
                         size
                     ))
-                    .disabled(download.as_ref().is_some_and(|d| d.failed.is_none()))
                     .on_click(cx.listener(move |page, _, _, cx| page.install(&id, cx)))
                     .into_any_element()
             };
@@ -1115,7 +1178,7 @@ impl SettingsPage {
                 .items_center()
                 .gap(px(12.0))
                 .py(px(8.0))
-                .when(i > 0, |this| this.border_t_1().border_color(p.border()))
+                .when(i > 0, |this| this.border_t_1().border_color(p.divider()))
                 .child(
                     div()
                         .flex_1()
@@ -1126,174 +1189,114 @@ impl SettingsPage {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(6.0))
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text())
+                                .text_size(px(kit::typo::ROW_TITLE.0))
+                                .font_weight(kit::typo::ROW_TITLE.1)
+                                .text_color(p.ink())
                                 .child(m.name.clone())
+                                // L'étiquette citron (`Tag`, `Kit.swift:218-240`).
                                 .when(m.recommended && !m.active, |this| {
                                     this.child(
                                         div()
-                                            .px(px(6.0))
-                                            .rounded(px(6.0))
-                                            .bg(p.keycap())
-                                            .text_size(px(11.0))
-                                            .text_color(p.chrome())
+                                            .flex()
+                                            .items_center()
+                                            .h(px(20.0))
+                                            .px(px(8.0))
+                                            .rounded_full()
+                                            .bg(p.accent())
+                                            .text_size(px(kit::typo::CAPTION.0))
+                                            .font_weight(kit::typo::CAPTION.1)
+                                            .text_color(p.on_accent())
                                             .child(tr!("Recommended", "Recommandée")),
                                     )
                                 }),
                         )
-                        .child(detail(p, what)),
+                        .child(
+                            div()
+                                .text_size(px(kit::typo::DETAIL.0))
+                                .text_color(p.muted())
+                                .child(what),
+                        ),
                 )
                 .child(div().flex_none().child(action))
         });
-        row(p, false)
+        // Une ligne à soi : son titre, puis un modèle par rangée.
+        kit::row(p, false)
+            .flex_col()
+            .items_stretch()
             .gap(px(4.0))
-            .child(label_line(p, tr!("Voice model", "Modèle de voix"), None))
+            .child(kit::row_text(
+                p,
+                tr!("Voice model", "Modèle de voix").into(),
+                None,
+            ))
             .children(rows)
     }
 
-    fn display_card(
-        &self,
-        p: &'static Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn display_card(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let values = self.values().cloned().unwrap_or_default();
-        let theme = segments(
-            p,
-            "settings-theme",
+        let theme = local_menu(
+            self,
+            SettingsMenu::Theme,
             vec![
-                (
-                    Theme::System,
-                    tr!("System", "Système"),
-                    Some(IconName::Monitor),
-                ),
-                (Theme::Light, tr!("Light", "Clair"), Some(IconName::Sun)),
-                (Theme::Dark, tr!("Dark", "Sombre"), Some(IconName::Moon)),
+                Choice::new(Theme::System, tr!("System", "Système"), "0"),
+                Choice::new(Theme::Light, tr!("Light", "Clair"), "1"),
+                Choice::new(Theme::Dark, tr!("Dark", "Sombre"), "2"),
             ],
-            values.theme,
-            cx,
+            Some(values.theme),
+            SharedString::default(),
             |page, theme, cx| page.set_theme(theme, cx),
+            cx,
         );
+        // Une valeur inconnue lit en Literata : le menu la montre ainsi.
         let chosen_font = if READING_FONTS.contains(&values.reading_font.as_str()) {
             values.reading_font.clone()
         } else {
             READING_FONTS[0].to_string()
         };
-        // Chaque police se montre dans son dessin. Au clavier, Tab s'arrête
-        // sur chacune, Entrée ou Espace la choisit ; le focus se voit au
-        // filet bleu, le choix à l'ambre, à la coche et au gras.
-        let font_tiles = READING_FONTS.iter().enumerate().map(|(i, &id)| {
-            let selected = chosen_font == id;
-            let family = fonts::family(id);
-            let handle = self.font_focus[i].clone();
-            let focused = handle.is_focused(window);
-            div()
-                .id(("settings-font", i))
-                .debug_selector(move || format!("settings-font-{id}"))
-                .track_focus(&handle)
-                .on_key_down(cx.listener(move |page, event: &KeyDownEvent, _, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        cx.stop_propagation();
-                        page.set_reading_font(id, cx);
-                    }
-                }))
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(4.0))
-                .py(px(10.0))
-                .rounded(px(10.0))
-                .border_2()
-                .cursor_pointer()
-                .border_color(if focused {
-                    p.focus()
-                } else if selected {
-                    p.accent()
-                } else {
-                    p.border()
+        let font = local_menu(
+            self,
+            SettingsMenu::Font,
+            READING_FONTS
+                .iter()
+                .map(|&id| Choice {
+                    family: Some(fonts::family(id)),
+                    ..Choice::new(id, fonts::label(id), id)
                 })
-                .when(selected, |this| this.bg(p.hover()))
-                .when(!selected, |this| this.hover(|s| s.bg(p.hover())))
-                .child(
-                    div()
-                        .font_family(family)
-                        .text_size(px(22.0))
-                        .text_color(p.text())
-                        .child("Aa"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(3.0))
-                        .text_size(px(12.0))
-                        .font_weight(if selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if selected { p.text() } else { p.chrome() })
-                        .when(selected, |this| {
-                            this.child(Icon::new(IconName::Check).with_size(px(12.0)))
-                        })
-                        .child(fonts::label(id)),
-                )
-                .on_click(cx.listener(move |page, _, _, cx| page.set_reading_font(id, cx)))
-        });
+                .collect(),
+            READING_FONTS.iter().copied().find(|&id| id == chosen_font),
+            SharedString::default(),
+            |page, font, cx| page.set_reading_font(font, cx),
+            cx,
+        );
         let size = values.reading_size.round() as i32;
-        card(p)
+        kit::card(p)
             .child(
-                row(p, true)
-                    .child(label_line(p, tr!("Theme", "Thème"), None))
+                kit::row(p, true)
+                    .child(kit::row_text(p, tr!("Theme", "Thème").into(), None))
                     .child(theme),
             )
             .child(
-                row(p, false)
-                    .child(label_line(p, tr!("Font", "Police"), None))
-                    .child(div().flex().gap(px(8.0)).children(font_tiles)),
+                kit::row(p, false)
+                    .child(kit::row_text(p, tr!("Font", "Police").into(), None))
+                    .child(font),
             )
             .child(
-                row(p, false)
-                    .child(label_line(
+                kit::row(p, false)
+                    .child(kit::row_text(
                         p,
-                        tr!("Text size", "Taille du texte"),
-                        Some(format!("{size} pt").into()),
+                        tr!("Text size", "Taille du texte").into(),
+                        None,
                     ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(p.chrome())
-                                    .font_family(fonts::family(&chosen_font))
-                                    .child("A"),
-                            )
-                            .child(
-                                div()
-                                    .debug_selector(|| "settings-size".to_string())
-                                    .flex_1()
-                                    .child(
-                                        Slider::new(&self.size).accessibility_label(tr!(
-                                            "Text size",
-                                            "Taille du texte"
-                                        )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(22.0))
-                                    .text_color(p.chrome())
-                                    .font_family(fonts::family(&chosen_font))
-                                    .child("A"),
-                            ),
-                    ),
+                    .child(slider_control(
+                        "settings-size",
+                        Slider::new(&self.size)
+                            .accessibility_label(tr!("Text size", "Taille du texte")),
+                        p,
+                        format!("{size} pt").into(),
+                    )),
             )
     }
 
@@ -1307,34 +1310,35 @@ impl SettingsPage {
             "en" => "en",
             _ => "",
         };
-        card(p).child(
-            row(p, true)
-                .child(label_line(
+        let languages = local_menu(
+            self,
+            SettingsMenu::UiLanguage,
+            vec![
+                Choice::new("", tr!("System", "Système"), "0"),
+                // Chaque langue s'écrit dans la sienne : on la reconnaît
+                // même sans lire l'autre.
+                Choice::new("fr", "Français", "1"),
+                Choice::new("en", "English", "2"),
+            ],
+            Some(current),
+            SharedString::default(),
+            |page, code, cx| page.set_ui_language(code, cx),
+            cx,
+        );
+        kit::card(p).child(
+            kit::row(p, true)
+                .child(kit::row_text(
                     p,
-                    tr!("Interface language", "Langue de l'interface"),
-                    None,
-                ))
-                .child(segments(
-                    p,
-                    "settings-ui-language",
-                    vec![
-                        ("", tr!("System", "Système"), Some(IconName::Monitor)),
-                        // Chaque langue s'écrit dans la sienne : on la
-                        // reconnaît même sans lire l'autre.
-                        ("fr", "Français", None),
-                        ("en", "English", None),
-                    ],
-                    current,
-                    cx,
-                    |page, code, cx| page.set_ui_language(code, cx),
-                ))
-                .child(detail(
-                    p,
-                    tr!(
-                        "Menus and messages. The text you read keeps its own language.",
-                        "Menus et messages. Le texte lu garde sa propre langue."
+                    tr!("Interface language", "Langue de l'interface").into(),
+                    Some(
+                        tr!(
+                            "Menus and messages. The text you read keeps its own language.",
+                            "Menus et messages. Le texte lu garde sa propre langue."
+                        )
+                        .into(),
                     ),
-                )),
+                ))
+                .child(languages),
         )
     }
 }
@@ -1361,30 +1365,30 @@ impl Render for SettingsPage {
                 .flex_col()
                 .when(self.snapshot.config_unreadable, |this| {
                     this.child(
-                        div()
-                            .mt(px(16.0))
-                            .p(px(12.0))
-                            .rounded(px(10.0))
-                            .bg(p.hover())
-                            .text_size(px(12.0))
-                            .text_color(p.text())
-                            .child(tr!(
+                        kit::callout(
+                            p,
+                            IconName::TriangleAlert,
+                            tr!(
                                 "config.toml could not be read: settings apply but are not saved.",
                                 "config.toml est illisible : les réglages s'appliquent sans s'enregistrer."
-                            )),
+                            )
+                            .into(),
+                        )
+                        .bg(p.notice())
+                        .mt(px(14.0)),
                     )
                 })
                 .child(section_title(p, tr!("Voice", "Voix")))
                 .child(self.voice_card(p, cx))
                 .child(section_title(p, tr!("Display", "Affichage")))
-                .child(self.display_card(p, window, cx))
+                .child(self.display_card(p, cx))
                 .child(section_title(p, tr!("Language", "Langue")))
                 .child(self.language_card(p, cx))
                 .child(
                     div()
-                        .px(px(4.0))
+                        .pl(px(2.0))
                         .pt(px(14.0))
-                        .text_size(px(12.0))
+                        .text_size(px(kit::typo::DETAIL.0))
                         .text_color(p.muted())
                         .child(tr!(
                             "Every change is saved at once.",
@@ -1398,7 +1402,7 @@ impl Render for SettingsPage {
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .text_size(px(13.0))
+                .text_size(px(kit::typo::BODY.0))
                 .text_color(p.muted())
                 .child(Icon::new(IconName::LoaderCircle).with_size(px(14.0)))
                 .child(tr!("Reading the settings…", "Lecture des réglages…"))
@@ -1415,10 +1419,8 @@ impl Render for SettingsPage {
             .flex_none()
             .w(px(WIDTH))
             .h_full()
-            .bg(p.surface())
-            .border_l_1()
-            .border_color(p.border())
-            .text_color(p.text())
+            .bg(p.page())
+            .text_color(p.ink())
             .child(self.header(p, cx))
             .child(
                 div()
@@ -1426,8 +1428,8 @@ impl Render for SettingsPage {
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
-                    .px(px(16.0))
-                    .pb(px(20.0))
+                    .px(px(SIDE))
+                    .pb(px(24.0))
                     .child(body),
             )
             .children(self.error.clone().map(|error| {
@@ -1437,14 +1439,12 @@ impl Render for SettingsPage {
                     .flex_none()
                     .items_start()
                     .gap(px(6.0))
-                    .px(px(20.0))
+                    .px(px(SIDE))
                     .py(px(10.0))
-                    .border_t_1()
-                    .border_color(p.border())
-                    .text_size(px(12.0))
+                    .text_size(px(kit::typo::BODY.0))
                     .text_color(p.error())
                     .child(Icon::new(IconName::TriangleAlert).with_size(px(14.0)))
-                    .child(div().flex_1().child(error))
+                    .child(div().flex_1().min_w(px(0.0)).child(error))
             }))
     }
 }

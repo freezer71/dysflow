@@ -25,12 +25,12 @@ use dysflow::tts::TtsEngine;
 use dysflow_app::desktop::{self, Prefs};
 use dysflow_app::fonts;
 use dysflow_app::session::Session;
-use dysflow_app::settings::SettingsPage;
+use dysflow_app::settings::{SettingsMenu, SettingsPage};
 use dysflow_app::theme::{self, Appearance};
 use dysflow_app::window::{MainWindow, Panel};
 use gpui::{
-    px, size, Entity, PlatformTextSystem, TestAppContext, TestDispatcher, VisualTestContext,
-    WindowAppearance,
+    px, size, Entity, Modifiers, PlatformTextSystem, TestAppContext, TestDispatcher,
+    VisualTestContext, WindowAppearance,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -743,4 +743,170 @@ fn a_slow_reader_still_applies_the_setting_to_the_window(cx: &mut TestAppContext
     });
     assert_eq!(cx.update(|_, cx| theme::appearance(cx)), Appearance::Dark);
     assert_eq!(Config::read_from(&path).unwrap().app.theme, Theme::Dark);
+}
+
+/// Un clic au milieu d'un élément, puis un rendu.
+fn click_on(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} est affiché"));
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    settle(cx);
+}
+
+/// Une fenêtre assez haute pour que toute la page tienne sans défiler.
+fn tall(cx: &mut VisualTestContext) {
+    cx.simulate_resize(size(px(900.0), px(1600.0)));
+    settle(cx);
+}
+
+#[gpui::test]
+fn menus_change_the_settings(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let page = open_settings(&main, cx);
+    tall(cx);
+
+    click_on(cx, "settings-theme");
+    click_on(cx, "settings-theme-2");
+    assert_eq!(cx.update(|_, cx| theme::appearance(cx)), Appearance::Dark);
+    assert!(
+        cx.debug_bounds("settings-theme-2").is_none(),
+        "le menu se referme"
+    );
+
+    click_on(cx, "settings-font");
+    click_on(cx, "settings-font-openDyslexic");
+    assert_eq!(
+        page.read_with(cx, |p, _| p.values().unwrap().reading_font.clone()),
+        "openDyslexic"
+    );
+
+    click_on(cx, "settings-voice-language");
+    click_on(cx, "settings-voice-language-en");
+    assert_eq!(
+        page.read_with(cx, |p, _| p.voice_language().to_string()),
+        "en"
+    );
+
+    click_on(cx, "settings-ui-language");
+    click_on(cx, "settings-ui-language-2");
+    assert_eq!(
+        session.ask(|r| r.settings().ui_language).as_deref(),
+        Some("en")
+    );
+}
+
+#[gpui::test]
+fn rows_put_the_control_on_the_right(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    open_settings(&main, cx);
+    tall(cx);
+    let page = cx.debug_bounds("settings-page").expect("la page");
+    let middle = page.center().x;
+    // Les marges : 24 de la page, 20 de la carte.
+    let inner_right = page.right() - px(44.0);
+
+    // Un menu : à droite du milieu, contre la marge droite de la carte.
+    let theme = cx.debug_bounds("settings-theme").expect("le menu du thème");
+    assert!(theme.left() > middle, "{theme:?} dans {page:?}");
+    assert!((theme.right() - inner_right).abs() < px(1.0), "{theme:?}");
+
+    // Un curseur : sur la ligne de son titre, à sa droite, sa valeur
+    // contre la marge (`SLIDER_WIDTH` ne laisse pas passer le milieu :
+    // voir sa doc). Avant, il prenait toute la largeur, sous le titre.
+    let slider = cx.debug_bounds("settings-size").expect("le curseur");
+    assert_eq!(slider.size.width, px(dysflow_app::settings::SLIDER_WIDTH));
+    assert!(
+        slider.left() > page.left() + page.size.width / 3.0,
+        "{slider:?} dans {page:?}"
+    );
+    assert!(slider.right() > middle);
+    assert!(
+        slider.right() <= inner_right - px(48.0),
+        "la valeur tient à droite : {slider:?}"
+    );
+}
+
+/// Chaque menu de la page s'ouvre, se parcourt et se choisit au clavier :
+/// Tab jusqu'à lui, Entrée, ↓, Entrée. Échap referme un menu ouvert sans
+/// fermer la page.
+#[gpui::test]
+fn menus_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let page = open_settings(&main, cx);
+    tall(cx);
+
+    let tab_to = |cx: &mut VisualTestContext, menu: SettingsMenu| {
+        let focus = page.read_with(cx, |p, _| p.menu_focus(menu).clone());
+        for _ in 0..40 {
+            if cx.update(|window, _| focus.is_focused(window)) {
+                return;
+            }
+            cx.simulate_keystrokes("tab");
+            draw(cx);
+        }
+        panic!("Tab n'atteint pas le menu {menu:?}");
+    };
+    let open = |cx: &mut VisualTestContext, first: &'static str| {
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(
+            cx.debug_bounds(first).is_some(),
+            "Entrée ouvre le menu ({first})"
+        );
+    };
+
+    // Le thème : Système, Clair, Sombre ; ↓ part du premier.
+    tab_to(cx, SettingsMenu::Theme);
+    open(cx, "settings-theme-0");
+    cx.simulate_keystrokes("down down down enter");
+    settle(cx);
+    assert_eq!(cx.update(|_, cx| theme::appearance(cx)), Appearance::Dark);
+    assert!(
+        cx.debug_bounds("settings-theme-0").is_none(),
+        "le menu se referme"
+    );
+
+    // Échap dans un menu ouvert le referme, la page reste.
+    open(cx, "settings-theme-0");
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(cx.debug_bounds("settings-theme-0").is_none());
+    assert_eq!(main.read_with(cx, |m, _| m.panel()), Some(Panel::Settings));
+
+    // La police : Literata, Atkinson Hyperlegible, OpenDyslexic.
+    tab_to(cx, SettingsMenu::Font);
+    open(cx, "settings-font-literata");
+    cx.simulate_keystrokes("down down enter");
+    settle(cx);
+    assert_eq!(
+        page.read_with(cx, |p, _| p.values().unwrap().reading_font.clone()),
+        "atkinson"
+    );
+
+    // La langue de la voix : Français, Anglais.
+    tab_to(cx, SettingsMenu::VoiceLanguage);
+    open(cx, "settings-voice-language-fr");
+    cx.simulate_keystrokes("down down enter");
+    settle(cx);
+    assert_eq!(
+        page.read_with(cx, |p, _| p.voice_language().to_string()),
+        "en"
+    );
+
+    // La langue de l'interface : Système, Français, English.
+    tab_to(cx, SettingsMenu::UiLanguage);
+    open(cx, "settings-ui-language-0");
+    cx.simulate_keystrokes("down down down enter");
+    settle(cx);
+    assert_eq!(ui_lang(), UiLang::En);
 }
