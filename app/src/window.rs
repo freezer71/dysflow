@@ -15,7 +15,9 @@
 //! ouverture réussie. Les réglages, quand ils ont le focus, gardent leurs
 //! touches (Espace y presse un bouton) ; Échap les ferme, ⌘, aussi.
 //!
-//! La fenêtre suit l'apparence du système (`observe_window_appearance`) ;
+//! La fenêtre suit l'apparence du système (`observe_window_appearance`) et,
+//! à chaque activation, relit ses réglages d'accessibilité
+//! (`desktop::refresh` : contraste, animations) ;
 //! le thème choisi dans les réglages, la langue de l'interface et les
 //! réglages de lecture s'appliquent dès qu'ils sont enregistrés.
 
@@ -125,6 +127,7 @@ pub struct MainWindow {
     _settings: gpui::Subscription,
     _bar: gpui::Subscription,
     _appearance: gpui::Subscription,
+    _activation: gpui::Subscription,
     /// La question au lecteur qui ouvre l'éditeur.
     _editing: Task<()>,
     /// Cette question est en route : un second `e` n'en pose pas d'autre
@@ -186,6 +189,13 @@ impl MainWindow {
         crate::theme::set_system_appearance(window.appearance(), cx);
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.system_appearance_changed(window.appearance(), window, cx)
+        });
+        // Le seul observateur d'activation de la fenêtre : ce qui se relit
+        // au retour dans l'app passe par `window_activated`.
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.window_activated(window, cx);
+            }
         });
         let editor_events =
             cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
@@ -259,6 +269,7 @@ impl MainWindow {
             _settings: settings_events,
             _bar: bar_events,
             _appearance: appearance,
+            _activation: activation,
             _editing: Task::ready(()),
             edit_pending: false,
             edit_resume: false,
@@ -345,7 +356,14 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) {
         crate::theme::set_system_appearance(appearance, cx);
+        crate::desktop::refresh(cx);
         cx.notify();
+    }
+
+    /// La fenêtre redevient active (l'utilisateur revient, par exemple, des
+    /// Réglages Système) : les réglages d'accessibilité se relisent.
+    pub fn window_activated(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        crate::desktop::refresh(cx);
     }
 
     /// ⌘, ou l'écrou : les réglages s'ouvrent à droite de la lecture, avec

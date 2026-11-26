@@ -22,6 +22,7 @@ use dysflow::reader::handle::{ReaderHandle, Request};
 use dysflow::reader::Reader;
 use dysflow::tts::silent::SilentEngine;
 use dysflow::tts::TtsEngine;
+use dysflow_app::desktop::{self, Prefs};
 use dysflow_app::fonts;
 use dysflow_app::session::Session;
 use dysflow_app::settings::SettingsPage;
@@ -379,6 +380,46 @@ fn increase_contrast_overrides_an_imposed_theme(cx: &mut TestAppContext) {
     settle(cx);
     assert_eq!(cx.update(|_, cx| theme::appearance(cx)), Appearance::Light);
     assert_eq!(component_background(cx), theme::LIGHT.background());
+}
+
+/// Les réglages du système (contraste, animations) passent par
+/// `desktop::apply` ; sans `Source` (les essais), `refresh` ne lit rien.
+#[gpui::test]
+fn apply_switches_contrast_and_motion(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let session = session();
+    let (_main, cx) = window(cx, &session);
+
+    cx.update(|_, cx| desktop::refresh(cx));
+    settle(cx);
+    assert_eq!(cx.update(|_, cx| desktop::current(cx)), Prefs::default());
+    assert_eq!(cx.update(|_, cx| theme::appearance(cx)), Appearance::Light);
+    assert!(!cx.update(|_, cx| cx.reduce_motion()));
+
+    cx.update(|_, cx| {
+        desktop::apply(
+            Prefs {
+                increase_contrast: true,
+                reduce_motion: true,
+            },
+            cx,
+        )
+    });
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| theme::appearance(cx)),
+        Appearance::Contrast
+    );
+    assert!(cx.update(|_, cx| cx.reduce_motion()));
+
+    // Une activation de la fenêtre relit (`refresh`) : sans `Source`, les
+    // réglages appliqués restent.
+    cx.update(|_, cx| desktop::refresh(cx));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| theme::appearance(cx)),
+        Appearance::Contrast
+    );
 }
 
 #[gpui::test]

@@ -1,6 +1,7 @@
 //! Lecteur Dysflow en interface graphique (GPUI).
 
 pub mod contents;
+pub mod desktop;
 pub mod editor;
 pub mod fonts;
 pub mod help;
@@ -155,6 +156,10 @@ pub fn run(path: Option<PathBuf>) {
                 ));
             }
             init(cx, theme);
+            // Les réglages d'accessibilité du système, ici et pas dans
+            // `init` : les essais appellent `init` et ne lisent jamais les
+            // vrais réglages.
+            desktop::install_platform(cx);
             remember_position_on_quit(Arc::clone(&session), cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

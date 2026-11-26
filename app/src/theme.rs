@@ -669,15 +669,22 @@ fn apply(cx: &mut App) {
         theme.font_size = px(13.);
         theme.font_family = font;
     });
-    // Le cadre des fenêtres (barre de titre du Mac) suit un thème imposé ;
-    // « Système » le laisse au système. Sans effet hors du Mac.
     let state = current(cx);
-    cx.set_window_appearance(match state.choice {
+    cx.set_window_appearance(frame_appearance(state.choice, state.increase_contrast));
+    cx.refresh_windows();
+}
+
+/// Le cadre des fenêtres (barre de titre du Mac) : il suit un thème imposé,
+/// et le thème contrasté (sombre) quand celui-ci passe devant ; « Système »
+/// le laisse toujours au système, pour que `system_dark` reste ce que le
+/// système montre. Sans effet hors du Mac.
+pub fn frame_appearance(choice: Theme, increase_contrast: bool) -> Option<WindowAppearance> {
+    match choice {
         Theme::System => None,
+        _ if increase_contrast => Some(WindowAppearance::Dark),
         Theme::Light => Some(WindowAppearance::Light),
         Theme::Dark => Some(WindowAppearance::Dark),
-    });
-    cx.refresh_windows();
+    }
 }
 
 /// Toutes les couleurs de gpui-component, tirées de la palette.
@@ -870,6 +877,28 @@ fn paint_over(mut c: ThemeColor, p: &Palette) -> ThemeColor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_follows_the_contrast_theme_unless_system() {
+        assert_eq!(frame_appearance(Theme::System, false), None);
+        assert_eq!(frame_appearance(Theme::System, true), None);
+        assert_eq!(
+            frame_appearance(Theme::Light, false),
+            Some(WindowAppearance::Light)
+        );
+        assert_eq!(
+            frame_appearance(Theme::Light, true),
+            Some(WindowAppearance::Dark)
+        );
+        assert_eq!(
+            frame_appearance(Theme::Dark, false),
+            Some(WindowAppearance::Dark)
+        );
+        assert_eq!(
+            frame_appearance(Theme::Dark, true),
+            Some(WindowAppearance::Dark)
+        );
+    }
 
     #[test]
     fn contrast_is_wcag_2() {

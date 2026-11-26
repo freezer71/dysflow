@@ -26,10 +26,24 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features =
 # Finder, Windows) : déjà dans Cargo.lock par gpui.
 sys-locale = "=0.3.2"
 
+# « Augmenter le contraste » et « Réduire les animations » (`desktop`) :
+# NSWorkspace. Déjà dans Cargo.lock par gpui.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace"] }
+
 # La boîte du système quand la fenêtre ne s'ouvre pas (`startup::system_alert`) :
-# l'app Windows n'a pas de console. Déjà dans Cargo.lock (clap, arboard…).
+# l'app Windows n'a pas de console. Le contraste élevé et les animations
+# (`desktop`, `SystemParametersInfoW`). Déjà dans Cargo.lock par gpui, clap,
+# arboard…
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility"] }
+
+# Le portail des réglages (`desktop`) : contraste, animations, police du
+# bureau, par D-Bus. Déjà dans Cargo.lock par gpui.
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings"] }
+# La fusion des flux de changements du portail. Déjà dans Cargo.lock par gpui.
+futures-lite = "=2.6.1"
 
 [dev-dependencies]
 # Les erreurs des téléchargements factices des essais (`set_download_start`).
