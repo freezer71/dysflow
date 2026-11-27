@@ -38,6 +38,7 @@ use gpui::{
 };
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
+use gpui_component::FocusTrapElement;
 
 use crate::kit::{self, BarButton};
 use crate::session::Session;
@@ -267,6 +268,7 @@ pub struct ReaderBar {
     output_focus: FocusHandle,
     slider_focus: FocusHandle,
     mute_focus: FocusHandle,
+    bubble_focus: FocusHandle,
     snapshot: Snapshot,
     sentence_count: usize,
     /// Les repères de section de la frise.
@@ -298,6 +300,7 @@ impl ReaderBar {
             output_focus: cx.focus_handle().tab_stop(true),
             slider_focus: cx.focus_handle().tab_stop(true),
             mute_focus: cx.focus_handle().tab_stop(true),
+            bubble_focus: cx.focus_handle(),
             snapshot: Snapshot::default(),
             sentence_count: 0,
             marks: Vec::new(),
@@ -633,6 +636,7 @@ impl ReaderBar {
         let focus = self.focus.clone();
         let slider_focus = self.slider_focus.clone();
         let mute_focus = self.mute_focus.clone();
+        let bubble_focus = self.bubble_focus.clone();
         trigger.child(
             Popover::new("transport-volume-popover")
                 .anchor(Anchor::BottomLeft)
@@ -662,6 +666,7 @@ impl ReaderBar {
                         VolumeFocus {
                             slider: slider_focus.clone(),
                             mute: mute_focus.clone(),
+                            bubble: bubble_focus.clone(),
                         },
                         bar.clone(),
                         Arc::clone(&session),
@@ -748,6 +753,8 @@ struct VolumeState {
 struct VolumeFocus {
     slider: FocusHandle,
     mute: FocusHandle,
+    /// La bulle : Tab et Maj+Tab y tournent sans en sortir.
+    bubble: FocusHandle,
 }
 
 /// La bulle du volume (`VolumePopover`, `BarControls.swift:268-298`) :
@@ -848,6 +855,9 @@ fn volume_popover(
                 .font_features(kit::tabular())
                 .child(volume_text(state.shown)),
         )
+        // Tab et Maj+Tab vont du curseur à « Couper le son » et retour, sans
+        // sortir de la bulle (Échap la referme).
+        .focus_trap("volume-bubble", &focus.bubble)
 }
 
 impl gpui::EventEmitter<BarEvent> for ReaderBar {}

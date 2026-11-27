@@ -1066,8 +1066,29 @@ fn volume_and_output_work_from_the_keyboard(cx: &mut TestAppContext) {
         "← → dans la bulle ne changent pas de phrase"
     );
 
-    // Tab mène à « Couper le son » ; Espace le presse.
-    tab_to(cx, &mute, "« Couper le son »");
+    // Bulle ouverte, Tab et Maj+Tab vont du curseur à « Couper le son » et
+    // retour, d'une seule touche, sans en sortir.
+    let press = |cx: &mut VisualTestContext, key: &str| {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        draw(cx);
+    };
+    press(cx, "tab");
+    assert!(is(cx, &mute), "Tab : du curseur à « Couper le son »");
+    press(cx, "tab");
+    assert!(is(cx, &slider), "Tab : de « Couper le son » au curseur");
+    press(cx, "shift-tab");
+    assert!(is(cx, &mute), "Maj+Tab : du curseur à « Couper le son »");
+    press(cx, "shift-tab");
+    assert!(is(cx, &slider), "Maj+Tab : de « Couper le son » au curseur");
+    assert!(
+        cx.debug_bounds("volume-slider").is_some(),
+        "la bulle reste ouverte"
+    );
+
+    // Espace presse « Couper le son ».
+    press(cx, "tab");
+    assert!(is(cx, &mute));
     assert!(!session.snapshot().muted);
     // Un bouton se presse au relâchement de la touche.
     cx.simulate_keystrokes("space");
