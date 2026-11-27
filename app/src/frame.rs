@@ -70,6 +70,83 @@ pub fn window_options(display: Option<Bounds<Pixels>>) -> WindowOptions {
     }
 }
 
+/// Les options de la fenêtre des réglages (`ReglagesView`, sa fenêtre à
+/// elle) : 880 × 640 à l'ouverture, 860 × 520 au moins, centrée sur
+/// l'écran ; sur le Mac, la barre de titre transparente, son titre caché, le
+/// bouton Fermer seul (`prepare_settings_window` masque les deux autres) ;
+/// ailleurs, la barre de gpui-component (`SettingsWindow`), décorée par le
+/// client sous Linux. Opaque partout : la page se peint jusqu'aux bords.
+pub fn settings_window_options(display: Option<Bounds<Pixels>>, title: &str) -> WindowOptions {
+    use crate::settings::{WINDOW_MIN, WINDOW_SIZE};
+    let mut base = gpui_component::TitleBar::window_options();
+    let titlebar = base.titlebar.take().map(|mut t| {
+        t.title = Some(title.to_string().into());
+        // Les feux du Mac à leur place par défaut.
+        t.traffic_light_position = None;
+        t
+    });
+    let (w, h) = WINDOW_SIZE;
+    let bounds = match display {
+        Some(d) => {
+            let (dw, dh) = (f32::from(d.size.width), f32::from(d.size.height));
+            let (w, h) = (w.min(dw), h.min(dh));
+            Bounds::new(
+                point(
+                    px(f32::from(d.origin.x) + ((dw - w) / 2.0).floor()),
+                    px(f32::from(d.origin.y) + ((dh - h) / 3.0).floor()),
+                ),
+                size(px(w), px(h)),
+            )
+        }
+        None => Bounds::new(point(px(0.), px(0.)), size(px(w), px(h))),
+    };
+    WindowOptions {
+        titlebar,
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(WINDOW_MIN.0), px(WINDOW_MIN.1))),
+        is_minimizable: false,
+        // Sur le Mac, AppKit déplace la fenêtre par sa barre de titre : rien
+        // n'y est dessiné par l'app.
+        app_owns_titlebar_drag: !cfg!(target_os = "macos"),
+        window_background: WindowBackgroundAppearance::Opaque,
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        window_decorations: Some(gpui::WindowDecorations::Client),
+        ..base
+    }
+}
+
+/// La fenêtre des réglages vient de s'ouvrir : sur le Mac, Réduire et
+/// Agrandir se masquent, comme dans l'app Mac (seul Fermer reste).
+pub fn prepare_settings_window(window: &mut gpui::Window) {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSView, NSWindowButton};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Ok(handle) = HasWindowHandle::window_handle(&*window) else {
+            return;
+        };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return;
+        };
+        // SAFETY : le pointeur est la vue de contenu de la fenêtre, vivante
+        // tant que la fenêtre l'est ; on ne fait que la lire sur le fil
+        // principal (celui où GPUI rend la fenêtre).
+        let view: &NSView = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
+        if let Some(ns_window) = view.window() {
+            for button in [
+                NSWindowButton::MiniaturizeButton,
+                NSWindowButton::ZoomButton,
+            ] {
+                if let Some(button) = ns_window.standardWindowButton(button) {
+                    button.setHidden(true);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+}
+
 /// La place que prennent Réduire, Agrandir et Fermer, quand la barre de
 /// titre les dessine (Windows, Linux décoré par le client) : trois cases de
 /// la hauteur de la barre de gpui-component.

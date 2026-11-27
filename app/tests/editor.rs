@@ -623,20 +623,18 @@ fn e_right_after_a_paste_opens_and_keeps_the_editor(cx: &mut TestAppContext) {
     assert!(editing(&main, cx), "l'éditeur reste ouvert");
 }
 
-/// L'éditeur ouvert depuis les réglages prend leur place : le bouton des
-/// réglages de l'en-tête ne les montre plus ouverts.
+/// Les réglages s'ouvrent dans leur propre fenêtre : la fenêtre de lecture
+/// garde son panneau (aucun), et l'éditeur s'y ouvre pendant qu'ils restent
+/// ouverts. Le bouton des réglages n'a plus d'état « sélectionné ».
 #[gpui::test]
-fn editing_from_the_settings_resets_the_gear(cx: &mut TestAppContext) {
+fn editing_while_the_settings_window_is_open(cx: &mut TestAppContext) {
     let session = session();
     open_text(&session, "Un. Deux.");
     let (main, cx) = window(cx, &session);
     cx.simulate_keystrokes(&command(","));
     tick(cx);
-    assert_eq!(panel(&main, cx), Some(Panel::Settings));
-    let gear = |main: &Entity<MainWindow>, cx: &mut VisualTestContext| {
-        main.read_with(cx, |m, _| m.gear_selected())
-    };
-    assert!(gear(&main, cx));
+    assert!(main.read_with(cx, |m, _| m.settings_window()).is_some());
+    assert_eq!(panel(&main, cx), None);
     let edit = cx.debug_bounds("header-edit").expect("le bouton Modifier");
     cx.simulate_click(edit.center(), Modifiers::none());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -646,7 +644,10 @@ fn editing_from_the_settings_resets_the_gear(cx: &mut TestAppContext) {
         std::thread::yield_now();
     }
     draw(cx);
-    assert!(!gear(&main, cx), "l'écrou n'est plus marqué");
+    assert!(
+        main.read_with(cx, |m, _| m.settings_window()).is_some(),
+        "les réglages restent ouverts"
+    );
 }
 
 /// Une touche pressée puis relâchée : les boutons de gpui-component se

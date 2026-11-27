@@ -25,9 +25,9 @@ use dysflow::tts::TtsEngine;
 use dysflow_app::desktop::{self, Prefs};
 use dysflow_app::fonts;
 use dysflow_app::session::Session;
-use dysflow_app::settings::{SettingsMenu, SettingsPage};
+use dysflow_app::settings::{Section, SettingsMenu, SettingsPage};
 use dysflow_app::theme::{self, Appearance};
-use dysflow_app::window::{MainWindow, Panel};
+use dysflow_app::window::MainWindow;
 use gpui::{
     px, size, Entity, Modifiers, PlatformTextSystem, TestAppContext, TestDispatcher,
     VisualTestContext, WindowAppearance,
@@ -151,17 +151,31 @@ fn command(key: &str) -> String {
     }
 }
 
-/// ⌘, (Ctrl+, hors du Mac) : la page s'ouvre et ses réglages arrivent.
-fn open_settings(main: &Entity<MainWindow>, cx: &mut VisualTestContext) -> Entity<SettingsPage> {
+/// ⌘, (Ctrl+, hors du Mac) : la fenêtre des réglages s'ouvre et ses
+/// réglages arrivent. Rendue la page, et un contexte de test sur cette
+/// fenêtre (ses touches, ses rendus, ses éléments).
+fn open_settings(
+    main: &Entity<MainWindow>,
+    cx: &mut VisualTestContext,
+) -> (Entity<SettingsPage>, VisualTestContext) {
     cx.simulate_keystrokes(&command(","));
     settle(cx);
-    assert_eq!(main.read_with(cx, |m, _| m.panel()), Some(Panel::Settings));
+    let handle = main
+        .read_with(cx, |m, _| m.settings_window())
+        .expect("la fenêtre des réglages s'ouvre");
+    let mut sw = VisualTestContext::from_window(handle, cx);
+    settle(&mut sw);
     let page = main.read_with(cx, |m, _| m.settings().clone());
     assert!(
         page.read_with(cx, |p, _| p.loaded()),
         "les réglages sont lus"
     );
-    page
+    (page, sw)
+}
+
+/// La fenêtre des réglages est ouverte.
+fn settings_open(main: &Entity<MainWindow>, cx: &mut VisualTestContext) -> bool {
+    main.read_with(cx, |m, _| m.settings_window()).is_some()
 }
 
 #[gpui::test]
@@ -171,7 +185,7 @@ fn every_change_is_saved_at_once(cx: &mut TestAppContext) {
     let path = dir.0.join("config.toml");
     let session = saving_session(path.clone());
     let (main, cx) = window(cx, &session);
-    let page = open_settings(&main, cx);
+    let (page, _sw) = open_settings(&main, cx);
 
     page.update(cx, |p, cx| p.set_speed(1.5, cx));
     settle(cx);
@@ -197,7 +211,7 @@ fn a_saved_change_applies_to_the_reading_view(cx: &mut TestAppContext) {
     let _serial = serial();
     let session = session();
     let (main, cx) = window(cx, &session);
-    let page = open_settings(&main, cx);
+    let (page, _sw) = open_settings(&main, cx);
     let reading = main.read_with(cx, |m, _| m.reading().clone());
     assert_eq!(reading.read_with(cx, |r, _| r.font_size()), 22.0);
 
@@ -210,38 +224,29 @@ fn a_saved_change_applies_to_the_reading_view(cx: &mut TestAppContext) {
     );
 }
 
+/// Le menu « Voix » du Mac : toutes les voix du modèle, une seule liste ;
+/// la voix choisie lit le français comme l'anglais (`family_voice`).
 #[gpui::test]
-fn voice_list_is_the_language_s(cx: &mut TestAppContext) {
+fn one_voice_list_for_every_language(cx: &mut TestAppContext) {
     let _serial = serial();
     let session = kokoro_session();
     let (main, cx) = window(cx, &session);
-    let page = open_settings(&main, cx);
+    let (page, _sw) = open_settings(&main, cx);
     let all = session
         .ask(|r| r.capabilities().voices)
         .expect("le lecteur répond");
     assert!(all.iter().any(|v| v.language == "fr") && all.iter().any(|v| v.language == "en"));
+    assert_eq!(page.read_with(cx, |p, _| p.voice_options()), all);
 
-    for language in ["en", "fr"] {
-        page.update(cx, |p, cx| p.set_voice_language(language, cx));
-        settle(cx);
-        let listed = page.read_with(cx, |p, _| p.voice_options());
-        let expected: Vec<_> = all
-            .iter()
-            .filter(|v| v.language == language)
-            .cloned()
-            .collect();
-        assert!(!listed.is_empty(), "des voix en {language}");
-        assert_eq!(listed, expected, "seules les voix en {language}");
-    }
-
-    // Choisir une voix l'écrit pour cette langue.
-    page.update(cx, |p, cx| p.choose_voice("ff_siwis", cx));
+    page.update(cx, |p, cx| p.choose_voice("am_fenrir", cx));
     settle(cx);
-    let chosen = session
-        .ask(|r| r.settings().voices_by_language.get("fr").cloned())
-        .flatten();
-    assert_eq!(chosen.as_deref(), Some("ff_siwis"));
-    assert_eq!(page.read_with(cx, |p, _| p.current_voice()), "ff_siwis");
+    for language in ["fr", "en"] {
+        let chosen = session
+            .ask(move |r| r.settings().voices_by_language.get(language).cloned())
+            .flatten();
+        assert_eq!(chosen.as_deref(), Some("am_fenrir"), "en {language}");
+    }
+    assert_eq!(page.read_with(cx, |p, _| p.current_voice()), "am_fenrir");
 }
 
 #[gpui::test]
@@ -249,7 +254,7 @@ fn font_size_is_clamped(cx: &mut TestAppContext) {
     let _serial = serial();
     let session = session();
     let (main, cx) = window(cx, &session);
-    let page = open_settings(&main, cx);
+    let (page, _sw) = open_settings(&main, cx);
     let slider = page.read_with(cx, |p, _| p.size_slider().clone());
     slider.read_with(cx, |s, _| {
         assert_eq!(s.min_value(), READING_SIZE_MIN);
@@ -281,7 +286,7 @@ fn ui_language_switches_live(cx: &mut TestAppContext) {
     set_ui_lang(UiLang::Fr);
     let session = session();
     let (main, cx) = window(cx, &session);
-    let page = open_settings(&main, cx);
+    let (page, _sw) = open_settings(&main, cx);
     assert_eq!(page.read_with(cx, |p, _| p.title()), "Réglages");
     let before = main.read_with(cx, |m, _| m.renders());
 
@@ -327,7 +332,7 @@ fn theme_system_follows_appearance(cx: &mut TestAppContext) {
     assert!(cx.update(|_, cx| gpui_component::Theme::global(cx).is_dark()));
 
     // Un thème choisi ne suit plus le système.
-    let page = open_settings(&main, cx);
+    let (page, _sw) = open_settings(&main, cx);
     page.update(cx, |p, cx| p.set_theme(Theme::Light, cx));
     settle(cx);
     assert_eq!(cx.update(|_, cx| theme::appearance(cx)), Appearance::Light);
@@ -363,7 +368,7 @@ fn increase_contrast_overrides_an_imposed_theme(cx: &mut TestAppContext) {
     };
 
     // « Augmenter le contraste » passe devant un thème imposé.
-    let page = open_settings(&main, cx);
+    let (page, _sw) = open_settings(&main, cx);
     page.update(cx, |p, cx| p.set_theme(Theme::Light, cx));
     settle(cx);
     cx.update(|_, cx| theme::set_increase_contrast(true, cx));
@@ -427,7 +432,7 @@ fn preview_never_plays_in_tests(cx: &mut TestAppContext) {
     let _serial = serial();
     let session = session();
     let (main, cx) = window(cx, &session);
-    let page = open_settings(&main, cx);
+    let (page, _sw) = open_settings(&main, cx);
 
     page.update(cx, |p, cx| p.listen(cx));
     settle(cx);
@@ -446,7 +451,7 @@ fn installing_a_voice_never_downloads_in_tests(cx: &mut TestAppContext) {
     let _serial = serial();
     let session = session();
     let (main, cx) = window(cx, &session);
-    let page = open_settings(&main, cx);
+    let (page, _sw) = open_settings(&main, cx);
     // Une voix du catalogue que ce lecteur propose, sinon la première de
     // lecture (sans moteur compilé, la liste n'a que la voix du système).
     let id = page
@@ -466,11 +471,15 @@ fn installing_a_voice_never_downloads_in_tests(cx: &mut TestAppContext) {
     page.update(cx, |p, cx| p.install(&id, cx));
     settle(cx);
     // La requête est partie ; le lecteur hors disque la refuse sans rien
-    // télécharger, et la page le dit.
-    assert!(page.read_with(cx, |p, _| p.error().is_some()));
+    // télécharger, et la page le dit sous le tableau des modèles, comme
+    // le Mac (`table_error`, plus l'erreur générale de la page).
+    assert!(page.read_with(cx, |p, _| p.table_error().is_some()));
     assert!(session.snapshot().download.is_none());
 }
 
+/// ⌘, ouvre une fenêtre à part, la barre latérale au clavier ; Échap la
+/// ferme et rend la main à la fenêtre de lecture ; ⌘, la rouvre, et une
+/// seconde fois la ramène devant sans en ouvrir une autre.
 #[gpui::test]
 fn settings_open_and_close_from_the_keyboard(cx: &mut TestAppContext) {
     let _serial = serial();
@@ -480,25 +489,71 @@ fn settings_open_and_close_from_the_keyboard(cx: &mut TestAppContext) {
         cx.debug_bounds("settings").is_some(),
         "le bouton ⚙ de la barre"
     );
-    let page = open_settings(&main, cx);
-    assert!(cx.debug_bounds("settings-page").is_some());
+    let (page, mut sw) = open_settings(&main, cx);
+    assert!(sw.debug_bounds("settings-page").is_some());
     assert!(
-        page.update_in(cx, |p, window, cx| p
-            .focus_handle()
-            .contains_focused(window, cx)),
-        "la page a le clavier"
+        cx.debug_bounds("settings-page").is_none(),
+        "rien dans la fenêtre de lecture"
     );
-    cx.simulate_keystrokes("escape");
+    let sidebar = page.read_with(cx, |p, _| p.sidebar_focus().clone());
+    assert!(
+        sw.update(|window, _| sidebar.is_focused(window)),
+        "la barre latérale a le clavier"
+    );
+    sw.simulate_keystrokes("escape");
     settle(cx);
-    assert_eq!(main.read_with(cx, |m, _| m.panel()), None);
-    assert!(cx.debug_bounds("settings-page").is_none());
-    // ⌘, rouvre, ⌘, referme.
+    assert!(!settings_open(&main, cx));
+
+    // ⌘, rouvre ; ⌘, encore : la même fenêtre, devant.
+    let (_, _sw) = open_settings(&main, cx);
+    let first = main.read_with(cx, |m, _| m.settings_window());
     cx.simulate_keystrokes(&command(","));
     settle(cx);
-    assert_eq!(main.read_with(cx, |m, _| m.panel()), Some(Panel::Settings));
-    cx.simulate_keystrokes(&command(","));
+    assert_eq!(main.read_with(cx, |m, _| m.settings_window()), first);
+    assert_eq!(cx.windows().len(), 2, "une seule fenêtre de réglages");
+}
+
+/// ⌘W ferme la fenêtre des réglages, comme sur le Mac.
+#[gpui::test]
+fn command_w_closes_the_settings(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let (_, mut sw) = open_settings(&main, cx);
+    sw.simulate_keystrokes(&command("w"));
     settle(cx);
-    assert_eq!(main.read_with(cx, |m, _| m.panel()), None);
+    assert!(!settings_open(&main, cx));
+    assert_eq!(cx.windows().len(), 1);
+}
+
+/// ↑ et ↓ dans la barre latérale changent de section, dans l'ordre du Mac,
+/// sans boucler.
+#[gpui::test]
+fn arrows_move_through_the_sidebar(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let (page, mut sw) = open_settings(&main, cx);
+    let sections = Section::available();
+    assert_eq!(page.read_with(cx, |p, _| p.section()), sections[0]);
+    for expected in sections.iter().skip(1) {
+        sw.simulate_keystrokes("down");
+        settle(&mut sw);
+        assert_eq!(page.read_with(cx, |p, _| p.section()), *expected);
+    }
+    sw.simulate_keystrokes("down");
+    settle(&mut sw);
+    assert_eq!(
+        page.read_with(cx, |p, _| p.section()),
+        *sections.last().unwrap(),
+        "la dernière reste"
+    );
+    sw.simulate_keystrokes("up");
+    settle(&mut sw);
+    assert_eq!(
+        page.read_with(cx, |p, _| p.section()),
+        sections[sections.len() - 2]
+    );
 }
 
 #[gpui::test]
@@ -684,7 +739,7 @@ fn an_older_answer_never_overrides_a_newer_setting(cx: &mut TestAppContext) {
     let path = scratch.0.join("config.toml");
     let session = saving_session(path.clone());
     let (main, cx) = window(cx, &session);
-    let page = open_settings(&main, cx);
+    let (page, _sw) = open_settings(&main, cx);
     // Le lecteur est occupé : les vraies réponses attendent.
     session.send(Request::Ask(Box::new(|_| {
         std::thread::sleep(Duration::from_millis(300))
@@ -724,16 +779,16 @@ fn a_slow_reader_still_applies_the_setting_to_the_window(cx: &mut TestAppContext
     let path = scratch.0.join("config.toml");
     let session = saving_session(path.clone());
     let (main, cx) = window(cx, &session);
-    let page = open_settings(&main, cx);
+    let (page, mut sw) = open_settings(&main, cx);
     assert_eq!(cx.update(|_, cx| theme::appearance(cx)), Appearance::Light);
     session.send(Request::Ask(Box::new(|_| {
         std::thread::sleep(Duration::from_millis(5_500))
     })));
     page.update(cx, |p, cx| p.set_theme(Theme::Dark, cx));
     assert!(page.read_with(cx, |p, _| p.saving()), "« Enregistrement… »");
-    draw(cx);
+    draw(&mut sw);
     assert!(
-        cx.debug_bounds("settings-saving").is_some(),
+        sw.debug_bounds("settings-saving").is_some(),
         "l'attente se voit"
     );
 
@@ -755,10 +810,23 @@ fn click_on(cx: &mut VisualTestContext, selector: &'static str) {
     settle(cx);
 }
 
-/// Une fenêtre assez haute pour que toute la page tienne sans défiler.
-fn tall(cx: &mut VisualTestContext) {
-    cx.simulate_resize(size(px(900.0), px(1600.0)));
-    settle(cx);
+/// Une fenêtre des réglages assez haute pour que toute la section tienne
+/// sans défiler.
+fn tall(sw: &mut VisualTestContext) {
+    sw.simulate_resize(size(px(880.0), px(1600.0)));
+    settle(sw);
+}
+
+/// La fenêtre des réglages ouverte sur Affichage : la police, le thème et
+/// la langue de l'interface.
+fn open_display(
+    main: &Entity<MainWindow>,
+    cx: &mut VisualTestContext,
+) -> (Entity<SettingsPage>, VisualTestContext) {
+    let (page, mut sw) = open_settings(main, cx);
+    page.update(cx, |p, cx| p.select(Section::Affichage, cx));
+    tall(&mut sw);
+    (page, sw)
 }
 
 #[gpui::test]
@@ -767,75 +835,60 @@ fn menus_change_the_settings(cx: &mut TestAppContext) {
     let _lang = LangGuard::keep();
     let session = session();
     let (main, cx) = window(cx, &session);
-    let page = open_settings(&main, cx);
-    tall(cx);
+    let (page, mut sw) = open_display(&main, cx);
 
-    click_on(cx, "settings-theme");
-    click_on(cx, "settings-theme-2");
+    click_on(&mut sw, "settings-theme");
+    click_on(&mut sw, "settings-theme-2");
     assert_eq!(cx.update(|_, cx| theme::appearance(cx)), Appearance::Dark);
     assert!(
-        cx.debug_bounds("settings-theme-2").is_none(),
+        sw.debug_bounds("settings-theme-2").is_none(),
         "le menu se referme"
     );
 
-    click_on(cx, "settings-font");
-    click_on(cx, "settings-font-openDyslexic");
+    click_on(&mut sw, "settings-font");
+    click_on(&mut sw, "settings-font-openDyslexic");
     assert_eq!(
         page.read_with(cx, |p, _| p.values().unwrap().reading_font.clone()),
         "openDyslexic"
     );
 
-    click_on(cx, "settings-voice-language");
-    click_on(cx, "settings-voice-language-en");
-    assert_eq!(
-        page.read_with(cx, |p, _| p.voice_language().to_string()),
-        "en"
-    );
-
-    click_on(cx, "settings-ui-language");
-    click_on(cx, "settings-ui-language-2");
+    click_on(&mut sw, "settings-ui-language");
+    click_on(&mut sw, "settings-ui-language-2");
     assert_eq!(
         session.ask(|r| r.settings().ui_language).as_deref(),
         Some("en")
     );
 }
 
+/// Les lignes du Mac : le contrôle contre le bord droit de la carte (volet
+/// à 36 de la fenêtre, carte à 20), le curseur de `SLIDER_WIDTH` à droite.
 #[gpui::test]
 fn rows_put_the_control_on_the_right(cx: &mut TestAppContext) {
     let _serial = serial();
     let session = session();
     let (main, cx) = window(cx, &session);
-    open_settings(&main, cx);
-    tall(cx);
-    let page = cx.debug_bounds("settings-page").expect("la page");
-    let middle = page.center().x;
-    // Les marges : 24 de la page, 20 de la carte.
-    let inner_right = page.right() - px(44.0);
+    let (_page, mut sw) = open_display(&main, cx);
+    let page = sw.debug_bounds("settings-page").expect("la page");
+    let pane_left = page.left() + px(dysflow_app::settings::SIDEBAR_WIDTH);
+    let middle = pane_left + (page.right() - pane_left) / 2.0;
+    let inner_right = page.right() - px(56.0);
 
-    // Un menu : à droite du milieu, contre la marge droite de la carte.
-    let theme = cx.debug_bounds("settings-theme").expect("le menu du thème");
+    let theme = sw.debug_bounds("settings-theme").expect("le menu du thème");
     assert!(theme.left() > middle, "{theme:?} dans {page:?}");
     assert!((theme.right() - inner_right).abs() < px(1.0), "{theme:?}");
 
-    // Un curseur : sur la ligne de son titre, à sa droite, sa valeur
-    // contre la marge (`SLIDER_WIDTH` ne laisse pas passer le milieu :
-    // voir sa doc). Avant, il prenait toute la largeur, sous le titre.
-    let slider = cx.debug_bounds("settings-size").expect("le curseur");
+    let slider = sw.debug_bounds("settings-size").expect("le curseur");
     assert_eq!(slider.size.width, px(dysflow_app::settings::SLIDER_WIDTH));
+    assert!(slider.left() > middle, "{slider:?} dans {page:?}");
     assert!(
-        slider.left() > page.left() + page.size.width / 3.0,
-        "{slider:?} dans {page:?}"
-    );
-    assert!(slider.right() > middle);
-    assert!(
-        slider.right() <= inner_right - px(48.0),
+        slider.right() <= inner_right - px(40.0),
         "la valeur tient à droite : {slider:?}"
     );
 }
 
-/// Chaque menu de la page s'ouvre, se parcourt et se choisit au clavier :
-/// Tab jusqu'à lui, Entrée, ↓, Entrée. Échap referme un menu ouvert sans
-/// fermer la page.
+/// Chaque menu de la section s'ouvre, se parcourt et se choisit au
+/// clavier : Tab jusqu'à lui, Entrée, ↓, Entrée. Échap referme un menu
+/// ouvert sans fermer la fenêtre.
 #[gpui::test]
 fn menus_work_from_the_keyboard(cx: &mut TestAppContext) {
     let _serial = serial();
@@ -843,71 +896,61 @@ fn menus_work_from_the_keyboard(cx: &mut TestAppContext) {
     set_ui_lang(UiLang::Fr);
     let session = session();
     let (main, cx) = window(cx, &session);
-    let page = open_settings(&main, cx);
-    tall(cx);
+    let (page, mut sw) = open_display(&main, cx);
+    let sw = &mut sw;
 
-    let tab_to = |cx: &mut VisualTestContext, menu: SettingsMenu| {
-        let focus = page.read_with(cx, |p, _| p.menu_focus(menu).clone());
+    let tab_to = |sw: &mut VisualTestContext, menu: SettingsMenu| {
+        let focus = page.read_with(sw, |p, _| p.menu_focus(menu).clone());
         for _ in 0..40 {
-            if cx.update(|window, _| focus.is_focused(window)) {
+            if sw.update(|window, _| focus.is_focused(window)) {
                 return;
             }
-            cx.simulate_keystrokes("tab");
-            draw(cx);
+            sw.simulate_keystrokes("tab");
+            draw(sw);
         }
         panic!("Tab n'atteint pas le menu {menu:?}");
     };
-    let open = |cx: &mut VisualTestContext, first: &'static str| {
-        cx.simulate_keystrokes("enter");
-        settle(cx);
+    let open = |sw: &mut VisualTestContext, first: &'static str| {
+        sw.simulate_keystrokes("enter");
+        settle(sw);
         assert!(
-            cx.debug_bounds(first).is_some(),
+            sw.debug_bounds(first).is_some(),
             "Entrée ouvre le menu ({first})"
         );
     };
 
     // Le thème : Système, Clair, Sombre ; ↓ part du premier.
-    tab_to(cx, SettingsMenu::Theme);
-    open(cx, "settings-theme-0");
-    cx.simulate_keystrokes("down down down enter");
-    settle(cx);
-    assert_eq!(cx.update(|_, cx| theme::appearance(cx)), Appearance::Dark);
+    tab_to(sw, SettingsMenu::Theme);
+    open(sw, "settings-theme-0");
+    sw.simulate_keystrokes("down down down enter");
+    settle(sw);
+    assert_eq!(sw.update(|_, cx| theme::appearance(cx)), Appearance::Dark);
     assert!(
-        cx.debug_bounds("settings-theme-0").is_none(),
+        sw.debug_bounds("settings-theme-0").is_none(),
         "le menu se referme"
     );
 
-    // Échap dans un menu ouvert le referme, la page reste.
-    open(cx, "settings-theme-0");
-    cx.simulate_keystrokes("escape");
-    settle(cx);
-    assert!(cx.debug_bounds("settings-theme-0").is_none());
-    assert_eq!(main.read_with(cx, |m, _| m.panel()), Some(Panel::Settings));
+    // Échap dans un menu ouvert le referme, la fenêtre reste.
+    open(sw, "settings-theme-0");
+    sw.simulate_keystrokes("escape");
+    settle(sw);
+    assert!(sw.debug_bounds("settings-theme-0").is_none());
+    assert!(settings_open(&main, cx));
 
     // La police : Literata, Atkinson Hyperlegible, OpenDyslexic.
-    tab_to(cx, SettingsMenu::Font);
-    open(cx, "settings-font-literata");
-    cx.simulate_keystrokes("down down enter");
-    settle(cx);
+    tab_to(sw, SettingsMenu::Font);
+    open(sw, "settings-font-literata");
+    sw.simulate_keystrokes("down down enter");
+    settle(sw);
     assert_eq!(
-        page.read_with(cx, |p, _| p.values().unwrap().reading_font.clone()),
+        page.read_with(sw, |p, _| p.values().unwrap().reading_font.clone()),
         "atkinson"
     );
 
-    // La langue de la voix : Français, Anglais.
-    tab_to(cx, SettingsMenu::VoiceLanguage);
-    open(cx, "settings-voice-language-fr");
-    cx.simulate_keystrokes("down down enter");
-    settle(cx);
-    assert_eq!(
-        page.read_with(cx, |p, _| p.voice_language().to_string()),
-        "en"
-    );
-
     // La langue de l'interface : Système, Français, English.
-    tab_to(cx, SettingsMenu::UiLanguage);
-    open(cx, "settings-ui-language-0");
-    cx.simulate_keystrokes("down down down enter");
-    settle(cx);
+    tab_to(sw, SettingsMenu::UiLanguage);
+    open(sw, "settings-ui-language-0");
+    sw.simulate_keystrokes("down down down enter");
+    settle(sw);
     assert_eq!(ui_lang(), UiLang::En);
 }

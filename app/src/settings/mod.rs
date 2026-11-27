@@ -1,55 +1,70 @@
-//! La page des réglages : un panneau à droite de la lecture, sur un seul
-//! écran qui défile, dans l'ordre du brief — la voix (le point fort de la
-//! page, avec « Écouter »), la vitesse, le thème, la police (famille et
-//! taille), la langue de l'interface.
+//! Les réglages, dans une fenêtre à eux, comme ceux de l'app Mac
+//! (`ReglagesView.swift`) : la liste des sections à gauche (Voix,
+//! Affichage, Dictée sur le Mac, Raccourcis, Autorisations, Démarrage), la
+//! section choisie à droite, qui défile seule. Le dessin est dans `view`
+//! (la fenêtre, la barre latérale, les sections), `controls` (les contrôles
+//! « natifs » du Mac, redessinés), `models` (la table des modèles) et
+//! `sheets` (les bibliothèques des voix et des modèles).
 //!
-//! Le texte reste visible à gauche : une police, une taille ou un thème
-//! changés s'y voient aussitôt. Chaque changement s'enregistre tout de suite
-//! (`Reader::update_settings`, `config.toml`) : il n'y a pas de bouton
-//! « Enregistrer ». Rien ne bloque le fil de l'interface : chaque requête
-//! part au lecteur sans attendre (`Session::post`, dans l'ordre des gestes),
-//! sa réponse s'attend sur l'exécuteur d'arrière-plan et revient par
-//! `update`. La fenêtre reçoit `SettingsEvent::Saved` et applique le reste
-//! (vue de lecture, thème, langue de l'interface).
+//! Ce module garde l'état et parle au lecteur. Chaque changement
+//! s'enregistre tout de suite (`Reader::update_settings`, `config.toml`) :
+//! il n'y a pas de bouton « Enregistrer ». Rien ne bloque le fil de
+//! l'interface : chaque requête part au lecteur sans attendre
+//! (`Session::post`, dans l'ordre des gestes), sa réponse s'attend sur
+//! l'exécuteur d'arrière-plan et revient par `update`. La fenêtre de lecture
+//! reçoit `SettingsEvent::Saved` et applique le reste (vue de lecture,
+//! thème, langue de l'interface) : les réglages valent en direct.
 //!
-//! La page reprend la grammaire des réglages du Mac (`ReglagesView.swift`,
-//! `Kit.swift:62-169`) : un grand titre, des groupes titrés, chacun sur une
-//! carte pleine et sans bord, des lignes à deux colonnes (le texte à
-//! gauche, le contrôle à droite) ; les choix se font dans des menus locaux.
+//! Tout se fait au clavier : la liste des sections a le clavier à
+//! l'ouverture, ↑ ↓ y changent de section ; Tab parcourt ensuite les
+//! contrôles (focus visible), Entrée ou Espace les actionnent et ouvrent les
+//! menus, ← → déplacent les curseurs ; Échap ferme une feuille ouverte,
+//! sinon la fenêtre.
 //!
-//! Tout se fait au clavier : Tab parcourt les contrôles (focus visible),
-//! Entrée ou Espace les actionnent et ouvrent les menus, ↑ ↓ y passent d'un
-//! choix à l'autre, ← → déplacent les curseurs, Échap ferme un menu ouvert,
-//! puis la page.
+//! Ce que l'app GPUI ne sait pas faire (la dictée, les raccourcis globaux,
+//! les autorisations du système, l'ouverture à la connexion) garde sa place
+//! et son dessin, désactivé, avec une infobulle qui le dit
+//! (`NOT_YET_AVAILABLE`).
+
+pub mod controls;
+pub mod models;
+pub mod sheets;
+mod view;
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use dysflow::config::{Theme, READING_FONTS, READING_SIZE_MAX, READING_SIZE_MIN};
+use dysflow::config::{Theme, READING_SIZE_MAX, READING_SIZE_MIN};
 use dysflow::i18n::UiLang;
 use dysflow::reader::settings::{SettingsPatch, SettingsView, VoiceChoice, VoiceModel};
-use dysflow::reader::view::Snapshot;
+use dysflow::reader::view::{Snapshot, VoiceState};
 use dysflow::tr;
 use gpui::{
-    div, prelude::*, px, Anchor, App, Context, Entity, EventEmitter, FocusHandle, IntoElement,
-    KeyDownEvent, SharedString, Subscription, Window,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Subscription, Window,
 };
-use gpui_component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_component::slider::{Slider, SliderEvent, SliderState};
-use gpui_component::{Icon, Sizable};
-use gpui_kit_assets::IconName;
+use gpui_component::slider::{SliderEvent, SliderState};
 
-use crate::fonts;
-use crate::kit::{self, BarButton};
 use crate::session::Session;
 use crate::theme::{self, Palette};
-use crate::transport::speed as speed_label;
+use crate::transport::ReaderBar;
 
-/// La largeur du panneau.
-pub const WIDTH: f32 = 380.0;
+pub use view::{SettingsMenu, SettingsWindow, SIDEBAR_WIDTH};
+
 /// Les bornes de la vitesse, celles du cœur (`Config::normalised`).
 const SPEED_MIN: f32 = 0.5;
 const SPEED_MAX: f32 = 3.0;
+/// La largeur d'un curseur (`notionSlider(width: 180)`).
+pub const SLIDER_WIDTH: f32 = 180.0;
+/// Les bornes de l'interlignage (`Stepper`, 0 à 3).
+pub const LINE_SPACING_MAX: u32 = 3;
+
+/// Ce que dit un contrôle sans fonction dans l'app GPUI.
+pub fn not_yet_available() -> &'static str {
+    tr!(
+        "Not available yet in this version of Dysflow",
+        "Pas encore disponible dans cette version de Dysflow"
+    )
+}
 
 /// La langue de l'interface d'un réglage `ui_language` : vide, celle du
 /// système (voir `ui_lang_choice`), lue dans l'environnement du processus
@@ -92,41 +107,143 @@ pub fn ui_lang_choice(
     }
 }
 
+/// Les couleurs des réglages : celles du clair ou du sombre, jamais celles
+/// du contraste. Sur le Mac, `Palette` n'a pas de variante contrastée : en
+/// « Augmenter le contraste », la fenêtre des réglages garde ses couleurs
+/// (seule la lecture passe au noir et jaune).
+pub fn palette(cx: &App) -> &'static Palette {
+    let state = cx.try_global::<theme::ThemeState>().copied();
+    let appearance = state.map_or(theme::Appearance::Light, |s| {
+        theme::resolve(s.choice, s.system_dark)
+    });
+    theme::palette(appearance)
+}
+
+/// Les sections, dans l'ordre de la barre latérale (`SettingsSection`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Section {
+    Voix,
+    Affichage,
+    Dictee,
+    Raccourcis,
+    Autorisations,
+    Demarrage,
+}
+
+impl Section {
+    pub const ALL: [Section; 6] = [
+        Section::Voix,
+        Section::Affichage,
+        Section::Dictee,
+        Section::Raccourcis,
+        Section::Autorisations,
+        Section::Demarrage,
+    ];
+
+    /// Les sections montrées : la Dictée n'existe que sur le Mac (là où
+    /// l'app Mac la montre, sous macOS 26).
+    pub fn available() -> Vec<Section> {
+        Section::ALL
+            .into_iter()
+            .filter(|s| *s != Section::Dictee || cfg!(target_os = "macos"))
+            .collect()
+    }
+
+    /// L'identifiant de la section (`SettingsSection.rawValue`), aussi celui
+    /// des scènes du banc de captures (`reglages-<id>`).
+    pub fn id(self) -> &'static str {
+        match self {
+            Section::Voix => "voix",
+            Section::Affichage => "affichage",
+            Section::Dictee => "dictee",
+            Section::Raccourcis => "raccourcis",
+            Section::Autorisations => "autorisations",
+            Section::Demarrage => "demarrage",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::Voix => tr!("Voice", "Voix"),
+            Section::Affichage => tr!("Display", "Affichage"),
+            Section::Dictee => tr!("Dictation", "Dictée"),
+            Section::Raccourcis => tr!("Shortcuts", "Raccourcis"),
+            Section::Autorisations => tr!("Permissions", "Autorisations"),
+            Section::Demarrage => tr!("Startup", "Démarrage"),
+        }
+    }
+}
+
+/// Les modèles et la place qu'ils prennent, tels que la table les montre.
+#[derive(Debug, Clone, Default)]
+pub struct Catalog {
+    /// Tous les modèles (lecture et dictée), la voix du système comprise.
+    pub models: Vec<VoiceModel>,
+    /// Octets occupés par les modèles.
+    pub used: u64,
+    /// Octets libres sur le disque, si on le sait.
+    pub free: Option<u64>,
+}
+
 /// Ce que la page lit du lecteur à l'ouverture.
 #[derive(Debug, Clone)]
 struct Loaded {
     values: SettingsView,
     voices: Vec<VoiceChoice>,
     family: String,
-    models: Vec<VoiceModel>,
-    /// La langue des textes par défaut (« auto » résolu).
-    language: String,
+    catalog: Catalog,
 }
 
-/// Ce que la page dit à la fenêtre.
+/// Ce que les réglages disent à la fenêtre de lecture.
 #[derive(Debug, Clone)]
 pub enum SettingsEvent {
     /// Un changement est enregistré : les réglages tels qu'appliqués.
     Saved(Box<SettingsView>),
-    /// Échap ou le bouton de fermeture.
+    /// La fenêtre des réglages se ferme (Échap, ⌘W).
     Close,
 }
 
+type CatalogSource = Arc<dyn Fn() -> Catalog + Send + Sync>;
+
 pub struct SettingsPage {
     session: Arc<Session>,
+    /// La barre de lecture : la sortie audio se choisit par elle, et elle
+    /// connaît les sorties branchées.
+    bar: Option<Entity<ReaderBar>>,
+    /// Le focus de la fenêtre des réglages (Échap, ⌘W).
     focus: FocusHandle,
+    /// La liste des sections : ↑ ↓ y changent de section.
+    sidebar_focus: FocusHandle,
+    section: Section,
     loaded: Option<Loaded>,
-    /// La langue dont on choisit la voix (« fr », « en »).
-    voice_language: String,
     snapshot: Snapshot,
     /// Le refus d'« Écouter », dit par le lecteur.
     preview_note: Option<String>,
-    /// La dernière erreur d'enregistrement, d'installation ou de lecture.
+    /// La dernière erreur d'enregistrement.
     error: Option<String>,
+    /// La dernière erreur d'une action de la table des modèles.
+    table_error: Option<String>,
+    /// La suppression d'un modèle à confirmer (l'alerte).
+    pub(crate) confirming: Option<VoiceModel>,
     speed: Entity<SliderState>,
     size: Entity<SliderState>,
     /// Les menus locaux, chacun un arrêt de Tab (`SettingsMenu`).
-    menu_focus: [FocusHandle; 5],
+    menu_focus: Vec<FocusHandle>,
+    /// La feuille ouverte sur la fenêtre (bibliothèque des voix, des modèles).
+    pub(crate) sheet: Option<sheets::Sheet>,
+    /// Les modèles montrés à la place de ceux du lecteur (le banc de
+    /// captures : ni disque, ni téléchargement).
+    catalog_source: Option<CatalogSource>,
+    /// Les voix de la bibliothèque à la place de celles du lecteur (le banc
+    /// de captures : pas les voix de ce Mac).
+    pub(crate) library_fixture: Option<Vec<dysflow::reader::library::LibraryVoice>>,
+    /// La page ne montre que sa feuille, à toute sa taille (le banc de
+    /// captures, comme la feuille seule du Mac).
+    pub(crate) sheet_only: bool,
+    /// L'alerte « Remplacer config.toml ? » est ouverte.
+    pub(crate) replacing: bool,
+    /// L'échec du remplacement de config.toml.
+    pub(crate) replace_error: Option<String>,
     /// Les curseurs reprennent la valeur enregistrée au prochain rendu.
     sync_sliders: bool,
     /// Un curseur est tenu : la lecture ne le ramène pas en arrière.
@@ -142,7 +259,11 @@ pub struct SettingsPage {
 impl EventEmitter<SettingsEvent> for SettingsPage {}
 
 impl SettingsPage {
-    pub fn new(session: Arc<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Arc<Session>,
+        bar: Option<Entity<ReaderBar>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let speed = cx.new(|_| {
             SliderState::new()
                 .min(SPEED_MIN)
@@ -157,10 +278,8 @@ impl SettingsPage {
                 .step(1.0)
                 .default_value(dysflow::config::READING_SIZE_DEFAULT)
         });
-        let speed_events = cx.subscribe_in(
-            &speed,
-            window,
-            |this: &mut Self, _, event: &SliderEvent, _, cx| match event {
+        let speed_events = cx.subscribe(&speed, |this: &mut Self, _, event: &SliderEvent, cx| {
+            match event {
                 // Pendant le geste, seul le chiffre suit ; au lâcher (ou à
                 // chaque cran du clavier), la valeur s'enregistre.
                 SliderEvent::Change(value) => this.show(|v| v.speed = round2(value.end()), cx),
@@ -168,32 +287,45 @@ impl SettingsPage {
                     this.dragging = false;
                     this.set_speed(value.end(), cx)
                 }
-            },
-        );
-        let size_events = cx.subscribe_in(
-            &size,
-            window,
-            |this: &mut Self, _, event: &SliderEvent, _, cx| match event {
-                SliderEvent::Change(value) => {
-                    this.show(|v| v.reading_size = value.end().round(), cx)
-                }
-                SliderEvent::Release(value) => {
-                    this.dragging = false;
-                    this.set_reading_size(value.end(), cx)
-                }
-            },
-        );
+            }
+        });
+        let size_events =
+            cx.subscribe(
+                &size,
+                |this: &mut Self, _, event: &SliderEvent, cx| match event {
+                    SliderEvent::Change(value) => {
+                        this.show(|v| v.reading_size = value.end().round(), cx)
+                    }
+                    SliderEvent::Release(value) => {
+                        this.dragging = false;
+                        this.set_reading_size(value.end(), cx)
+                    }
+                },
+            );
         SettingsPage {
             snapshot: session.snapshot(),
             session,
+            bar,
             focus: cx.focus_handle(),
+            sidebar_focus: cx.focus_handle().tab_stop(true),
+            section: Section::Voix,
             loaded: None,
-            voice_language: String::new(),
             preview_note: None,
             error: None,
+            table_error: None,
+            confirming: None,
             speed,
             size,
-            menu_focus: SettingsMenu::ALL.map(|_| cx.focus_handle().tab_stop(true)),
+            menu_focus: SettingsMenu::ALL
+                .iter()
+                .map(|_| cx.focus_handle().tab_stop(true))
+                .collect(),
+            sheet: None,
+            catalog_source: None,
+            library_fixture: None,
+            sheet_only: false,
+            replacing: false,
+            replace_error: None,
             sync_sliders: false,
             dragging: false,
             sent: 0,
@@ -203,7 +335,8 @@ impl SettingsPage {
         }
     }
 
-    /// Le titre de la page, dans la langue de l'interface.
+    /// Le titre de la fenêtre, dans la langue de l'interface (Mission
+    /// Control, la barre des tâches).
     pub fn title(&self) -> &'static str {
         tr!("Settings", "Réglages")
     }
@@ -212,26 +345,109 @@ impl SettingsPage {
         &self.focus
     }
 
-    /// La page prend le clavier (Tab passe ensuite d'un contrôle à l'autre).
+    /// La liste des sections (elle a le clavier à l'ouverture).
+    pub fn sidebar_focus(&self) -> &FocusHandle {
+        &self.sidebar_focus
+    }
+
+    /// La liste des sections prend le clavier.
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
-        self.focus.focus(window, cx);
+        self.sidebar_focus.focus(window, cx);
+    }
+
+    /// Les modèles viennent de `source`, pas du lecteur : pour le banc de
+    /// captures, qui montre les mêmes doublures que l'app Mac.
+    #[doc(hidden)]
+    pub fn set_catalog_source(&mut self, source: impl Fn() -> Catalog + Send + Sync + 'static) {
+        self.catalog_source = Some(Arc::new(source));
+    }
+
+    /// Les voix de la bibliothèque viennent de `voices` (le banc de
+    /// captures).
+    #[doc(hidden)]
+    pub fn set_library_fixture(&mut self, voices: Vec<dysflow::reader::library::LibraryVoice>) {
+        self.library_fixture = Some(voices);
+    }
+
+    /// La page ne dessine que sa feuille, à toute sa taille (le banc de
+    /// captures).
+    #[doc(hidden)]
+    pub fn set_sheet_only(&mut self, on: bool) {
+        self.sheet_only = on;
+    }
+
+    /// « Remplacer » : config.toml illisible est mis de côté, les réglages
+    /// affichés sont écrits à sa place.
+    pub fn replace_config(&mut self, cx: &mut Context<Self>) {
+        self.replacing = false;
+        let reply = self.session.post(|reader| {
+            reader
+                .replace_unreadable_config()
+                .map_err(|e| format!("{e:#}"))
+        });
+        cx.spawn(async move |this, cx| {
+            let answer = cx
+                .background_executor()
+                .spawn(async move { reply.wait() })
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                page.replace_error = match answer {
+                    Some(Ok(())) => None,
+                    Some(Err(why)) => Some(why),
+                    None => Some(no_answer()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // Les sections.
+
+    pub fn section(&self) -> Section {
+        self.section
+    }
+
+    /// Montre une section ; le volet repart du haut, une feuille se ferme.
+    pub fn select(&mut self, section: Section, cx: &mut Context<Self>) {
+        if Section::available().contains(&section) && section != self.section {
+            self.section = section;
+            self.close_sheet(cx);
+            cx.notify();
+        }
+    }
+
+    /// ↑ (−1) ou ↓ (+1) dans la liste : la section voisine, sans boucler.
+    pub fn move_section(&mut self, by: isize, cx: &mut Context<Self>) {
+        let all = Section::available();
+        let at = all.iter().position(|s| *s == self.section).unwrap_or(0) as isize;
+        let next = (at + by).clamp(0, all.len() as isize - 1) as usize;
+        self.select(all[next], cx);
     }
 
     /// Relit réglages, voix et modèles, sans bloquer : la question attend le
     /// lecteur sur l'exécuteur d'arrière-plan.
     pub fn load(&mut self, cx: &mut Context<Self>) {
-        let reply = self.session.post(|reader| {
+        let source = self.catalog_source.clone();
+        let reply = self.session.post(move |reader| {
             let capabilities = reader.capabilities();
+            let catalog = match &source {
+                Some(source) => source(),
+                None => Catalog {
+                    models: reader.voices(),
+                    used: dysflow::models::available_with(true)
+                        .into_iter()
+                        .map(dysflow::models::installed_bytes)
+                        .sum(),
+                    free: dysflow::models::free_space(),
+                },
+            };
             Loaded {
                 values: reader.settings(),
                 voices: capabilities.voices,
                 family: capabilities.family,
-                models: reader
-                    .voices()
-                    .into_iter()
-                    .filter(|m| m.kind == "speech")
-                    .collect(),
-                language: reader.config().default_language(),
+                catalog,
             }
         });
         self._load = cx.spawn(async move |this, cx| {
@@ -250,16 +466,6 @@ impl SettingsPage {
     }
 
     fn receive_loaded(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
-        if self.voice_language.is_empty() {
-            let chosen = loaded.values.language.as_str();
-            self.voice_language = if matches!(chosen, "fr" | "en") {
-                chosen.to_string()
-            } else if loaded.language == "en" {
-                "en".into()
-            } else {
-                "fr".into()
-            };
-        }
         self.loaded = Some(loaded);
         self.sync_sliders = true;
         cx.notify();
@@ -279,12 +485,27 @@ impl SettingsPage {
         self.error.as_deref()
     }
 
-    /// Les modèles de lecture du catalogue (la voix du système comprise).
-    pub fn models(&self) -> Vec<VoiceModel> {
+    /// L'erreur de la dernière action sur un modèle.
+    pub fn table_error(&self) -> Option<&str> {
+        self.table_error.as_deref()
+    }
+
+    /// Les modèles du catalogue (lecture et dictée, la voix du système
+    /// comprise).
+    pub fn catalog(&self) -> Catalog {
         self.loaded
             .as_ref()
-            .map(|l| l.models.clone())
+            .map(|l| l.catalog.clone())
             .unwrap_or_default()
+    }
+
+    /// Les modèles de lecture du catalogue (la voix du système comprise).
+    pub fn models(&self) -> Vec<VoiceModel> {
+        self.catalog()
+            .models
+            .into_iter()
+            .filter(|m| m.kind == "speech")
+            .collect()
     }
 
     pub fn size_slider(&self) -> &Entity<SliderState> {
@@ -293,6 +514,11 @@ impl SettingsPage {
 
     pub fn speed_slider(&self) -> &Entity<SliderState> {
         &self.speed
+    }
+
+    /// L'instantané du lecteur, tel que la page l'a reçu.
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
     }
 
     /// Le nouvel instantané du lecteur : la vitesse changée au clavier (+ −),
@@ -319,7 +545,7 @@ impl SettingsPage {
             }
         }
         if finished && self.loaded.is_some() {
-            // Une voix installée : sa ligne change, ses voix arrivent.
+            // Un modèle installé : sa ligne change, ses voix arrivent.
             self.load(cx);
         }
         cx.notify();
@@ -327,63 +553,89 @@ impl SettingsPage {
 
     // La voix.
 
-    /// La langue dont on choisit la voix.
-    pub fn voice_language(&self) -> &str {
-        &self.voice_language
+    /// La famille du modèle qui lit (`system`, `kokoro`…).
+    pub fn family(&self) -> &str {
+        self.loaded.as_ref().map_or("", |l| l.family.as_str())
     }
 
-    pub fn set_voice_language(&mut self, language: &str, cx: &mut Context<Self>) {
-        self.voice_language = language.to_string();
-        self.preview_note = None;
-        cx.notify();
+    /// Le menu « Voix » se montre : le modèle a des voix, et la voix n'est
+    /// ni en repli ni muette (`VoiceSection.suggestsModels`).
+    pub fn shows_voice_row(&self) -> bool {
+        let suggests_models = matches!(
+            self.snapshot.voice,
+            VoiceState::Fallback { .. } | VoiceState::Unavailable { .. }
+        );
+        self.loaded.as_ref().is_some_and(|l| !l.voices.is_empty()) && !suggests_models
     }
 
-    /// Les voix proposées : celles du modèle, dans la langue choisie.
+    /// Les voix du menu (`VoiceSection.voiceOptions`) : celles du modèle ;
+    /// la voix du système ajoute en tête sa voix par défaut (valeur vide).
     pub fn voice_options(&self) -> Vec<VoiceChoice> {
         let Some(loaded) = &self.loaded else {
             return Vec::new();
         };
-        loaded
-            .voices
-            .iter()
-            .filter(|v| v.language == self.voice_language)
-            .cloned()
-            .collect()
+        let mut options = Vec::new();
+        if loaded.family == "system" {
+            options.push(VoiceChoice {
+                id: String::new(),
+                label: dysflow::reader::library::MAC_DEFAULT_VOICE
+                    .get()
+                    .to_string(),
+                language: String::new(),
+            });
+        }
+        options.extend(loaded.voices.iter().cloned());
+        options
     }
 
-    /// La voix en place pour la langue choisie. Voix du système : celle des
-    /// réglages ; sinon celle de la langue, ou la première de la liste
-    /// (celle que le cœur prend par défaut).
+    /// La voix en place (`VoiceSection.voice`). Voix du système : celle des
+    /// réglages, vide (sa voix par défaut) si elle n'est pas dans la liste ;
+    /// sinon la française (une voix pour toutes les langues), à défaut la
+    /// première du modèle.
     pub fn current_voice(&self) -> String {
         let Some(loaded) = &self.loaded else {
             return String::new();
         };
-        let options = self.voice_options();
-        let chosen = if loaded.family == "system" {
-            Some(loaded.values.voice.clone())
-        } else {
-            loaded
-                .values
-                .voices_by_language
-                .get(&self.voice_language)
-                .cloned()
-        };
-        chosen
-            .filter(|id| options.iter().any(|v| &v.id == id))
-            .or_else(|| options.first().map(|v| v.id.clone()))
+        if loaded.family == "system" {
+            let voice = &loaded.values.voice;
+            return if loaded.voices.iter().any(|v| &v.id == voice) {
+                voice.clone()
+            } else {
+                String::new()
+            };
+        }
+        let chosen = loaded.values.voices_by_language.get("fr");
+        loaded
+            .voices
+            .iter()
+            .find(|v| Some(&v.id) == chosen)
+            .or_else(|| loaded.voices.first())
+            .map(|v| v.id.clone())
             .unwrap_or_default()
     }
 
+    /// La langue de l'aperçu d'une voix : la sienne, à défaut le français.
+    fn language_of(&self, voice: &str) -> String {
+        self.loaded
+            .as_ref()
+            .and_then(|l| l.voices.iter().find(|v| v.id == voice))
+            .map(|v| v.language.clone())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| "fr".into())
+    }
+
+    /// Une voix pour tout le texte, quelle que soit sa langue
+    /// (`SettingsStore.setFamilyVoice`).
     pub fn choose_voice(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(loaded) = &self.loaded else { return };
-        let patch = if loaded.family == "system" {
+        let patch = if loaded.family == "system" || loaded.family.is_empty() {
             SettingsPatch {
                 voice: Some(id.to_string()),
                 ..Default::default()
             }
         } else {
             SettingsPatch {
-                voice_for_language: Some((self.voice_language.clone(), id.to_string())),
+                family_voice: Some(id.to_string()),
                 ..Default::default()
             }
         };
@@ -392,9 +644,9 @@ impl SettingsPage {
     }
 
     /// « Écouter » : la phrase d'exemple, avec la voix et la vitesse en
-    /// place, dans la langue choisie.
+    /// place, dans la langue de la voix.
     pub fn listen(&mut self, cx: &mut Context<Self>) {
-        let language = self.voice_language.clone();
+        let language = self.language_of(&self.current_voice());
         let reply = self
             .session
             .post(move |reader| reader.preview_voice_in(&language, Instant::now()));
@@ -425,11 +677,12 @@ impl SettingsPage {
         cx.notify();
     }
 
-    fn previewing(&self) -> bool {
+    pub(crate) fn previewing(&self) -> bool {
         self.snapshot.preview.pending || self.snapshot.preview.playing
     }
 
-    /// Ce que dit l'aperçu : son refus, son échec, ou ce qu'il fait.
+    /// Ce que dit l'aperçu (`VoiceSection.previewLine`) : son refus, son
+    /// échec, ou ce qu'il fait.
     pub fn preview_line(&self) -> Option<String> {
         if let Some(note) = &self.preview_note {
             return Some(note.clone());
@@ -438,17 +691,19 @@ impl SettingsPage {
         if let Some(error) = &preview.error {
             return Some(error.clone());
         }
-        if preview.pending || preview.preparing {
-            return Some(tr!("Preparing the preview…", "Préparation de l'aperçu…").into());
+        if preview.pending {
+            return Some(tr!("Preparing the preview…", "Synthèse de l'aperçu…").into());
         }
         if preview.playing {
-            return Some(tr!("Listening…", "Écoute en cours…").into());
+            return Some(tr!("Listening…", "Écoute…").into());
         }
         None
     }
 
-    /// Installe une voix du catalogue : le téléchargement se suit dans la
-    /// page et la barre d'état.
+    // La table des modèles.
+
+    /// Installe un modèle du catalogue : le téléchargement se suit dans la
+    /// table.
     pub fn install(&mut self, id: &str, cx: &mut Context<Self>) {
         let id = id.to_string();
         let reply = self
@@ -468,7 +723,36 @@ impl SettingsPage {
         self.answer(reply, true, cx);
     }
 
-    /// Attend la réponse d'une action sur les voix ; `reload` relit tout
+    /// Annule le téléchargement en cours.
+    pub fn cancel_download(&mut self, cx: &mut Context<Self>) {
+        let reply = self
+            .session
+            .post(|reader| reader.cancel_download().map_err(|e| format!("{e:#}")));
+        self.answer(reply, true, cx);
+    }
+
+    /// Demande la suppression d'un modèle : l'alerte la fait confirmer.
+    pub fn ask_removal(&mut self, model: VoiceModel, cx: &mut Context<Self>) {
+        self.confirming = Some(model);
+        cx.notify();
+    }
+
+    /// La suppression confirmée (« Supprimer ») ou non (« Annuler »).
+    pub fn confirm_removal(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+        let Some(model) = self.confirming.take() else {
+            return;
+        };
+        if confirmed {
+            let id = model.id.clone();
+            let reply = self
+                .session
+                .post(move |reader| reader.remove_model(&id).map_err(|e| format!("{e:#}")));
+            self.answer(reply, true, cx);
+        }
+        cx.notify();
+    }
+
+    /// Attend la réponse d'une action sur les modèles ; `reload` relit tout
     /// ensuite (les voix proposées changent avec le modèle).
     fn answer(
         &mut self,
@@ -482,7 +766,7 @@ impl SettingsPage {
                 .spawn(async move { reply.wait() })
                 .await;
             let _ = this.update(cx, |page, cx| {
-                page.error = match answer {
+                page.table_error = match answer {
                     Some(Ok(())) => None,
                     Some(Err(why)) => Some(why),
                     None => Some(no_answer()),
@@ -494,6 +778,41 @@ impl SettingsPage {
             });
         })
         .detach();
+    }
+
+    // La sortie audio : celle de la barre de lecture.
+
+    /// Les sorties branchées et celle qui est choisie (vide : celle du
+    /// système).
+    pub fn outputs(&self, cx: &App) -> (Vec<String>, String) {
+        match &self.bar {
+            Some(bar) => {
+                let bar = bar.read(cx);
+                (bar.outputs().to_vec(), bar.output_device().to_string())
+            }
+            None => (
+                Vec::new(),
+                self.values()
+                    .map(|v| v.output_device.clone())
+                    .unwrap_or_default(),
+            ),
+        }
+    }
+
+    /// Choisit la sortie audio, par la barre (qui la montre et
+    /// l'enregistre).
+    pub fn choose_output(&mut self, value: String, cx: &mut Context<Self>) {
+        match self.bar.clone() {
+            Some(bar) => bar.update(cx, |bar, cx| bar.choose_output(value, cx)),
+            None => self.save(
+                SettingsPatch {
+                    output_device: Some(value),
+                    ..Default::default()
+                },
+                cx,
+            ),
+        }
+        cx.notify();
     }
 
     // Les autres réglages.
@@ -545,6 +864,28 @@ impl SettingsPage {
         );
     }
 
+    /// L'interlignage, de 0 à 3 (le compteur).
+    pub fn set_line_spacing(&mut self, value: u32, cx: &mut Context<Self>) {
+        self.save(
+            SettingsPatch {
+                line_spacing: Some(value.min(LINE_SPACING_MAX)),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    /// La règle de lecture (l'interrupteur).
+    pub fn set_reading_ruler(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.save(
+            SettingsPatch {
+                reading_ruler: Some(on),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
     /// « », « fr » ou « en ».
     pub fn set_ui_language(&mut self, code: &str, cx: &mut Context<Self>) {
         self.save(
@@ -567,8 +908,8 @@ impl SettingsPage {
 
     /// Enregistre un changement : l'affichage suit tout de suite, la requête
     /// part au lecteur dans l'ordre des gestes, sa réponse revient par
-    /// `update` et la fenêtre en est prévenue.
-    fn save(&mut self, patch: SettingsPatch, cx: &mut Context<Self>) {
+    /// `update` et la fenêtre de lecture en est prévenue.
+    pub(crate) fn save(&mut self, patch: SettingsPatch, cx: &mut Context<Self>) {
         if let Some(loaded) = self.loaded.as_mut() {
             preview_patch(&mut loaded.values, &patch);
             self.sync_sliders = true;
@@ -661,15 +1002,73 @@ impl SettingsPage {
         cx.notify();
     }
 
-    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key == "escape" {
-            cx.stop_propagation();
-            cx.emit(SettingsEvent::Close);
+    /// Les curseurs reprennent la valeur montrée (au rendu : `set_value`
+    /// demande la fenêtre).
+    fn sync_sliders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.sync_sliders {
+            return;
         }
+        self.sync_sliders = false;
+        if let Some(values) = self.values().cloned() {
+            if (self.speed.read(cx).value().end() - values.speed).abs() > 1e-4 {
+                self.speed
+                    .update(cx, |s, cx| s.set_value(values.speed, window, cx));
+            }
+            if (self.size.read(cx).value().end() - values.reading_size).abs() > 1e-4 {
+                self.size
+                    .update(cx, |s, cx| s.set_value(values.reading_size, window, cx));
+            }
+        }
+    }
+
+    // Les feuilles.
+
+    /// La feuille ouverte, s'il y en a une.
+    pub fn sheet_open(&self) -> Option<sheets::SheetKind> {
+        self.sheet.as_ref().map(|s| s.kind())
+    }
+
+    /// Ouvre la bibliothèque des voix ou celle des modèles.
+    pub fn open_sheet(
+        &mut self,
+        kind: sheets::SheetKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sheet = sheets::Sheet::open(kind, self, window, cx);
+        self.sheet = Some(sheet);
+        cx.notify();
+    }
+
+    /// Ferme la feuille : l'aperçu se tait, le modèle chargé pour lui est
+    /// relâché.
+    pub fn close_sheet(&mut self, cx: &mut Context<Self>) {
+        if let Some(sheet) = self.sheet.take() {
+            if sheet.kind() == sheets::SheetKind::Voices {
+                self.session
+                    .send(dysflow::reader::handle::Request::Ask(Box::new(|reader| {
+                        reader.stop_preview();
+                        reader.release_voice_preview();
+                    })));
+            }
+            cx.notify();
+        }
+    }
+
+    /// La fenêtre se ferme : la feuille aussi, et la page oublie son
+    /// aperçu.
+    pub fn closed(&mut self, cx: &mut Context<Self>) {
+        self.close_sheet(cx);
+        self.confirming = None;
+        self.dragging = false;
+    }
+
+    pub(crate) fn session(&self) -> &Arc<Session> {
+        &self.session
     }
 }
 
-fn no_answer() -> String {
+pub(crate) fn no_answer() -> String {
     tr!(
         "The reader did not answer: try again in a moment",
         "Le lecteur n'a pas répondu : réessaie dans un instant"
@@ -695,714 +1094,60 @@ fn preview_patch(values: &mut SettingsView, patch: &SettingsPatch) {
     if let Some(size) = patch.reading_size {
         values.reading_size = size;
     }
+    if let Some(spacing) = patch.line_spacing {
+        values.line_spacing = spacing;
+    }
+    if let Some(ruler) = patch.reading_ruler {
+        values.reading_ruler = ruler;
+    }
     if let Some(code) = &patch.ui_language {
         values.ui_language = code.clone();
     }
     if let Some(voice) = &patch.voice {
         values.voice = voice.clone();
     }
+    if let Some(device) = &patch.output_device {
+        values.output_device = device.clone();
+    }
     if let Some((language, voice)) = &patch.voice_for_language {
         values
             .voices_by_language
             .insert(language.clone(), voice.clone());
     }
-}
-
-// Le dessin.
-
-/// La marge des côtés de la page : 24 (36 sur le Mac, dont le volet est
-/// plus large que ce panneau).
-const SIDE: f32 = 24.0;
-/// La largeur d'un curseur : les deux tiers des 180 du Mac
-/// (`notionSlider`), comme les marges (24 pour 36). À 180, dans ce panneau
-/// de 380, le titre de la ligne n'aurait plus que 40 de large.
-pub const SLIDER_WIDTH: f32 = 120.0;
-/// La largeur au plus d'un menu dans une ligne : le titre garde sa place,
-/// un intitulé plus long se coupe.
-const MENU_MAX: f32 = 170.0;
-
-/// Le titre d'un groupe, au-dessus de sa carte (`SettingsGroup`) : 14
-/// semibold à l'encre, 28 au-dessus, 10 en dessous, 2 à gauche.
-fn section_title(p: &Palette, text: &'static str) -> impl IntoElement {
-    let (size, weight) = kit::typo::SECTION_TITLE;
-    div()
-        .pl(px(2.0))
-        .pt(px(28.0))
-        .pb(px(10.0))
-        .text_size(px(size))
-        .font_weight(weight)
-        .text_color(p.ink())
-        .child(text)
-}
-
-/// Un choix d'un menu local : sa valeur, son intitulé, ce qui le nomme
-/// pour les essais (`{menu}-{key}`) et, pour une police, sa famille.
-struct Choice<T> {
-    value: T,
-    label: SharedString,
-    key: String,
-    family: Option<&'static str>,
-}
-
-impl<T> Choice<T> {
-    fn new(value: T, label: impl Into<SharedString>, key: impl Into<String>) -> Self {
-        Choice {
-            value,
-            label: label.into(),
-            key: key.into(),
-            family: None,
+    if let Some(voice) = &patch.family_voice {
+        for language in ["fr", "en"] {
+            values
+                .voices_by_language
+                .insert(language.to_string(), voice.clone());
         }
     }
 }
 
-/// Les menus locaux de la page, chacun un arrêt de Tab : Entrée ou Espace
-/// l'ouvre, ↑ ↓ y passent d'un choix à l'autre, Entrée choisit, Échap
-/// referme le menu (pas la page).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsMenu {
-    Voice,
-    VoiceLanguage,
-    Theme,
-    Font,
-    UiLanguage,
-}
+/// La largeur minimale d'une fenêtre des réglages, et sa taille à
+/// l'ouverture (`ReglagesView.minWidth…idealHeight`).
+pub const WINDOW_SIZE: (f32, f32) = (880.0, 640.0);
+pub const WINDOW_MIN: (f32, f32) = (860.0, 520.0);
 
-impl SettingsMenu {
-    const ALL: [SettingsMenu; 5] = [
-        SettingsMenu::Voice,
-        SettingsMenu::VoiceLanguage,
-        SettingsMenu::Theme,
-        SettingsMenu::Font,
-        SettingsMenu::UiLanguage,
-    ];
+/// La place laissée en haut de la barre latérale aux boutons de la fenêtre.
+pub const TITLEBAR_INSET: f32 = 44.0;
 
-    fn index(self) -> usize {
-        self as usize
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    /// L'identifiant du déclencheur, et le début de celui de ses choix.
-    pub fn id(self) -> &'static str {
-        match self {
-            SettingsMenu::Voice => "settings-voice",
-            SettingsMenu::VoiceLanguage => "settings-voice-language",
-            SettingsMenu::Theme => "settings-theme",
-            SettingsMenu::Font => "settings-font",
-            SettingsMenu::UiLanguage => "settings-ui-language",
-        }
-    }
-
-    /// Son nom, pour les lecteurs d'écran.
-    fn name(self) -> &'static str {
-        match self {
-            SettingsMenu::Voice => tr!("Voice", "Voix"),
-            SettingsMenu::VoiceLanguage => tr!("Voice language", "Langue de la voix"),
-            SettingsMenu::Theme => tr!("Theme", "Thème"),
-            SettingsMenu::Font => tr!("Reading font", "Police de lecture"),
-            SettingsMenu::UiLanguage => tr!("Interface language", "Langue de l'interface"),
-        }
-    }
-}
-
-/// Un menu local : le déclencheur (`kit::menu_button`) montre le choix en
-/// place, le menu coche ce choix. Sans choix, il est désactivé.
-fn local_menu<T: Clone + PartialEq + 'static>(
-    page: &SettingsPage,
-    menu: SettingsMenu,
-    choices: Vec<Choice<T>>,
-    current: Option<T>,
-    fallback: SharedString,
-    choose: fn(&mut SettingsPage, T, &mut Context<SettingsPage>),
-    cx: &mut Context<SettingsPage>,
-) -> impl IntoElement {
-    let id = menu.id();
-    let label = choices
-        .iter()
-        .find(|c| Some(&c.value) == current.as_ref())
-        .map_or(fallback, |c| c.label.clone());
-    let enabled = !choices.is_empty();
-    let entity = cx.entity();
-    div()
-        .debug_selector(move || id.to_string())
-        .flex()
-        .flex_shrink(1.0)
-        .min_w(px(0.0))
-        .max_w(px(MENU_MAX))
-        .child(
-            kit::menu_button(id, label, cx)
-                .track_focus(&page.menu_focus[menu.index()])
-                .max_w(px(MENU_MAX))
-                .accessibility_label(menu.name())
-                .enabled(enabled)
-                // Le panneau est au bord droit de la fenêtre : le menu
-                // s'aligne sur le bord droit de son déclencheur.
-                .dropdown_menu_with_anchor(Anchor::TopRight, move |popup, _, _| {
-                    let popup = popup.max_h(px(320.0)).scrollable(true).min_w(px(200.0));
-                    choices.iter().fold(popup, |popup, choice| {
-                        let entity = entity.clone();
-                        let value = choice.value.clone();
-                        let label = choice.label.clone();
-                        let family = choice.family;
-                        let key = format!("{id}-{}", choice.key);
-                        popup.item(
-                            // Un élément à soi, pour que l'essai le trouve ;
-                            // une police s'y montre dans son dessin.
-                            PopupMenuItem::element(move |_, _| {
-                                let key = key.clone();
-                                div()
-                                    .debug_selector(move || key.clone())
-                                    .when_some(family, |this, family| this.font_family(family))
-                                    .child(label.clone())
-                            })
-                            .checked(Some(&choice.value) == current.as_ref())
-                            .on_click(move |_, _, cx| {
-                                let value = value.clone();
-                                entity.update(cx, |page, cx| choose(page, value, cx));
-                            }),
-                        )
-                    })
-                }),
-        )
-}
-
-/// Un curseur de la page : sa piste de `SLIDER_WIDTH`, puis sa valeur.
-fn slider_control(
-    selector: &'static str,
-    slider: Slider,
-    p: &Palette,
-    value: SharedString,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(8.0))
-        .child(
-            div()
-                .debug_selector(move || selector.to_string())
-                .w(px(SLIDER_WIDTH))
-                .child(slider),
-        )
-        .child(kit::value_text(p, value))
-}
-
-impl SettingsPage {
-    /// Le focus d'un menu local (ses essais au clavier le lisent).
-    pub fn menu_focus(&self, menu: SettingsMenu) -> &FocusHandle {
-        &self.menu_focus[menu.index()]
-    }
-
-    fn header(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let (size, weight) = kit::typo::PAGE_TITLE;
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(SIDE))
-            .pt(px(24.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_size(px(size))
-                    .font_weight(weight)
-                    .text_color(p.ink())
-                    .child(self.title()),
-            )
-            // Discret : le lecteur n'a pas encore répondu (il peut être
-            // occupé longtemps) ; le réglage s'appliquera dès sa réponse.
-            .when(self.saving(), |this| {
-                this.child(
-                    div()
-                        .debug_selector(|| "settings-saving".to_string())
-                        .text_size(px(kit::typo::DETAIL.0))
-                        .text_color(p.muted())
-                        .child(tr!("Saving…", "Enregistrement…")),
-                )
-            })
-            .child(
-                div().debug_selector(|| "settings-close".to_string()).child(
-                    kit::bar_button("settings-close", false, cx)
-                        .icon(IconName::Close)
-                        .accessibility_label(tr!("Close the settings", "Fermer les réglages"))
-                        .tooltip(format!(
-                            "{} ({})",
-                            tr!("Close the settings", "Fermer les réglages"),
-                            tr!("Esc", "Échap")
-                        ))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close))),
-                ),
-            )
-    }
-
-    /// La voix : le point fort de la page. La voix et sa langue en menus, le
-    /// modèle, « Écouter » (seul bouton à l'encre de la page) et la vitesse.
-    fn voice_card(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let options = self.voice_options();
-        let no_options = options.is_empty();
-        let current = self.current_voice();
-        let voices = local_menu(
-            self,
-            SettingsMenu::Voice,
-            options
-                .iter()
-                .map(|v| Choice::new(v.id.clone(), v.label.clone(), v.id.clone()))
-                .collect(),
-            Some(current),
-            tr!("Default voice", "Voix par défaut").into(),
-            |page, id, cx| page.choose_voice(&id, cx),
-            cx,
+    #[test]
+    fn sections_keep_the_mac_order() {
+        let ids: Vec<_> = Section::ALL.iter().map(|s| s.id()).collect();
+        assert_eq!(
+            ids,
+            [
+                "voix",
+                "affichage",
+                "dictee",
+                "raccourcis",
+                "autorisations",
+                "demarrage"
+            ]
         );
-        let language = if self.voice_language == "en" {
-            "en"
-        } else {
-            "fr"
-        };
-        let languages = local_menu(
-            self,
-            SettingsMenu::VoiceLanguage,
-            vec![
-                Choice::new("fr", tr!("French", "Français"), "fr"),
-                Choice::new("en", tr!("English", "Anglais"), "en"),
-            ],
-            Some(language),
-            SharedString::default(),
-            |page, language, cx| page.set_voice_language(language, cx),
-            cx,
-        );
-        let previewing = self.previewing();
-        let listen = if previewing {
-            kit::button("settings-stop", kit::Kind::Primary, true, cx)
-                .icon(Icon::new(IconName::Square).with_size(px(12.0)))
-                .label(tr!("Stop", "Arrêter"))
-                .on_click(cx.listener(|page, _, _, cx| page.stop_listening(cx)))
-        } else {
-            kit::button("settings-listen", kit::Kind::Primary, true, cx)
-                .icon(Icon::new(IconName::Play).with_size(px(12.0)))
-                .label(tr!("Listen", "Écouter"))
-                .tooltip(tr!(
-                    "Hear a sample sentence with this voice",
-                    "Entendre une phrase d'exemple avec cette voix"
-                ))
-                .on_click(cx.listener(|page, _, _, cx| page.listen(cx)))
-        };
-        // Ce que fait l'aperçu, à la place de la description quand il y a
-        // quelque chose à dire.
-        let preview = self.preview_line().map(|line| {
-            let failed = self.preview_note.is_some() || self.snapshot.preview.error.is_some();
-            div()
-                .debug_selector(|| "settings-preview".to_string())
-                .flex()
-                .items_start()
-                .gap(px(6.0))
-                .text_size(px(kit::typo::DETAIL.0))
-                .text_color(if failed { p.error() } else { p.muted() })
-                .when(failed, |this| {
-                    this.child(Icon::new(IconName::CircleAlert).with_size(px(14.0)))
-                })
-                .child(div().flex_1().min_w(px(0.0)).child(line))
-        });
-        let has_preview = preview.is_some();
-        let speed = self.values().map_or(1.0, |v| v.speed);
-        kit::card(p)
-            .debug_selector(|| "settings-voice-card".to_string())
-            .child(
-                kit::row(p, true)
-                    .child(kit::row_text(
-                        p,
-                        tr!("Voice", "Voix").into(),
-                        (no_options && self.loaded()).then(|| {
-                            tr!(
-                                "This voice has no choice for this language.",
-                                "Cette voix n'offre pas de choix pour cette langue."
-                            )
-                            .into()
-                        }),
-                    ))
-                    .child(voices),
-            )
-            .child(
-                kit::row(p, false)
-                    .child(kit::row_text(
-                        p,
-                        tr!("Voice language", "Langue de la voix").into(),
-                        None,
-                    ))
-                    .child(languages),
-            )
-            .child(self.models_row(p, cx))
-            .child(
-                kit::row(p, false)
-                    .child(
-                        kit::row_text(
-                            p,
-                            tr!("Preview", "Aperçu").into(),
-                            (!has_preview).then(|| {
-                                tr!(
-                                    "A sample sentence, with this voice and speed",
-                                    "Une phrase d'exemple, avec cette voix et cette vitesse"
-                                )
-                                .into()
-                            }),
-                        )
-                        .children(preview),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .debug_selector(|| "settings-listen".to_string())
-                            .child(listen),
-                    ),
-            )
-            .child(
-                kit::row(p, false)
-                    .child(kit::row_text(
-                        p,
-                        tr!("Speed", "Vitesse").into(),
-                        Some(
-                            tr!(
-                                "In the reader: + and −, or the speed in the bar",
-                                "Dans la lecture : + et −, ou la vitesse de la barre"
-                            )
-                            .into(),
-                        ),
-                    ))
-                    .child(slider_control(
-                        "settings-speed",
-                        Slider::new(&self.speed)
-                            .accessibility_label(tr!("Reading speed", "Vitesse de lecture")),
-                        p,
-                        speed_label(speed).into(),
-                    )),
-            )
-    }
-
-    /// Le modèle de voix : la voix du système et celles du catalogue, avec
-    /// ce qu'on peut en faire (utiliser, installer) ou ce qu'elles font.
-    fn models_row(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let download = self.snapshot.download.clone();
-        let models = self.models();
-        let rows = models.into_iter().enumerate().map(|(i, m)| {
-            let downloading = download
-                .as_ref()
-                .filter(|d| d.id == m.id && d.failed.is_none());
-            let size = dysflow::models::human_size(m.bytes);
-            let what = if m.system {
-                m.languages_label.clone()
-            } else {
-                format!("{} · {}", m.languages_label, size)
-            };
-            let action: gpui::AnyElement = if m.active {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(kit::typo::CAPTION.0))
-                    .font_weight(kit::typo::CAPTION.1)
-                    .text_color(p.ink())
-                    .child(Icon::new(IconName::CircleCheck).with_size(px(14.0)))
-                    .child(tr!("In use", "Utilisée"))
-                    .into_any_element()
-            } else if let Some(d) = downloading {
-                let percent = if d.total > 0 {
-                    (d.received as f64 / d.total as f64 * 100.0).round() as u32
-                } else {
-                    0
-                };
-                kit::value_text(p, format!("{percent} %").into()).into_any_element()
-            } else if m.installed {
-                let id = m.id.clone();
-                kit::button(("settings-use", i), kit::Kind::Secondary, true, cx)
-                    .label(tr!("Use", "Utiliser"))
-                    .on_click(cx.listener(move |page, _, _, cx| page.use_model(&id, cx)))
-                    .into_any_element()
-            } else {
-                let id = m.id.clone();
-                let busy = download.as_ref().is_some_and(|d| d.failed.is_none());
-                kit::button(("settings-install", i), kit::Kind::Secondary, !busy, cx)
-                    .icon(Icon::new(IconName::Download).with_size(px(12.0)))
-                    .label(tr!("Install", "Installer"))
-                    .tooltip(tr!(
-                        en = "Download {} ({})",
-                        fr = "Télécharger {} ({})",
-                        m.name,
-                        size
-                    ))
-                    .on_click(cx.listener(move |page, _, _, cx| page.install(&id, cx)))
-                    .into_any_element()
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.0))
-                .py(px(8.0))
-                .when(i > 0, |this| this.border_t_1().border_color(p.divider()))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(kit::typo::ROW_TITLE.0))
-                                .font_weight(kit::typo::ROW_TITLE.1)
-                                .text_color(p.ink())
-                                .child(m.name.clone())
-                                // L'étiquette citron (`Tag`, `Kit.swift:218-240`).
-                                .when(m.recommended && !m.active, |this| {
-                                    this.child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .h(px(20.0))
-                                            .px(px(8.0))
-                                            .rounded_full()
-                                            .bg(p.accent())
-                                            .text_size(px(kit::typo::CAPTION.0))
-                                            .font_weight(kit::typo::CAPTION.1)
-                                            .text_color(p.on_accent())
-                                            .child(tr!("Recommended", "Recommandée")),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(kit::typo::DETAIL.0))
-                                .text_color(p.muted())
-                                .child(what),
-                        ),
-                )
-                .child(div().flex_none().child(action))
-        });
-        // Une ligne à soi : son titre, puis un modèle par rangée.
-        kit::row(p, false)
-            .flex_col()
-            .items_stretch()
-            .gap(px(4.0))
-            .child(kit::row_text(
-                p,
-                tr!("Voice model", "Modèle de voix").into(),
-                None,
-            ))
-            .children(rows)
-    }
-
-    fn display_card(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let values = self.values().cloned().unwrap_or_default();
-        let theme = local_menu(
-            self,
-            SettingsMenu::Theme,
-            vec![
-                Choice::new(Theme::System, tr!("System", "Système"), "0"),
-                Choice::new(Theme::Light, tr!("Light", "Clair"), "1"),
-                Choice::new(Theme::Dark, tr!("Dark", "Sombre"), "2"),
-            ],
-            Some(values.theme),
-            SharedString::default(),
-            |page, theme, cx| page.set_theme(theme, cx),
-            cx,
-        );
-        // Une valeur inconnue lit en Literata : le menu la montre ainsi.
-        let chosen_font = if READING_FONTS.contains(&values.reading_font.as_str()) {
-            values.reading_font.clone()
-        } else {
-            READING_FONTS[0].to_string()
-        };
-        let font = local_menu(
-            self,
-            SettingsMenu::Font,
-            READING_FONTS
-                .iter()
-                .map(|&id| Choice {
-                    family: Some(fonts::family(id)),
-                    ..Choice::new(id, fonts::label(id), id)
-                })
-                .collect(),
-            READING_FONTS.iter().copied().find(|&id| id == chosen_font),
-            SharedString::default(),
-            |page, font, cx| page.set_reading_font(font, cx),
-            cx,
-        );
-        let size = values.reading_size.round() as i32;
-        kit::card(p)
-            .child(
-                kit::row(p, true)
-                    .child(kit::row_text(p, tr!("Theme", "Thème").into(), None))
-                    .child(theme),
-            )
-            .child(
-                kit::row(p, false)
-                    .child(kit::row_text(p, tr!("Font", "Police").into(), None))
-                    .child(font),
-            )
-            .child(
-                kit::row(p, false)
-                    .child(kit::row_text(
-                        p,
-                        tr!("Text size", "Taille du texte").into(),
-                        None,
-                    ))
-                    .child(slider_control(
-                        "settings-size",
-                        Slider::new(&self.size)
-                            .accessibility_label(tr!("Text size", "Taille du texte")),
-                        p,
-                        format!("{size} pt").into(),
-                    )),
-            )
-    }
-
-    fn language_card(&self, p: &'static Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let code = self
-            .values()
-            .map(|v| v.ui_language.clone())
-            .unwrap_or_default();
-        let current: &'static str = match code.as_str() {
-            "fr" => "fr",
-            "en" => "en",
-            _ => "",
-        };
-        let languages = local_menu(
-            self,
-            SettingsMenu::UiLanguage,
-            vec![
-                Choice::new("", tr!("System", "Système"), "0"),
-                // Chaque langue s'écrit dans la sienne : on la reconnaît
-                // même sans lire l'autre.
-                Choice::new("fr", "Français", "1"),
-                Choice::new("en", "English", "2"),
-            ],
-            Some(current),
-            SharedString::default(),
-            |page, code, cx| page.set_ui_language(code, cx),
-            cx,
-        );
-        kit::card(p).child(
-            kit::row(p, true)
-                .child(kit::row_text(
-                    p,
-                    tr!("Interface language", "Langue de l'interface").into(),
-                    Some(
-                        tr!(
-                            "Menus and messages. The text you read keeps its own language.",
-                            "Menus et messages. Le texte lu garde sa propre langue."
-                        )
-                        .into(),
-                    ),
-                ))
-                .child(languages),
-        )
-    }
-}
-
-impl Render for SettingsPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = theme::colors(cx);
-        if self.sync_sliders {
-            self.sync_sliders = false;
-            if let Some(values) = self.values().cloned() {
-                if (self.speed.read(cx).value().end() - values.speed).abs() > 1e-4 {
-                    self.speed
-                        .update(cx, |s, cx| s.set_value(values.speed, window, cx));
-                }
-                if (self.size.read(cx).value().end() - values.reading_size).abs() > 1e-4 {
-                    self.size
-                        .update(cx, |s, cx| s.set_value(values.reading_size, window, cx));
-                }
-            }
-        }
-        let body = if self.loaded() {
-            div()
-                .flex()
-                .flex_col()
-                .when(self.snapshot.config_unreadable, |this| {
-                    this.child(
-                        kit::callout(
-                            p,
-                            IconName::TriangleAlert,
-                            tr!(
-                                "config.toml could not be read: settings apply but are not saved.",
-                                "config.toml est illisible : les réglages s'appliquent sans s'enregistrer."
-                            )
-                            .into(),
-                        )
-                        .bg(p.notice())
-                        .mt(px(14.0)),
-                    )
-                })
-                .child(section_title(p, tr!("Voice", "Voix")))
-                .child(self.voice_card(p, cx))
-                .child(section_title(p, tr!("Display", "Affichage")))
-                .child(self.display_card(p, cx))
-                .child(section_title(p, tr!("Language", "Langue")))
-                .child(self.language_card(p, cx))
-                .child(
-                    div()
-                        .pl(px(2.0))
-                        .pt(px(14.0))
-                        .text_size(px(kit::typo::DETAIL.0))
-                        .text_color(p.muted())
-                        .child(tr!(
-                            "Every change is saved at once.",
-                            "Chaque changement s'enregistre aussitôt."
-                        )),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .pt(px(24.0))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .text_size(px(kit::typo::BODY.0))
-                .text_color(p.muted())
-                .child(Icon::new(IconName::LoaderCircle).with_size(px(14.0)))
-                .child(tr!("Reading the settings…", "Lecture des réglages…"))
-                .into_any_element()
-        };
-        div()
-            .id("settings-page")
-            .debug_selector(|| "settings-page".to_string())
-            .track_focus(&self.focus)
-            .key_context("Settings")
-            .on_key_down(cx.listener(Self::key_down))
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(WIDTH))
-            .h_full()
-            .bg(p.page())
-            .text_color(p.ink())
-            .child(self.header(p, cx))
-            .child(
-                div()
-                    .id("settings-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .px(px(SIDE))
-                    .pb(px(24.0))
-                    .child(body),
-            )
-            .children(self.error.clone().map(|error| {
-                div()
-                    .debug_selector(|| "settings-error".to_string())
-                    .flex()
-                    .flex_none()
-                    .items_start()
-                    .gap(px(6.0))
-                    .px(px(SIDE))
-                    .py(px(10.0))
-                    .text_size(px(kit::typo::BODY.0))
-                    .text_color(p.error())
-                    .child(Icon::new(IconName::TriangleAlert).with_size(px(14.0)))
-                    .child(div().flex_1().min_w(px(0.0)).child(error))
-            }))
     }
 }

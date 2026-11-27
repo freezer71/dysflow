@@ -29,10 +29,13 @@ use std::time::Duration;
 use dysflow::reader::command::Command;
 use dysflow::reader::handle::Request;
 use dysflow::reader::view::Snapshot;
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
-    div, prelude::*, px, App, ClipboardItem, Context, Decorations, Entity, ExternalPaths,
-    FocusHandle, FontWeight, IntoElement, KeyDownEvent, MouseButton, SharedString, Task, Window,
-    WindowAppearance,
+    div, prelude::*, px, AnyWindowHandle, App, ClipboardItem, Context, Decorations, Entity,
+    ExternalPaths, FocusHandle, FontWeight, IntoElement, KeyDownEvent, MouseButton, SharedString,
+    Task, Window, WindowAppearance,
 };
 use gpui_component::Sizable;
 use gpui_kit_assets::IconName;
@@ -80,15 +83,14 @@ fn compose(error: Option<&str>, voice: Option<String>, s: &Snapshot) -> String {
 }
 
 /// Les panneaux posés à côté de la lecture. Échap ferme celui qui est
-/// ouvert. La recherche n'en est pas un : sa barre s'ouvre en plus.
+/// ouvert. La recherche n'en est pas un : sa barre s'ouvre en plus. Les
+/// réglages non plus : ils ont leur fenêtre (`open_settings`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
     /// Le sommaire.
     Contents,
     /// L'édition du texte : l'éditeur prend la place de la lecture.
     Edit,
-    /// Les réglages, à droite de la lecture.
-    Settings,
 }
 
 type Clipboard = Arc<dyn Fn() -> Result<String, String> + Send + Sync>;
@@ -102,12 +104,15 @@ pub struct MainWindow {
     contents: Entity<ContentsPanel>,
     editor: Entity<TextEditor>,
     settings: Entity<SettingsPage>,
+    /// La fenêtre des réglages, tant qu'elle est ouverte. Partagée avec la
+    /// fermeture de la fenêtre de lecture, qui la ferme aussi.
+    settings_window: Rc<Cell<Option<AnyWindowHandle>>>,
     /// La recherche est ouverte dans l'en-tête.
     searching: bool,
     /// Le presse-papiers lu par ⌘V : celui du système, sauf dans les essais.
     clipboard: Clipboard,
     help: bool,
-    /// Le panneau ouvert : le sommaire, l'éditeur ou les réglages.
+    /// Le panneau ouvert : le sommaire ou l'éditeur.
     panel: Option<Panel>,
     /// La dernière erreur d'ouverture ou de collage.
     error: Option<String>,
@@ -178,16 +183,17 @@ impl MainWindow {
         let search = cx.new(|cx| SearchBar::new(Arc::clone(&session), window, cx));
         let contents = cx.new(|cx| ContentsPanel::new(Arc::clone(&session), window, cx));
         let editor = cx.new(|cx| TextEditor::new(Arc::clone(&session), window, cx));
-        let settings = cx.new(|cx| SettingsPage::new(Arc::clone(&session), window, cx));
+        let settings = cx.new(|cx| SettingsPage::new(Arc::clone(&session), Some(bar.clone()), cx));
         let settings_events =
             cx.subscribe_in(
                 &settings,
                 window,
                 |this, _, event, window, cx| match event {
                     SettingsEvent::Saved(values) => this.settings_saved(values, window, cx),
-                    SettingsEvent::Close => this.close_settings(window, cx),
+                    SettingsEvent::Close => this.settings_closed(window, cx),
                 },
             );
+        let settings_window: Rc<Cell<Option<AnyWindowHandle>>> = Rc::default();
         // Le thème : posé au démarrage (`theme::install`), sinon ici ; puis
         // l'apparence du système, et chacun de ses changements.
         crate::theme::ensure(cx);
@@ -240,7 +246,12 @@ impl MainWindow {
             this.sync(&reading, window, cx)
         });
         let session_for_close = Arc::clone(&session);
-        window.on_window_should_close(cx, move |_, _| {
+        let settings_for_close = Rc::clone(&settings_window);
+        window.on_window_should_close(cx, move |_, cx| {
+            // La fenêtre des réglages ne survit pas à celle de lecture.
+            if let Some(handle) = settings_for_close.take() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
             // Fermer la fenêtre arrête la lecture, et la position s'écrit
             // (sans l'attendre : la sortie de l'app l'attend, voir
             // `remember_position_on_quit`).
@@ -258,6 +269,7 @@ impl MainWindow {
             contents,
             editor,
             settings,
+            settings_window,
             searching: false,
             clipboard: Arc::new(|| dysflow::source::clipboard().map_err(|e| format!("{e:#}"))),
             help: false,
@@ -349,9 +361,9 @@ impl MainWindow {
         &self.bar
     }
 
-    /// L'écrou de l'en-tête est choisi : les réglages sont ouverts.
-    pub fn gear_selected(&self) -> bool {
-        self.panel == Some(Panel::Settings)
+    /// La fenêtre des réglages, si elle est ouverte.
+    pub fn settings_window(&self) -> Option<AnyWindowHandle> {
+        self.settings_window.get()
     }
 
     /// Le fil d'Ariane de l'en-tête (`frame::breadcrumb`) : vide sans
@@ -388,38 +400,66 @@ impl MainWindow {
         self.bar.update(cx, |bar, cx| bar.refresh_outputs(cx));
     }
 
-    /// ⌘, ou l'écrou de l'en-tête : les réglages s'ouvrent à droite de la lecture, avec
-    /// le clavier ; leurs valeurs se lisent sans bloquer.
+    /// ⌘, ou l'écrou de l'en-tête : la fenêtre des réglages s'ouvre, ou
+    /// revient devant si elle l'est déjà ; ses valeurs se lisent sans
+    /// bloquer, sa liste des sections a le clavier.
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing() {
             self.finish_editing(true, window, cx);
         }
         self.help = false;
-        self.panel = Some(Panel::Settings);
         let snapshot = self.reading.read(cx).snapshot().clone();
         self.settings.update(cx, |page, cx| {
             page.receive(&snapshot, cx);
             page.load(cx);
-            page.focus(window, cx);
         });
+        if let Some(handle) = self.settings_window.get() {
+            let page = self.settings.clone();
+            let alive = handle
+                .update(cx, |_, window, cx| {
+                    window.activate_window();
+                    let sidebar = page.read(cx).sidebar_focus().clone();
+                    sidebar.focus(window, cx);
+                })
+                .is_ok();
+            if alive {
+                cx.notify();
+                return;
+            }
+            self.settings_window.set(None);
+        }
+        let page = self.settings.clone();
+        let display = window.display(cx).map(|d| d.visible_bounds());
+        let options = frame::settings_window_options(display, page.read(cx).title());
+        let opened = cx.open_window(options, move |window, cx| {
+            frame::prepare_settings_window(window);
+            let sidebar = page.read(cx).sidebar_focus().clone();
+            sidebar.focus(window, cx);
+            let closing = page.clone();
+            window.on_window_should_close(cx, move |_, cx| {
+                closing.update(cx, |page, cx| {
+                    page.closed(cx);
+                    cx.emit(SettingsEvent::Close);
+                });
+                true
+            });
+            let view = cx.new(|cx| crate::settings::SettingsWindow::new(page.clone(), cx));
+            cx.new(|cx| gpui_component::Root::new(view, window, cx))
+        });
+        match opened {
+            Ok(handle) => self.settings_window.set(Some(handle.into())),
+            Err(err) => self.say(format!("{err:#}"), cx),
+        }
         cx.notify();
     }
 
-    /// Les réglages se ferment ; la lecture reprend les touches.
-    pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panel == Some(Panel::Settings) {
-            self.panel = None;
-            cx.notify();
-        }
+    /// La fenêtre des réglages se ferme (Échap, ⌘W, son bouton) : la
+    /// lecture reprend le clavier.
+    fn settings_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_window.set(None);
+        window.activate_window();
         self.focus.focus(window, cx);
-    }
-
-    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panel == Some(Panel::Settings) {
-            self.close_settings(window, cx);
-        } else {
-            self.open_settings(window, cx);
-        }
+        cx.notify();
     }
 
     /// Un réglage est enregistré : la vue de lecture relit les siens
@@ -657,8 +697,6 @@ impl MainWindow {
             cx.notify();
         } else if self.searching {
             self.close_search(window, cx);
-        } else if self.panel == Some(Panel::Settings) {
-            self.close_settings(window, cx);
         } else if self.panel.is_some() {
             self.close_contents(window, cx);
         }
@@ -869,7 +907,7 @@ impl MainWindow {
             Action::OpenSearch => self.open_search(window, cx),
             Action::ToggleContents => self.toggle_contents(window, cx),
             Action::Edit => self.begin_editing(window, cx),
-            Action::OpenSettings => self.toggle_settings(window, cx),
+            Action::OpenSettings => self.open_settings(window, cx),
         }
     }
 
@@ -880,15 +918,6 @@ impl MainWindow {
             && self.contents.read(cx).focus_handle(cx).is_focused(window);
         // Le texte, ou un bouton de la barre de l'éditeur (Annuler, Terminé).
         let in_editor = self.editing() && self.editor.read(cx).contains_focus(window, cx);
-        // Les réglages gardent leurs touches (Espace presse un bouton, ← →
-        // déplacent un curseur), comme un champ ; Échap y est pris par la
-        // page.
-        let in_settings = self.panel == Some(Panel::Settings)
-            && self
-                .settings
-                .read(cx)
-                .focus_handle()
-                .contains_focused(window, cx);
         // « Réessayer » focalisé ne rend pas les touches du lecteur muettes :
         // il ne garde qu'Entrée et Espace, qui le pressent.
         let on_retry = self.retry_focus.is_focused(window);
@@ -898,7 +927,6 @@ impl MainWindow {
         if !in_search
             && !in_contents
             && !in_editor
-            && !in_settings
             && !on_retry
             && !on_bar
             && focused.is_some_and(|f| f != self.focus)
@@ -921,7 +949,7 @@ impl MainWindow {
         let Some(found) = action(&key_press(&event.keystroke), command_modifier()) else {
             return;
         };
-        if in_search || in_editor || in_settings {
+        if in_search || in_editor {
             // Le champ garde ses lettres, ses signes (/ ? + -), Espace, ses
             // flèches, ⌘C, ⌘V ; Échap y est pris par la barre (ou par
             // l'éditeur, qui valide), Entrée va à la ligne. Seules les
@@ -976,7 +1004,7 @@ impl MainWindow {
         self.bar
             .update(cx, |bar, cx| bar.receive(&snapshot, &document, cx));
         self.search.update(cx, |s, cx| s.receive(&snapshot, cx));
-        if self.panel == Some(Panel::Settings) {
+        if self.settings_window.get().is_some() {
             self.settings
                 .update(cx, |page, cx| page.receive(&snapshot, cx));
         }
@@ -1103,14 +1131,14 @@ impl MainWindow {
         }));
         // Une icône seule : son nom pour un lecteur d'écran (l'infobulle
         // n'en est que la description).
-        let settings = kit::glyph_button("settings", "gearshape", self.gear_selected(), cx)
+        let settings = kit::glyph_button("settings", "gearshape", false, cx)
             .accessibility_label(dysflow::tr!("Settings", "Réglages"))
             .tooltip(format!(
                 "{} ({})",
                 dysflow::tr!("Settings", "Réglages"),
                 inputs::command_label(",")
             ))
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)));
+            .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)));
         // Réduire et Fermer : sur le Mac, où les feux sont masqués
         // (`MainWindow::build`) ; ailleurs, la barre du système les a.
         let window_buttons = (mac && !caption).then(|| {
@@ -1480,10 +1508,7 @@ impl Render for MainWindow {
                         )
                     })
                     .when(self.editing(), |this| this.child(self.editor.clone()))
-                    .when(!self.editing(), |this| this.child(reading))
-                    .when(self.panel == Some(Panel::Settings), |this| {
-                        this.child(self.settings.clone())
-                    }),
+                    .when(!self.editing(), |this| this.child(reading)),
             )
             .child(
                 div()
