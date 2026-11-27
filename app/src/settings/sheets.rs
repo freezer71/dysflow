@@ -855,15 +855,18 @@ impl SettingsPage {
                         .font_weight(controls::MEDIUM)
                         .w(px(PLAY_WIDTH))
                         .px_0()
-                        // `play.fill` du Mac, plein ; l'arrêt, le carré.
-                        .icon(
-                            if is_playing {
-                                Icon::new(IconName::Square)
-                            } else {
-                                Icon::empty().path(kit::icon_path("play-fill"))
-                            }
-                            .with_size(px(11.0)),
-                        )
+                        // `play.fill` du Mac, plein ; l'arrêt, le carré. En
+                        // enfant : `icon` lui imposerait la taille du bouton.
+                        .child(if is_playing {
+                            Icon::new(IconName::Square).with_size(px(11.0))
+                        } else {
+                            // Le `play.fill` du Mac, en 13 medium : le
+                            // dessin du lecteur tient dans une cible de
+                            // 32 (un tiers de sa boîte), d'où 22.
+                            Icon::empty()
+                                .path(kit::icon_path("play-fill"))
+                                .with_size(px(22.0))
+                        })
                         .accessibility_label(if is_playing {
                             tr!(en = "Stop {}", fr = "Arrêter {}", v.label)
                         } else {
@@ -1038,6 +1041,10 @@ impl SettingsPage {
                                 .h_full()
                                 .w_full()
                                 .bordered(false)
+                                // Les plus petites marges internes du champ
+                                // (4 de côté, 0 en haut) : le texte à 10 et
+                                // 6 du bord, comme le `TextEditor` du Mac.
+                                .xsmall()
                                 .p(px(6.0))
                                 .text_size(px(13.0))
                                 .bg(gpui::transparent_black())
