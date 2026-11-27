@@ -39,10 +39,14 @@ mod banc {
     use dysflow::reader::build::silent_reader;
     use dysflow::reader::command::Command;
     use dysflow::reader::handle::{ReaderHandle, Request};
+    use dysflow::reader::library::LibraryVoice;
+    use dysflow::reader::settings::VoiceModel;
     use dysflow::reader::view::Snapshot;
     use dysflow_app::desktop::{self, Prefs};
     use dysflow_app::session::Session;
-    use dysflow_app::window::{MainWindow, Panel};
+    use dysflow_app::settings::sheets::SheetKind;
+    use dysflow_app::settings::{Catalog, Section, SettingsPage, SettingsWindow};
+    use dysflow_app::window::MainWindow;
     use gpui::{
         px, size, AnyWindowHandle, AppContext, Entity, HeadlessAppContext, Pixels, Size, Styled,
     };
@@ -52,9 +56,11 @@ mod banc {
     /// La taille du lecteur à l'ouverture (`frame::initial_bounds`, au plus
     /// 760 × 560), la même que côté Mac.
     const READER: (f32, f32) = (760.0, 560.0);
-    /// La fenêtre des réglages du Mac (`ReglagesView.idealWidth/idealHeight`) :
-    /// ici, le lecteur à cette taille, la page des réglages ouverte à côté.
-    const SETTINGS: (f32, f32) = (880.0, 640.0);
+    /// La fenêtre des réglages du Mac (`ReglagesView.idealWidth/idealHeight`),
+    /// rendue seule, comme côté Mac.
+    const SETTINGS: (f32, f32) = dysflow_app::settings::WINDOW_SIZE;
+    /// Une feuille des réglages, seule (`VoiceLibrarySheet`, 760 × 680).
+    const SHEET: (f32, f32) = dysflow_app::settings::sheets::SHEET_SIZE;
     /// Le 12e mot du texte (indice global 11) : la pause de `lecture-en-cours`.
     const PAUSED_WORD: usize = 11;
 
@@ -94,39 +100,195 @@ mod banc {
         Repos,
         EnCours,
         Vide,
-        /// La seule page de réglages de GPUI (voix, vitesse, thème, police,
-        /// langue), en face de la section Voix du Mac.
-        ReglagesVoix,
+        /// La fenêtre des réglages seule, sur une section.
+        Reglages(Section),
+        /// Une feuille des réglages seule (pas de scène en face côté Mac :
+        /// elle se compare à la spécification).
+        Feuille(SheetKind),
     }
 
     impl Scene {
-        const ALL: [Scene; 4] = [
-            Scene::Repos,
-            Scene::EnCours,
-            Scene::Vide,
-            Scene::ReglagesVoix,
-        ];
+        fn all() -> Vec<Scene> {
+            let mut all = vec![Scene::Repos, Scene::EnCours, Scene::Vide];
+            all.extend(Section::ALL.into_iter().map(Scene::Reglages));
+            all.push(Scene::Feuille(SheetKind::Voices));
+            all.push(Scene::Feuille(SheetKind::Models));
+            all
+        }
 
-        fn name(self) -> &'static str {
+        fn name(self) -> String {
             match self {
-                Scene::Repos => "lecture-repos",
-                Scene::EnCours => "lecture-en-cours",
-                Scene::Vide => "vide",
-                Scene::ReglagesVoix => "reglages-voix",
+                Scene::Repos => "lecture-repos".into(),
+                Scene::EnCours => "lecture-en-cours".into(),
+                Scene::Vide => "vide".into(),
+                Scene::Reglages(section) => format!("reglages-{}", section.id()),
+                Scene::Feuille(SheetKind::Voices) => "reglages-bibliotheque-voix".into(),
+                Scene::Feuille(SheetKind::Models) => "reglages-bibliotheque-modeles".into(),
             }
         }
 
         fn size(self) -> Size<Pixels> {
             let (w, h) = match self {
-                Scene::ReglagesVoix => SETTINGS,
+                Scene::Reglages(_) => SETTINGS,
+                Scene::Feuille(_) => SHEET,
                 _ => READER,
             };
             size(px(w), px(h))
         }
 
         fn has_text(self) -> bool {
-            !matches!(self, Scene::Vide)
+            matches!(self, Scene::Repos | Scene::EnCours)
         }
+    }
+
+    /// Un modèle du catalogue, comme `VoiceModel.sample` côté Mac
+    /// (`Samples.swift`) : « français, anglais · int8 ».
+    fn sample(
+        id: &str,
+        name: &str,
+        bytes: u64,
+        kind: &str,
+        installed: bool,
+        active: bool,
+    ) -> VoiceModel {
+        VoiceModel {
+            id: id.into(),
+            name: name.into(),
+            bytes,
+            installed,
+            active,
+            recommended: false,
+            summary: "Rapide et léger.".into(),
+            family: "kokoro".into(),
+            precision: "int8".into(),
+            languages_label: "français, anglais".into(),
+            languages: vec!["fr".into(), "en".into()],
+            pace: String::new(),
+            voices_label: String::new(),
+            licenses: String::new(),
+            kind: kind.into(),
+            disk_bytes: if installed { bytes } else { 0 },
+            system: false,
+            has_files: installed,
+        }
+    }
+
+    /// La table des modèles de `CaptureReader` (`FeltCapturesTests.swift`) :
+    /// ni le disque, ni les modèles installés sur ce Mac.
+    fn catalog() -> Catalog {
+        Catalog {
+            models: vec![
+                sample(
+                    "kokoro_82m_mlx",
+                    "Kokoro",
+                    342_264_783,
+                    "speech",
+                    true,
+                    true,
+                ),
+                sample(
+                    "qwen3_tts_mlx",
+                    "Qwen3-TTS",
+                    1_200_000_000,
+                    "speech",
+                    false,
+                    false,
+                ),
+                sample(
+                    "parakeet_tdt_v3",
+                    "Parakeet v3",
+                    640_000_000,
+                    "dictation",
+                    true,
+                    false,
+                ),
+                sample(
+                    "whisper_tiny_4bit",
+                    "Whisper tiny",
+                    40_000_000,
+                    "dictation",
+                    false,
+                    false,
+                ),
+            ],
+            used: 982_264_783,
+            free: Some(120_000_000_000),
+        }
+    }
+
+    /// Les voix de la bibliothèque, fixes (pas celles de ce Mac).
+    fn library() -> Vec<LibraryVoice> {
+        let voice = |model: &str,
+                     label: &str,
+                     id: &str,
+                     accent: &str,
+                     gender: &str,
+                     recommended,
+                     active| LibraryVoice {
+            model_id: if model == "macOS" {
+                "system".into()
+            } else {
+                "kokoro_82m_mlx".into()
+            },
+            model_label: model.into(),
+            voice_id: id.into(),
+            label: label.into(),
+            language: "fr".into(),
+            accent: accent.into(),
+            gender: gender.into(),
+            locale: String::new(),
+            recommended,
+            model_active: model == "Kokoro",
+            active,
+        };
+        vec![
+            voice(
+                "Kokoro",
+                "ff_siwis",
+                "ff_siwis",
+                "française",
+                "femme",
+                true,
+                true,
+            ),
+            voice(
+                "Kokoro",
+                "af_heart",
+                "af_heart",
+                "américaine",
+                "femme",
+                false,
+                false,
+            ),
+            voice(
+                "Kokoro",
+                "am_fenrir",
+                "am_fenrir",
+                "américaine",
+                "homme",
+                false,
+                false,
+            ),
+            voice(
+                "Kokoro",
+                "bf_emma",
+                "bf_emma",
+                "britannique",
+                "femme",
+                false,
+                false,
+            ),
+            voice(
+                "macOS",
+                "Voix par défaut de macOS",
+                "",
+                "française",
+                "",
+                false,
+                false,
+            ),
+            voice("macOS", "Thomas", "Thomas", "française", "", false, false),
+        ]
     }
 
     pub fn main() {
@@ -144,7 +306,7 @@ mod banc {
         set_ui_lang(UiLang::Fr);
 
         let mut failures = Vec::new();
-        for scene in Scene::ALL {
+        for scene in Scene::all() {
             for variant in Variant::ALL {
                 let name = format!("{}-{}", scene.name(), variant.name());
                 match capture(scene, variant, &text, &dir.join(format!("{name}.png"))) {
@@ -208,6 +370,10 @@ mod banc {
             );
         });
 
+        if let Scene::Reglages(_) | Scene::Feuille(_) = scene {
+            return capture_settings(&mut cx, scene, session, path);
+        }
+
         let slot: Rc<RefCell<Option<Entity<MainWindow>>>> = Rc::default();
         let out = Rc::clone(&slot);
         let shared = Arc::clone(&session);
@@ -224,24 +390,6 @@ mod banc {
             .ok_or_else(|| anyhow::anyhow!("la fenêtre principale"))?;
         settle(&mut cx, handle)?;
 
-        if let Scene::ReglagesVoix = scene {
-            cx.update_window(handle, |_, window, cx| {
-                main.update(cx, |m, cx| m.open_settings(window, cx))
-            })?;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                settle(&mut cx, handle)?;
-                let page = main.read_with(&cx, |m, _| m.settings().clone());
-                let open = main.read_with(&cx, |m, _| m.panel()) == Some(Panel::Settings);
-                if open && page.read_with(&cx, |p, _| p.loaded()) {
-                    break;
-                }
-                anyhow::ensure!(
-                    Instant::now() < deadline,
-                    "la page des réglages ne se charge pas"
-                );
-            }
-        }
         // L'état final : rien ne glisse en pause, mais la vue suit le lecteur à
         // chaque tour de sa boucle.
         settle(&mut cx, handle)?;
@@ -249,6 +397,57 @@ mod banc {
         let image = cx.capture_screenshot(handle)?;
         image.save(path)?;
         drop(main);
+        Ok(())
+    }
+
+    /// La fenêtre des réglages seule (ou sa feuille seule), sur la section
+    /// de la scène, avec les doublures de l'app Mac.
+    fn capture_settings(
+        cx: &mut HeadlessAppContext,
+        scene: Scene,
+        session: Arc<Session>,
+        path: &Path,
+    ) -> anyhow::Result<()> {
+        let page = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut page = SettingsPage::new(session, None, cx);
+                page.set_catalog_source(catalog);
+                page.set_library_fixture(library());
+                if let Scene::Reglages(section) = scene {
+                    page.select(section, cx);
+                }
+                page.set_sheet_only(matches!(scene, Scene::Feuille(_)));
+                page.load(cx);
+                page
+            })
+        });
+        let shown = page.clone();
+        let handle = cx.open_window(scene.size(), move |window, cx| {
+            let sidebar = shown.read(cx).sidebar_focus().clone();
+            sidebar.focus(window, cx);
+            let view = cx.new(|cx| SettingsWindow::new(shown, cx));
+            cx.new(|cx| gpui_component::Root::new(view, window, cx))
+        })?;
+        let handle: AnyWindowHandle = handle.into();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            settle(cx, handle)?;
+            if page.read_with(cx, |p, _| p.loaded()) {
+                break;
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "la page des réglages ne se charge pas"
+            );
+        }
+        if let Scene::Feuille(kind) = scene {
+            cx.update_window(handle, |_, window, cx| {
+                page.update(cx, |p, cx| p.open_sheet(kind, window, cx))
+            })?;
+        }
+        settle(cx, handle)?;
+        let image = cx.capture_screenshot(handle)?;
+        image.save(path)?;
         Ok(())
     }
 

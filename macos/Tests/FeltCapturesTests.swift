@@ -95,6 +95,23 @@ final class FeltCapturesTests: XCTestCase {
         }
     }
 
+    /// La feuille « Bibliothèque des modèles » (Dictée), à sa taille, sur les
+    /// modèles de la doublure ; la dictée de macOS choisie. La bibliothèque
+    /// des voix n'a pas de scène : elle liste les voix installées sur ce Mac
+    /// (`VoiceSection.installedMacVoices`), qui changent d'un Mac à l'autre.
+    func testLibrarySheetScenes() throws {
+        let size = CGSize(width: ModelLibrarySheet.width, height: ModelLibrarySheet.height)
+        for variant in Variant.allCases {
+            let reader = CaptureReader.make()
+            let model = ReaderModel(reader: reader)
+            let rows = DictationSection.rows(reader.voices(), chosen: DictationModel.system)
+            let sheet = ModelLibrarySheet(model: model, rows: rows, locked: false,
+                                          onUse: { _ in }, removed: { _ in }, onChange: {})
+            try capture(sheet, size: size, appearance: variant.appearance,
+                        name: "reglages-bibliotheque-modeles-\(variant.rawValue)", settle: 1.0)
+        }
+    }
+
     // MARK: - Mise en scène
 
     enum Variant: String, CaseIterable {

@@ -16,7 +16,9 @@
 #
 # Variantes : clair, sombre, contraste. Scènes : lecture-repos,
 # lecture-en-cours (pause au 12e mot), vide, reglages-<section> (chaque
-# section des réglages du Mac ; GPUI n'a qu'une page, en face de Voix).
+# section de la fenêtre des réglages, 880 × 640), reglages-bibliotheque-
+# modeles (la feuille de la Dictée, 760 × 680) ; reglages-bibliotheque-voix
+# n'existe que côté GPUI (le Mac y liste les voix installées sur la machine).
 # Toutes à 2 pixels par point. Le texte : tests/fixtures/felt-captures.md.
 #
 # Côté Mac : ./scripts/test-macos.sh, l'hôte des tests sans fenêtre visible ;
