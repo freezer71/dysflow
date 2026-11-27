@@ -670,7 +670,13 @@ impl ReadingView {
         let new_sentence = snapshot.sentence != self.snapshot.sentence;
         self.snapshot = snapshot;
         self.updates += 1;
-        self.highlight = self.locate();
+        let highlight = self.locate();
+        // Un autre mot dit, même en pause ou vers aucun : son remplissage
+        // repart de zéro (`ReadingTextView.swift:321`).
+        if highlight != self.highlight {
+            self.wipe_progress = None;
+        }
+        self.highlight = highlight;
         let now = cx.background_executor().now();
         self.policy.should_follow(new_sentence, now);
         let animate = self.snapshot.playing && !cx.reduce_motion();

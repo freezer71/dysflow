@@ -889,20 +889,30 @@ impl MainWindow {
         // « Réessayer » focalisé ne rend pas les touches du lecteur muettes :
         // il ne garde qu'Entrée et Espace, qui le pressent.
         let on_retry = self.retry_focus.is_focused(window);
+        // Le volume ou la sortie audio, atteints par Tab : de même.
+        let on_bar = self.bar.read(cx).trigger_focused(window);
         // Un menu ouvert (vitesse) garde ses touches.
         if !in_search
             && !in_contents
             && !in_editor
             && !in_settings
             && !on_retry
+            && !on_bar
             && focused.is_some_and(|f| f != self.focus)
         {
             return;
         }
-        if on_retry
+        if (on_retry || on_bar)
             && matches!(event.keystroke.key.as_str(), "enter" | "space")
             && !event.keystroke.modifiers.modified()
         {
+            return;
+        }
+        // Échap sur le volume ou la sortie : les touches reviennent à la
+        // lecture, rien d'autre.
+        if on_bar && event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+            cx.stop_propagation();
+            self.focus.focus(window, cx);
             return;
         }
         let Some(found) = action(&key_press(&event.keystroke), command_modifier()) else {
@@ -1037,8 +1047,18 @@ impl MainWindow {
                 .accessibility_label(label)
                 .tooltip(tip)
         };
-        let iconic = |id: &'static str, icon: IconName, selected: bool, tip: String, cx: &App| {
-            kit::bar_button(id, selected, cx).icon(icon).tooltip(tip)
+        // Une icône seule : son nom pour un lecteur d'écran (l'infobulle
+        // n'en est que la description).
+        let iconic = |id: &'static str,
+                      icon: IconName,
+                      label: &'static str,
+                      selected: bool,
+                      tip: String,
+                      cx: &App| {
+            kit::bar_button(id, selected, cx)
+                .icon(icon)
+                .accessibility_label(label)
+                .tooltip(tip)
         };
         let paste = titled(
             "paste",
@@ -1097,6 +1117,7 @@ impl MainWindow {
         let open = iconic(
             "open",
             IconName::FolderOpen,
+            dysflow::tr!("Open", "Ouvrir"),
             false,
             format!(
                 "{} ({})",
@@ -1109,6 +1130,7 @@ impl MainWindow {
         let help = iconic(
             "help",
             IconName::CircleQuestionMark,
+            dysflow::tr!("Shortcuts", "Raccourcis"),
             self.help,
             dysflow::tr!("Shortcuts (?)", "Raccourcis (?)").to_string(),
             cx,
@@ -1120,6 +1142,7 @@ impl MainWindow {
         let settings = iconic(
             "settings",
             IconName::Settings,
+            dysflow::tr!("Settings", "Réglages"),
             self.gear_selected(),
             format!(
                 "{} ({})",
@@ -1284,10 +1307,13 @@ impl MainWindow {
             .flex()
             .flex_none()
             .flex_col()
+            // `VStack(spacing: 6)`, `ReaderView.swift:31`.
+            .gap(px(6.0))
             .px(px(4.0))
             .text_color(p.chrome())
             .child(
                 div()
+                    .debug_selector(|| "status-message".to_string())
                     .flex()
                     .items_center()
                     .gap(px(6.0))
@@ -1304,6 +1330,7 @@ impl MainWindow {
             )
             .child(
                 one_line()
+                    .debug_selector(|| "status-model".to_string())
                     .text_size(px(11.0))
                     .when(fallback, |this| {
                         this.font_weight(FontWeight::SEMIBOLD).text_color(p.error())
@@ -1344,7 +1371,8 @@ impl MainWindow {
                                 div().debug_selector(|| "voice-retry".to_string()).child(
                                     kit::bar_button("voice-retry", false, cx)
                                         .label(retry_label())
-                                        // Le seul bouton que Tab atteint.
+                                        // Tab l'atteint, comme le volume et
+                                        // la sortie audio de la barre.
                                         .tab_stop(true)
                                         .track_focus(&self.retry_focus)
                                         .on_click(cx.listener(|this, _, window, cx| {

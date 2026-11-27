@@ -23,8 +23,10 @@ pub const TARGET: f32 = 32.0;
 pub const GLYPH: f32 = 16.0;
 /// Le rayon du fond de survol.
 pub const RADIUS: f32 = 10.0;
-/// Un bouton désactivé, tout entier.
+/// Un bouton de barre désactivé, tout entier (`BarButtonStyle`).
 pub const DISABLED_OPACITY: f32 = 0.4;
+/// Un bouton de l'interface désactivé (`NotionButtonStyle`).
+pub const BUTTON_DISABLED_OPACITY: f32 = 0.45;
 
 /// Les marges d'un bouton titré.
 const LABEL_PAD: f32 = 8.0;
@@ -97,9 +99,22 @@ pub trait BarButton {
 
 impl BarButton for Button {
     fn enabled(self, enabled: bool) -> Self {
-        self.disabled(!enabled)
-            .when(!enabled, |b| b.opacity(DISABLED_OPACITY).cursor_default())
+        enabled_at(self, enabled, DISABLED_OPACITY)
     }
+}
+
+/// Désactivé : sans effet au clic, le curseur ordinaire, et le bouton
+/// entier à cette opacité.
+fn enabled_at(button: Button, enabled: bool, opacity: f32) -> Button {
+    button
+        .disabled(!enabled)
+        .when(!enabled, |b| b.opacity(opacity).cursor_default())
+}
+
+/// Les chiffres à chasse fixe de la police de l'interface : une valeur qui
+/// change ne fait pas danser la ligne.
+pub fn tabular() -> gpui::FontFeatures {
+    gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
 }
 
 /// Le genre d'un bouton de l'interface (`NotionButtonStyle.Kind`).
@@ -117,7 +132,7 @@ pub enum Kind {
 /// 13, 32 de haut, marges 16, rayon 10. L'action principale à l'encre
 /// (88 % au survol, `primary_pressed` à l'appui) ; un bouton secondaire
 /// sur `control`, un bouton plain transparent, puis `hover` au survol et
-/// `selected` à l'appui. Désactivé, à 45 %.
+/// `selected` à l'appui. Désactivé, à 45 % (`BUTTON_DISABLED_OPACITY`).
 pub fn button(id: impl Into<ElementId>, kind: Kind, enabled: bool, cx: &App) -> Button {
     let p = theme::colors(cx);
     let variant = match kind {
@@ -136,7 +151,7 @@ pub fn button(id: impl Into<ElementId>, kind: Kind, enabled: bool, cx: &App) -> 
             .hover(p.hover())
             .active(p.selected()),
     };
-    Button::new(id)
+    let button = Button::new(id)
         .custom(variant)
         // À cette taille, le texte est celui de l'interface (13).
         .with_size(px(GLYPH / 0.75))
@@ -148,9 +163,8 @@ pub fn button(id: impl Into<ElementId>, kind: Kind, enabled: bool, cx: &App) -> 
         } else {
             FontWeight::MEDIUM
         })
-        .cursor_pointer()
-        .disabled(!enabled)
-        .when(!enabled, |b| b.opacity(0.45).cursor_default())
+        .cursor_pointer();
+    enabled_at(button, enabled, BUTTON_DISABLED_OPACITY)
 }
 
 /// L'échelle des textes de l'interface (`Kit.swift:50-57`) : 13 pour tout
@@ -307,7 +321,7 @@ pub fn value_text(p: &Palette, text: SharedString) -> Div {
         .justify_end()
         .min_w(px(48.0))
         .text_color(p.muted())
-        .font_features(crate::settings::tabular())
+        .font_features(tabular())
         .child(text)
 }
 

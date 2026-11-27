@@ -715,6 +715,36 @@ fn wipe_only_while_playing_and_never_in_contrast(cx: &mut TestAppContext) {
     });
 }
 
+/// Le remplissage repart de zéro dès que le mot dit change, même en pause
+/// (`ReadingTextView.swift:321`) : mis en pause au milieu d'un mot, puis
+/// ailleurs et de retour, le mot relancé ne garde pas l'ancienne part.
+#[gpui::test]
+fn wipe_restarts_when_the_word_changes(cx: &mut TestAppContext) {
+    let (_session, view, cx) = open(cx, "Un deux trois. Quatre cinq six.");
+    let wipe_width = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, _| one(v, Mark::Wipe).bounds.size.width.as_f32())
+    };
+    play_at(&view, cx, (0, 1), 0.6, true);
+    draw(cx);
+    let b = view.read_with(cx, |v, _| v.layout().lines[0].words[1].clone());
+    assert!(close(wipe_width(cx), 0.6 * b.width + 10.0));
+    // Pause au milieu du mot, puis → (le mot suivant) et ← (de retour).
+    play_at(&view, cx, (0, 1), 0.6, false);
+    draw(cx);
+    play_at(&view, cx, (0, 2), 0.0, false);
+    draw(cx);
+    play_at(&view, cx, (0, 1), 0.0, false);
+    draw(cx);
+    // La lecture reprend au début du mot : le remplissage aussi.
+    play_at(&view, cx, (0, 1), 0.1, true);
+    draw(cx);
+    assert!(
+        close(wipe_width(cx), 0.1 * b.width + 10.0),
+        "le remplissage repart de zéro : {}",
+        wipe_width(cx)
+    );
+}
+
 /// Fait passer les images demandées ; rend leur nombre.
 fn frames(cx: &mut VisualTestContext) -> usize {
     cx.update(|window, cx| window.simulate_next_frame(cx))

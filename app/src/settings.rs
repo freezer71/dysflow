@@ -735,12 +735,6 @@ fn section_title(p: &Palette, text: &'static str) -> impl IntoElement {
         .child(text)
 }
 
-/// Les chiffres à chasse fixe de la police de l'interface : une valeur qui
-/// change ne fait pas danser la ligne.
-pub fn tabular() -> gpui::FontFeatures {
-    gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
-}
-
 /// Un choix d'un menu local : sa valeur, son intitulé, ce qui le nomme
 /// pour les essais (`{menu}-{key}`) et, pour une police, sa famille.
 struct Choice<T> {
@@ -930,6 +924,7 @@ impl SettingsPage {
                 div().debug_selector(|| "settings-close".to_string()).child(
                     kit::bar_button("settings-close", false, cx)
                         .icon(IconName::Close)
+                        .accessibility_label(tr!("Close the settings", "Fermer les réglages"))
                         .tooltip(format!(
                             "{} ({})",
                             tr!("Close the settings", "Fermer les réglages"),

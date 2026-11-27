@@ -13,8 +13,12 @@
 //! 16 sur des cibles de 32 ; chiffres à chasse fixe (`tnum` de la police
 //! du système). Sans document, tout est désactivé (à 40 %, pas caché).
 //!
-//! Aucun contrôle ne garde le focus : un clic laisse les touches à la vue
-//! de lecture (sinon Espace rappuierait le bouton au lieu de lire).
+//! Aucun contrôle ne prend le focus au clic : un clic laisse les touches à
+//! la vue de lecture (sinon Espace rappuierait le bouton au lieu de lire).
+//! Le volume et la sortie audio, qui n'ont pas de touche, s'atteignent par
+//! Tab : Entrée ou Espace les ouvrent ; dans la bulle, ← → (ou ↓ ↑) règlent
+//! le volume de 5 %, Tab mène à « Couper le son » ; Échap referme. Fermés,
+//! la bulle et le menu rendent les touches à la lecture.
 //!
 //! La liste des sorties audio vient d'une source posée par `run`
 //! (`set_output_source`) ; les essais n'en posent pas, ou une à eux : aucun
@@ -28,8 +32,8 @@ use dysflow::reader::handle::Request;
 use dysflow::reader::settings::SettingsPatch;
 use dysflow::reader::view::{DocView, Snapshot};
 use gpui::{
-    div, prelude::*, px, Anchor, Context, FocusHandle, FontWeight, IntoElement, SharedString, Task,
-    Window,
+    div, prelude::*, px, Anchor, Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Role,
+    SharedString, Task, Window,
 };
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
@@ -128,8 +132,25 @@ pub fn volume_at(x: f32, width: f32) -> f32 {
     if width <= 0.0 || !width.is_finite() || !x.is_finite() {
         return 0.0;
     }
-    let raw = (x / width).clamp(0.0, 1.0) * VOLUME_MAX;
-    ((raw / VOLUME_STEP).round() * VOLUME_STEP).clamp(0.0, VOLUME_MAX)
+    volume_snapped((x / width).clamp(0.0, 1.0) * VOLUME_MAX)
+}
+
+/// Un volume au pas de 5 %, borné à 0…200 % (`VolumeFormat.snapped`).
+pub fn volume_snapped(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    ((v / VOLUME_STEP).round() * VOLUME_STEP).clamp(0.0, VOLUME_MAX)
+}
+
+/// Le pas d'une touche sur le curseur du volume : ← et ↓ baissent, → et ↑
+/// montent (`accessibilityAdjustableAction`, `BarControls.swift:356-361`).
+pub fn volume_key_step(key: &str) -> Option<f32> {
+    match key {
+        "left" | "down" => Some(-VOLUME_STEP),
+        "right" | "up" => Some(VOLUME_STEP),
+        _ => None,
+    }
 }
 
 /// Le volume en pour cent : « 85 % ».
@@ -233,6 +254,12 @@ pub struct ReaderBar {
     session: Arc<Session>,
     /// Où rendre le focus après un geste sur un menu.
     focus: FocusHandle,
+    /// Le volume et la sortie audio, des arrêts de Tab ; le curseur et
+    /// « Couper le son » dans la bulle.
+    volume_focus: FocusHandle,
+    output_focus: FocusHandle,
+    slider_focus: FocusHandle,
+    mute_focus: FocusHandle,
     snapshot: Snapshot,
     sentence_count: usize,
     /// Les repères de section de la frise.
@@ -255,11 +282,15 @@ impl ReaderBar {
         session: Arc<Session>,
         focus: FocusHandle,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Self {
         ReaderBar {
             session,
             focus,
+            volume_focus: cx.focus_handle().tab_stop(true),
+            output_focus: cx.focus_handle().tab_stop(true),
+            slider_focus: cx.focus_handle().tab_stop(true),
+            mute_focus: cx.focus_handle().tab_stop(true),
             snapshot: Snapshot::default(),
             sentence_count: 0,
             marks: Vec::new(),
@@ -416,6 +447,48 @@ impl ReaderBar {
         &self.outputs
     }
 
+    /// Le bouton du volume, arrêt de Tab.
+    pub fn volume_focus(&self) -> &FocusHandle {
+        &self.volume_focus
+    }
+
+    /// Le bouton de la sortie audio, arrêt de Tab.
+    pub fn output_focus(&self) -> &FocusHandle {
+        &self.output_focus
+    }
+
+    /// Le curseur de la bulle du volume, focalisé à son ouverture.
+    pub fn volume_slider_focus(&self) -> &FocusHandle {
+        &self.slider_focus
+    }
+
+    /// « Couper le son », dans la bulle.
+    pub fn mute_focus(&self) -> &FocusHandle {
+        &self.mute_focus
+    }
+
+    /// Le focus est sur le bouton du volume ou sur celui de la sortie (pas
+    /// dans la bulle ni dans le menu, qui gardent leurs touches).
+    pub fn trigger_focused(&self, window: &Window) -> bool {
+        self.volume_focus.is_focused(window) || self.output_focus.is_focused(window)
+    }
+
+    /// Une touche sur le curseur du volume : un pas de 5 % depuis le volume
+    /// affiché (0 son coupé), appliqué et enregistré, comme le relâchement
+    /// d'un geste.
+    fn step_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let shown = if self.snapshot.muted {
+            0.0
+        } else {
+            self.volume_held.unwrap_or(self.snapshot.volume)
+        };
+        let v = volume_snapped(shown + delta);
+        self.volume_held = Some(v);
+        self.send(Command::SetVolume(v));
+        self.save(Saving::Volume(v), cx);
+        cx.notify();
+    }
+
     fn send(&self, command: Command) {
         self.session.send(Request::Command(command));
     }
@@ -424,14 +497,16 @@ impl ReaderBar {
         &self,
         id: &'static str,
         icon: Icon,
-        tooltip: String,
+        label: &'static str,
+        key: &'static str,
         command: Command,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div().debug_selector(|| id.to_string()).child(
             kit::bar_button(id, false, cx)
                 .icon(icon)
-                .tooltip(tooltip)
+                .accessibility_label(label)
+                .tooltip(format!("{label} ({key})"))
                 .enabled(self.snapshot.has_document)
                 .on_click(cx.listener(move |bar, _, _, _| bar.send(command.clone()))),
         )
@@ -447,6 +522,7 @@ impl ReaderBar {
         div().debug_selector(|| "transport-play".to_string()).child(
             kit::bar_button("transport-play", false, cx)
                 .icon(glyph(icon))
+                .accessibility_label(label)
                 .tooltip(format!("{label} ({})", dysflow::tr!("Space", "Espace")))
                 .enabled(can_play(s))
                 .on_click(cx.listener(|bar, _, _, _| bar.send(Command::TogglePlay))),
@@ -457,7 +533,13 @@ impl ReaderBar {
         let enabled = self.snapshot.has_document;
         let bar = cx.weak_entity();
         div()
+            .id("transport-progress")
             .debug_selector(|| "transport-timeline".to_string())
+            .role(Role::Slider)
+            .aria_label(dysflow::tr!("Progress", "Progression"))
+            .aria_numeric_value((self.snapshot.progress.clamp(0.0, 1.0) * 100.0).round() as f64)
+            .aria_min_numeric_value(0.0)
+            .aria_max_numeric_value(100.0)
             .flex_1()
             .min_w(px(TIMELINE_MIN))
             .when(!enabled, |d| d.opacity(kit::DISABLED_OPACITY))
@@ -519,7 +601,10 @@ impl ReaderBar {
         let enabled = s.has_document;
         let button = kit::bar_button("transport-volume", self.volume_open && enabled, cx)
             .icon(volume_icon(s.volume, s.muted))
+            .accessibility_label(dysflow::tr!("Volume", "Volume"))
             .tooltip(dysflow::tr!("Volume", "Volume"))
+            .tab_stop(enabled)
+            .track_focus(&self.volume_focus)
             .enabled(enabled);
         let trigger = div().debug_selector(|| "transport-volume".to_string());
         if !enabled {
@@ -535,23 +620,38 @@ impl ReaderBar {
         };
         let muted = s.muted;
         let volume = s.volume;
+        let focus = self.focus.clone();
+        let slider_focus = self.slider_focus.clone();
+        let mute_focus = self.mute_focus.clone();
         trigger.child(
             Popover::new("transport-volume-popover")
                 .anchor(Anchor::BottomLeft)
                 .p(px(12.0))
                 .trigger(button)
-                .on_open_change(move |open, _, cx| {
+                // Ouverte, le curseur prend les touches.
+                .track_focus(&self.slider_focus)
+                .on_open_change(move |open, window, cx| {
                     let _ = opened.update(cx, |bar, cx| {
                         bar.volume_open = *open;
                         cx.notify();
                     });
+                    // Refermée, les touches reviennent à la lecture.
+                    if !*open {
+                        focus.focus(window, cx);
+                    }
                 })
-                .content(move |_, _, cx| {
+                .content(move |_, window, cx| {
                     volume_popover(
                         VolumeState {
                             shown,
                             volume,
                             muted,
+                            slider_focused: slider_focus.is_focused(window)
+                                && window.last_input_was_keyboard(),
+                        },
+                        VolumeFocus {
+                            slider: slider_focus.clone(),
+                            mute: mute_focus.clone(),
                         },
                         bar.clone(),
                         Arc::clone(&session),
@@ -571,18 +671,23 @@ impl ReaderBar {
         };
         let choices = output_choices(&self.outputs, &chosen);
         let focus = self.focus.clone();
+        let closed = self.focus.clone();
         let bar = cx.weak_entity();
+        let enabled = self.snapshot.has_document;
         div()
             .debug_selector(|| "transport-output".to_string())
             .child(
                 kit::bar_button("transport-output", false, cx)
                     .icon(output_icon(&chosen))
+                    .accessibility_label(dysflow::tr!("Audio output", "Sortie audio"))
                     .tooltip(dysflow::tr!(
                         en = "Audio output: {}",
                         fr = "Sortie audio : {}",
                         shown
                     ))
-                    .enabled(self.snapshot.has_document)
+                    .tab_stop(enabled)
+                    .track_focus(&self.output_focus)
+                    .enabled(enabled)
                     .dropdown_menu(move |menu, _, _| {
                         choices.iter().fold(menu, |menu, choice| {
                             let focus = focus.clone();
@@ -603,6 +708,13 @@ impl ReaderBar {
                                 }),
                             )
                         })
+                    })
+                    // Refermé (Échap compris), les touches reviennent à la
+                    // lecture.
+                    .on_open_change(move |open, window, cx| {
+                        if !*open {
+                            closed.focus(window, cx);
+                        }
                     }),
             )
     }
@@ -615,12 +727,21 @@ struct VolumeState {
     /// Le volume du lecteur, pour l'icône.
     volume: f32,
     muted: bool,
+    /// Le curseur a le focus du clavier : son anneau se voit.
+    slider_focused: bool,
+}
+
+/// Les focus de la bulle : le curseur, et « Couper le son ».
+struct VolumeFocus {
+    slider: FocusHandle,
+    mute: FocusHandle,
 }
 
 /// La bulle du volume (`VolumePopover`, `BarControls.swift:268-298`) :
 /// couper le son, le curseur, le pourcentage.
 fn volume_popover(
     state: VolumeState,
+    focus: VolumeFocus,
     bar: gpui::WeakEntity<ReaderBar>,
     session: Arc<Session>,
     cx: &mut gpui::App,
@@ -632,6 +753,7 @@ fn volume_popover(
     };
     let mute = Arc::clone(&session);
     let changed = bar.clone();
+    let stepped = bar.clone();
     let committed = bar;
     div()
         .flex()
@@ -643,7 +765,10 @@ fn volume_popover(
             div().debug_selector(|| "volume-mute".to_string()).child(
                 kit::bar_button("volume-mute", false, cx)
                     .icon(volume_icon(state.volume, state.muted))
+                    .accessibility_label(label)
                     .tooltip(label)
+                    .tab_stop(true)
+                    .track_focus(&focus.mute)
                     .on_click(move |_, _, _| {
                         mute.send(Request::Command(Command::ToggleMute));
                     }),
@@ -651,11 +776,31 @@ fn volume_popover(
         )
         .child(
             div()
+                .id("volume-slider")
                 .debug_selector(|| "volume-slider".to_string())
+                .track_focus(&focus.slider)
+                .role(Role::Slider)
+                .aria_label(dysflow::tr!("Volume", "Volume"))
+                .aria_value(volume_text(state.shown))
+                .aria_numeric_value((state.shown * 100.0).round() as f64)
+                .aria_min_numeric_value(0.0)
+                .aria_max_numeric_value((VOLUME_MAX * 100.0) as f64)
+                .aria_numeric_value_step((VOLUME_STEP * 100.0) as f64)
+                .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                    let k = &event.keystroke;
+                    if k.modifiers.modified() {
+                        return;
+                    }
+                    if let Some(delta) = volume_key_step(&k.key) {
+                        cx.stop_propagation();
+                        let _ = stepped.update(cx, |bar, cx| bar.step_volume(delta, cx));
+                    }
+                })
                 .w(px(VOLUME_WIDTH))
                 .child(
                     Timeline::new("volume-slider", state.shown / VOLUME_MAX)
                         .knob(VOLUME_KNOB)
+                        .focused(state.slider_focused)
                         .on_change(move |fraction, _, cx| {
                             let v = volume_at(fraction, 1.0);
                             let _ = changed.update(cx, |bar, cx| {
@@ -683,7 +828,7 @@ fn volume_popover(
                 .flex()
                 .justify_end()
                 .font_weight(FontWeight::MEDIUM)
-                .font_features(crate::settings::tabular())
+                .font_features(kit::tabular())
                 .child(volume_text(state.shown)),
         )
 }
@@ -698,14 +843,16 @@ impl Render for ReaderBar {
         let previous = self.transport_button(
             "transport-previous",
             glyph("backward-end-fill"),
-            dysflow::tr!("Previous sentence (←)", "Phrase précédente (←)").into(),
+            dysflow::tr!("Previous sentence", "Phrase précédente"),
+            "←",
             Command::Sentences(-1),
             cx,
         );
         let next = self.transport_button(
             "transport-next",
             glyph("forward-end-fill"),
-            dysflow::tr!("Next sentence (→)", "Phrase suivante (→)").into(),
+            dysflow::tr!("Next sentence", "Phrase suivante"),
+            "→",
             Command::Sentences(1),
             cx,
         );
@@ -741,7 +888,7 @@ impl Render for ReaderBar {
                     .whitespace_nowrap()
                     .font_weight(FontWeight::MEDIUM)
                     // Les chiffres ne dansent pas d'une seconde à l'autre.
-                    .font_features(crate::settings::tabular())
+                    .font_features(kit::tabular())
                     .when(!enabled, |d| d.opacity(kit::DISABLED_OPACITY))
                     .child(elapsed_total(s.elapsed, s.total)),
             )
@@ -783,6 +930,15 @@ mod tests {
         assert_eq!(volume_at(90.0, 180.0), 1.0);
         assert_eq!(volume_at(-5.0, 180.0), 0.0);
         assert_eq!(volume_at(1000.0, 180.0), 2.0);
+        assert!((volume_snapped(1.0 + VOLUME_STEP) - 1.05).abs() < 1e-6);
+        assert!((volume_snapped(0.97) - 0.95).abs() < 1e-6);
+        assert_eq!(volume_snapped(-0.05), 0.0);
+        assert_eq!(volume_snapped(2.05), 2.0);
+        assert_eq!(volume_key_step("right"), Some(VOLUME_STEP));
+        assert_eq!(volume_key_step("up"), Some(VOLUME_STEP));
+        assert_eq!(volume_key_step("left"), Some(-VOLUME_STEP));
+        assert_eq!(volume_key_step("down"), Some(-VOLUME_STEP));
+        assert_eq!(volume_key_step("space"), None);
         assert_eq!(volume_icon(0.0, false), IconName::VolumeX);
         assert_eq!(output_icon("Casque de Léa"), IconName::Headphones);
         assert_eq!(output_icon("Haut-parleurs"), IconName::Cast);

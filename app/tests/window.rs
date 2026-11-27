@@ -340,9 +340,13 @@ fn help_has_no_veil(cx: &mut TestAppContext) {
     let (_, hidden) = word_at(cx, true);
     cx.simulate_click(hidden, Modifiers::none());
     tick(cx);
+    // Le fil du lecteur traite les requêtes dans l'ordre : sa réponse à
+    // celle-ci vient après un éventuel déplacement demandé par le clic.
+    let after = session
+        .ask(|r| dysflow::reader::view::snapshot(r))
+        .expect("le lecteur répond");
     assert_eq!(
-        session.snapshot().sentence,
-        0,
+        after.sentence, 0,
         "un clic sur la carte ne bouge pas la lecture"
     );
     // …et sa molette : la lecture ne défile pas dessous.
@@ -956,4 +960,178 @@ fn empty_reader_is_the_mark_and_one_line(cx: &mut TestAppContext) {
     );
     assert!(cx.debug_bounds("invitation-open").is_none());
     assert!(cx.debug_bounds("invitation-paste").is_none());
+}
+
+/// Les lignes d'état s'espacent de 6, comme sur le Mac (`VStack(spacing:
+/// 6)`, `ReaderView.swift:31-42`) : le message, puis le modèle.
+#[gpui::test]
+fn status_lines_are_six_apart(cx: &mut TestAppContext) {
+    let session = session();
+    open_text(&session, "Un deux. Trois quatre.");
+    let (_main, cx) = window(cx, &session, None);
+    tick(cx);
+    let message = cx.debug_bounds("status-message").expect("le message");
+    let model = cx.debug_bounds("status-model").expect("le modèle");
+    assert_eq!(
+        model.origin.y - message.bottom(),
+        px(6.0),
+        "{message:?} {model:?}"
+    );
+}
+
+/// Le volume, la coupure du son et la sortie audio, sans souris : Tab
+/// atteint le volume, Entrée ouvre sa bulle (le curseur a les touches),
+/// → ← règlent le volume de 5 % et l'enregistrent, Tab mène à « Couper le
+/// son », Espace le presse, Échap referme ; puis Tab atteint la sortie,
+/// Entrée ouvre son menu, ↓ ↓ Entrée choisit. Chaque fermeture rend les
+/// touches à la lecture.
+#[gpui::test]
+fn volume_and_output_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let session = session();
+    open_text(&session, "Un deux. Trois quatre. Cinq six.");
+    session.send(Request::Command(Command::SetVolume(1.0)));
+    wait_for(&session, "le volume de départ", |s| {
+        (s.volume - 1.0).abs() < 0.001
+    });
+    let (main, cx) = window(cx, &session, None);
+    let bar = main.read_with(cx, |m, _| m.bar().clone());
+    bar.update(cx, |bar, cx| {
+        bar.set_output_source(Arc::new(|| vec!["Casque".into()]), cx)
+    });
+    tick(cx);
+    let reading = main.read_with(cx, |m, _| m.focus_handle().clone());
+    let (volume, output, slider, mute) = bar.read_with(cx, |b, _| {
+        (
+            b.volume_focus().clone(),
+            b.output_focus().clone(),
+            b.volume_slider_focus().clone(),
+            b.mute_focus().clone(),
+        )
+    });
+    let is = |cx: &mut VisualTestContext, f: &gpui::FocusHandle| {
+        cx.update(|window, _| f.is_focused(window))
+    };
+    let tab_to = |cx: &mut VisualTestContext, f: &gpui::FocusHandle, what: &str| {
+        for _ in 0..20 {
+            if is(cx, f) {
+                return;
+            }
+            cx.simulate_keystrokes("tab");
+            cx.run_until_parked();
+            draw(cx);
+        }
+        panic!("Tab n'atteint pas {what}");
+    };
+    let volume_is = |v: f32| move |s: &Snapshot| (s.volume - v).abs() < 0.001;
+    let saved = |session: &Session| session.settings().expect("les réglages").volume;
+    assert!(is(cx, &reading));
+
+    // Tab jusqu'au volume ; les touches du lecteur y marchent toujours.
+    tab_to(cx, &volume, "le volume");
+    cx.simulate_keystrokes("right");
+    wait_for(&session, "la phrase suivante", |s| s.sentence == 1);
+    assert!(is(cx, &volume), "→ laisse le focus au volume");
+
+    // Entrée ouvre la bulle ; le curseur prend les touches.
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("volume-slider").is_some(),
+        "la bulle s'ouvre"
+    );
+    assert!(is(cx, &slider), "le curseur a le focus");
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    draw(cx);
+    wait_for(&session, "le volume monté", volume_is(1.05));
+    assert!(
+        (saved(&session) - 1.05).abs() < 0.001,
+        "le volume s'enregistre"
+    );
+    cx.simulate_keystrokes("left left");
+    cx.run_until_parked();
+    draw(cx);
+    wait_for(&session, "le volume baissé", volume_is(0.95));
+    assert!((saved(&session) - 0.95).abs() < 0.001);
+    assert_eq!(
+        session.snapshot().sentence,
+        1,
+        "← → dans la bulle ne changent pas de phrase"
+    );
+
+    // Tab mène à « Couper le son » ; Espace le presse.
+    tab_to(cx, &mute, "« Couper le son »");
+    assert!(!session.snapshot().muted);
+    // Un bouton se presse au relâchement de la touche.
+    cx.simulate_keystrokes("space");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: Keystroke::parse("space").expect("Espace"),
+    });
+    cx.run_until_parked();
+    draw(cx);
+    wait_for(&session, "le son coupé", |s| s.muted);
+    assert!(
+        !session.snapshot().playing,
+        "Espace n'a pas lancé la lecture"
+    );
+
+    // Échap referme la bulle ; les touches reviennent à la lecture.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("volume-slider").is_none(),
+        "la bulle se referme"
+    );
+    assert!(is(cx, &reading), "la bulle rend le focus à la lecture");
+
+    // Échap sur le bouton du volume : retour à la lecture, sans rien fermer.
+    tab_to(cx, &volume, "le volume");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(is(cx, &reading), "Échap rend le focus à la lecture");
+    assert!(session.snapshot().has_document);
+
+    // La sortie : Tab, Entrée, ↓ ↓ (Sortie du système, Casque), Entrée.
+    tab_to(cx, &output, "la sortie audio");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("output-Casque").is_some(),
+        "le menu s'ouvre"
+    );
+    cx.simulate_keystrokes("down down enter");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        cx.debug_bounds("output-Casque").is_none(),
+        "le menu se referme"
+    );
+    assert_eq!(
+        bar.read_with(cx, |b, _| b.output_device().to_string()),
+        "Casque"
+    );
+    assert_eq!(
+        session.settings().expect("les réglages").output_device,
+        "Casque"
+    );
+    assert!(is(cx, &reading), "le menu rend le focus à la lecture");
+
+    // Échap dans le menu ouvert le referme, et rend aussi la lecture.
+    tab_to(cx, &output, "la sortie audio");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("output-system").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("output-system").is_none());
+    assert!(is(cx, &reading), "Échap dans le menu rend la lecture");
+    assert!(
+        session.snapshot().has_document,
+        "Échap n'a rien fermé d'autre"
+    );
 }

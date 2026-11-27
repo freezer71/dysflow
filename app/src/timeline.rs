@@ -8,7 +8,10 @@
 //! Le même élément, avec un pouce, fait le curseur du volume
 //! (`VolumeSlider`, `BarControls.swift:300-360`).
 //!
-//! Il ne prend jamais le focus : les touches restent à la lecture.
+//! La frise ne prend jamais le focus : les touches restent à la lecture.
+//! Le curseur du volume, lui, se règle aussi au clavier : c'est la vue qui
+//! le porte qui tient son focus, la frise n'en peint que l'anneau autour
+//! du pouce (`focused`).
 
 use std::rc::Rc;
 
@@ -27,6 +30,9 @@ pub const HEIGHT: f32 = 20.0;
 pub const TRACK: f32 = 6.0;
 /// La largeur d'un repère de section.
 pub const MARK: f32 = 2.0;
+/// L'anneau du focus autour du pouce : son trait, et l'écart au pouce.
+const RING: f32 = 2.0;
+const RING_GAP: f32 = 1.0;
 
 /// Les repères de section, en part de la frise : la première phrase de
 /// chaque section qui en a une, sur le nombre de phrases
@@ -87,6 +93,7 @@ pub struct Timeline {
     marks: Vec<f32>,
     enabled: bool,
     knob: Option<f32>,
+    focused: bool,
     on_change: Option<Gesture>,
     on_seek: Option<Gesture>,
 }
@@ -100,6 +107,7 @@ impl Timeline {
             marks: Vec::new(),
             enabled: true,
             knob: None,
+            focused: false,
             on_change: None,
             on_seek: None,
         }
@@ -120,6 +128,12 @@ impl Timeline {
     /// Un pouce rond de ce diamètre au bout de la part lue (le volume).
     pub fn knob(mut self, diameter: f32) -> Self {
         self.knob = Some(diameter);
+        self
+    }
+
+    /// Focalisé au clavier : l'anneau du focus autour du pouce.
+    pub fn focused(mut self, focused: bool) -> Self {
+        self.focused = focused;
         self
     }
 
@@ -221,6 +235,15 @@ impl Element for Timeline {
             window.paint_quad(
                 capsule(left + x, middle - d / 2.0, d, d, d / 2.0).background(p.line()),
             );
+            if self.focused {
+                let ring = d + 2.0 * (RING_GAP + RING);
+                let o = RING_GAP + RING;
+                window.paint_quad(
+                    capsule(left + x - o, middle - ring / 2.0, ring, ring, ring / 2.0)
+                        .border_widths(px(RING))
+                        .border_color(p.focus()),
+                );
+            }
         }
 
         if !self.enabled {

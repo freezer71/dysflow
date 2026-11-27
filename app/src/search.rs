@@ -242,14 +242,16 @@ impl SearchBar {
         &self,
         id: &'static str,
         icon: IconName,
-        tooltip: String,
+        label: &'static str,
+        keys: &'static str,
         delta: isize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div().debug_selector(|| id.to_string()).child(
             small_button(id, cx)
                 .icon(icon)
-                .tooltip(tooltip)
+                .accessibility_label(label)
+                .tooltip(format!("{label} ({keys})"))
                 .enabled(self.search.is_some())
                 .on_click(cx.listener(move |this, _, _, cx| this.advance(delta, cx))),
         )
@@ -273,17 +275,16 @@ impl Render for SearchBar {
         let previous = self.nav_button(
             "search-previous",
             IconName::ChevronUp,
-            format!(
-                "{} (⇧P, ⇧↩)",
-                dysflow::tr!("Previous match", "Résultat précédent")
-            ),
+            dysflow::tr!("Previous match", "Résultat précédent"),
+            "⇧P, ⇧↩",
             -1,
             cx,
         );
         let next = self.nav_button(
             "search-next",
             IconName::ChevronDown,
-            format!("{} (⇧N, ↩)", dysflow::tr!("Next match", "Résultat suivant")),
+            dysflow::tr!("Next match", "Résultat suivant"),
+            "⇧N, ↩",
             1,
             cx,
         );
@@ -346,7 +347,7 @@ impl Render for SearchBar {
                     .items_center()
                     .gap(px(6.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .font_features(crate::settings::tabular())
+                    .font_features(kit::tabular())
                     .whitespace_nowrap()
                     .text_color(if missing { p.error() } else { p.chrome() })
                     .when(missing, |this| {
@@ -364,6 +365,10 @@ impl Render for SearchBar {
                 div().debug_selector(|| "search-close".to_string()).child(
                     small_button("search-close", cx)
                         .icon(IconName::Close)
+                        .accessibility_label(dysflow::tr!(
+                            "Close the search",
+                            "Fermer la recherche"
+                        ))
                         .tooltip(format!(
                             "{} ({})",
                             dysflow::tr!("Close the search", "Fermer la recherche"),
