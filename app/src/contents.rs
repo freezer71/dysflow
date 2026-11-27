@@ -26,8 +26,6 @@ use crate::theme;
 
 /// La largeur du sommaire (`Sidebar.swift`).
 pub const WIDTH: f32 = 220.0;
-/// L'espace entre le sommaire et le cadre du texte (`ReaderView.swift`).
-pub const GAP: f32 = 20.0;
 /// Le retrait par niveau de titre.
 const INDENT: f32 = 12.0;
 /// La hauteur d'une ligne : toutes les lignes d'une `List` ont la même.
@@ -320,6 +318,8 @@ impl Render for ContentsPanel {
         kit::card(p)
             .id("contents")
             .debug_selector(|| "contents-panel".to_string())
+            // Rien ne passe à travers la carte : ni clic ni molette.
+            .occlude()
             .flex_none()
             .w(px(WIDTH))
             .h_full()

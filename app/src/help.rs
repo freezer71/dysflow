@@ -195,9 +195,9 @@ fn key_cells(keys: String, label: &'static str, p: &Palette) -> [gpui::Div; 2] {
 }
 
 /// La carte de l'aide (`PanelContent.swift:80-144`), centrée sur la
-/// lecture, sans voile : un clic à côté va au texte. Elle prend la largeur
-/// de son contenu, au plus celle de la place laissée (16 tout autour) ; trop
-/// haute, elle défile entre son titre et son pied. Les touches de l'éditeur
+/// lecture, sans voile : un clic à côté va au texte, un clic dessus non.
+/// Elle prend la largeur de son contenu, au plus celle de la place laissée
+/// (16 tout autour) ; trop haute, elle défile entre son titre et son pied. Les touches de l'éditeur
 /// suivent celles du lecteur, sous leur propre titre.
 pub fn card(modifier: Modifier, p: &Palette) -> impl IntoElement {
     let keys = rows(modifier)
@@ -209,6 +209,9 @@ pub fn card(modifier: Modifier, p: &Palette) -> impl IntoElement {
     div()
         .id("aide")
         .debug_selector(|| "help-card".to_string())
+        // Sans voile autour, mais la carte garde ses clics et sa molette :
+        // rien ne va au texte caché dessous.
+        .occlude()
         .flex()
         .flex_col()
         .gap(px(12.0))

@@ -20,8 +20,8 @@ use dysflow_app::keymap::{action, Action, KeyPress, Modifier};
 use dysflow_app::session::Session;
 use dysflow_app::window::{status_text, MainWindow};
 use gpui::{
-    point, px, size, Entity, ExternalPaths, FileDropEvent, Keystroke, Modifiers, TestAppContext,
-    VisualTestContext,
+    point, px, size, Entity, ExternalPaths, FileDropEvent, Keystroke, Modifiers, ScrollDelta,
+    ScrollEvent, TestAppContext, VisualTestContext,
 };
 
 /// Un dossier temporaire propre au test, retiré à la fin.
@@ -317,7 +317,8 @@ fn help_lists_every_key(cx: &mut TestAppContext) {
 #[gpui::test]
 fn help_has_no_veil(cx: &mut TestAppContext) {
     let session = session();
-    let text: Vec<String> = (0..60).map(|i| format!("Phrase {i}.")).collect();
+    // Assez de texte pour défiler, et pour en avoir sous la carte et à côté.
+    let text: Vec<String> = (0..300).map(|i| format!("Phrase {i}.")).collect();
     open_text(&session, &text.join(" "));
     let (main, cx) = window(cx, &session, None);
     tick(cx);
@@ -325,14 +326,41 @@ fn help_has_no_veil(cx: &mut TestAppContext) {
     draw(cx);
     main.read_with(cx, |m, _| assert!(m.help_visible()));
     let card = cx.debug_bounds("help-card").expect("la carte de l'aide");
-    // Une phrase du texte, hors de la carte et autre que la phrase lue.
     let reading = main.read_with(cx, |m, _| m.reading().clone());
-    let (sentence, at) = (1..60)
-        .find_map(|sentence| {
-            let at = reading.read_with(cx, |v, _| v.word_position(sentence, 0))?;
-            (!card.contains(&at)).then_some((sentence, at))
-        })
-        .expect("une phrase à côté de la carte");
+    let word_at = |cx: &mut VisualTestContext, inside: bool| {
+        (1..300)
+            .find_map(|sentence| {
+                let at = reading.read_with(cx, |v, _| v.word_position(sentence, 0))?;
+                (card.contains(&at) == inside).then_some((sentence, at))
+            })
+            .expect("une phrase")
+    };
+
+    // La carte garde ses clics : un mot caché dessous ne se lit pas.
+    let (_, hidden) = word_at(cx, true);
+    cx.simulate_click(hidden, Modifiers::none());
+    tick(cx);
+    assert_eq!(
+        session.snapshot().sentence,
+        0,
+        "un clic sur la carte ne bouge pas la lecture"
+    );
+    // …et sa molette : la lecture ne défile pas dessous.
+    let scroll = reading.read_with(cx, |v, _| v.scroll_offset());
+    cx.simulate_event(ScrollEvent {
+        position: card.center(),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
+        ..Default::default()
+    });
+    draw(cx);
+    assert_eq!(
+        reading.read_with(cx, |v, _| v.scroll_offset()),
+        scroll,
+        "la molette sur la carte ne fait pas défiler la lecture"
+    );
+
+    // À côté de la carte, rien ne prend le clic : il va au texte.
+    let (sentence, at) = word_at(cx, false);
     cx.simulate_click(at, Modifiers::none());
     wait_for(&session, "le clic à côté de l'aide", |s| {
         s.sentence == sentence

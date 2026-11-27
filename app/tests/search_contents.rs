@@ -498,14 +498,38 @@ fn contents_lists_sections_and_marks_current(cx: &mut TestAppContext) {
 #[gpui::test]
 fn contents_is_a_card_beside_the_text(cx: &mut TestAppContext) {
     let session = session();
-    open_text(&session, SECTIONS);
-    let (_main, cx) = window(cx, &session);
+    // Assez de texte pour que la lecture défile.
+    let body: Vec<String> = (0..300).map(|i| format!("Phrase {i}.")).collect();
+    open_text(&session, &format!("# Un\n\n{}", body.join(" ")));
+    let (main, cx) = window(cx, &session);
     cx.simulate_keystrokes("t");
     draw(cx);
     let panel = cx.debug_bounds("contents-panel").expect("le sommaire");
     assert_eq!(panel.size.width, px(220.0));
     // À 1 près : le filet du cadre, sur le Mac.
     assert!((panel.origin.x.as_f32() - dysflow_app::frame::PANEL_PAD).abs() <= 1.0);
+
+    // La carte garde ses clics et sa molette, jusqu'à son bord : rien ne
+    // passe à la lecture.
+    let reading = main.read_with(cx, |m, _| m.reading().clone());
+    let scroll = reading.read_with(cx, |v, _| v.scroll_offset());
+    let edge = gpui::point(
+        panel.origin.x + panel.size.width - px(1.0),
+        panel.center().y,
+    );
+    for at in [panel.center(), edge] {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-120.0))),
+            ..Default::default()
+        });
+        draw(cx);
+        assert_eq!(
+            reading.read_with(cx, |v, _| v.scroll_offset()),
+            scroll,
+            "la molette en {at:?} fait défiler la lecture"
+        );
+    }
 }
 
 #[gpui::test]
