@@ -799,6 +799,18 @@ pub fn available_for(accelerators: &[Accelerator], loadable: impl Fn(Runtime) ->
         .collect()
 }
 
+/// Les paquets de dictée que ces accélérateurs calculent, du meilleur par
+/// famille, que ce binaire sache déjà les charger ou non : `available_for`
+/// sans `Runtime::loadable`. Ce que les réglages d'un système montrent de sa
+/// dictée avant qu'elle n'existe (l'app sans `stt-sherpa` ne charge pas
+/// Parakeet int8). Rien ne se charge ni ne se télécharge.
+pub fn dictation_for(accelerators: &[Accelerator]) -> Vec<&'static ModelPackage> {
+    available_for(accelerators, |_| true)
+        .into_iter()
+        .filter(|p| p.kind == Kind::Dictation)
+        .collect()
+}
+
 /// Tout ce que ce binaire sait charger ici, du meilleur accélérateur au
 /// moins bon, puis dans l'ordre du catalogue : pas seulement ce que le
 /// catalogue montre. Un Kokoro int8 installé sur un Mac en fait partie (D7).
@@ -1760,6 +1772,14 @@ mod tests {
         assert!(ids.contains(&"kokoro_82m_mlx") && !ids.contains(&"kokoro_82m_int8"));
         let ids: Vec<_> = super::available_for(&[Accelerator::OrtCpu], |_| true).iter().map(|p| p.id).collect();
         assert_eq!(ids, vec!["kokoro_82m_int8", "parakeet_tdt_v3_int8"]);
+    }
+
+    #[test]
+    fn the_cpu_dictation_is_parakeet_int8_even_when_this_binary_cannot_load_it() {
+        use crate::compute::Accelerator;
+        let ids: Vec<_> = super::dictation_for(&[Accelerator::OrtCpu]).iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec!["parakeet_tdt_v3_int8"]);
+        assert!(super::dictation_for(&[]).is_empty());
     }
 
     #[test]
