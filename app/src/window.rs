@@ -1227,17 +1227,17 @@ impl MainWindow {
             .h(px(HEADER_TOP + kit::TARGET + STACK_GAP))
             .pt(px(HEADER_TOP))
             .pb(px(STACK_GAP))
-            .bg(p.background())
+            // Sans fond : celui du lecteur, arrondi comme le cadre, passe
+            // dessous. Un fond ici, plein cadre, débordait du filet dans
+            // les coins du haut (ses rayons ne sont pas ceux du cadre).
+            .bg(gpui::transparent_black())
             .border_b_0()
+            .rounded_none()
             .map(|bar| {
                 if mac {
                     // Sans feux (masqués), la rangée a la marge du lecteur
-                    // des deux côtés ; les coins suivent le cadre arrondi,
-                    // au filet près.
-                    bar.pl(px(PANEL_PAD))
-                        .pr(px(PANEL_PAD))
-                        .rounded_tl(px(PANEL_RADIUS - 1.0))
-                        .rounded_tr(px(PANEL_RADIUS - 1.0))
+                    // des deux côtés.
+                    bar.pl(px(PANEL_PAD)).pr(px(PANEL_PAD))
                 } else {
                     // Les boutons du système, quand ils y sont, touchent le
                     // bord.
