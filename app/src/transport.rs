@@ -37,8 +37,6 @@ use gpui::{
 };
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
-use gpui_component::Icon;
-use gpui_kit_assets::IconName;
 
 use crate::kit::{self, BarButton};
 use crate::session::Session;
@@ -158,12 +156,21 @@ pub fn volume_text(v: f32) -> String {
     dysflow::tr!(en = "{}%", fr = "{} %", (v * 100.0).round() as i32)
 }
 
-/// Le haut-parleur, barré quand on n'entend rien.
-pub fn volume_icon(volume: f32, muted: bool) -> IconName {
+/// Le haut-parleur (`speaker.wave.3` à valeur variable,
+/// `BarControls.swift:231-236`) : ses ondes s'allument selon le volume,
+/// toutes dès 100 % ; barré (`speaker.slash`) quand on n'entend rien. Le
+/// nom d'un dessin de l'app (`kit::icon_path`).
+pub fn volume_icon(volume: f32, muted: bool) -> &'static str {
     if muted || volume <= 0.0 {
-        IconName::VolumeX
+        return "speaker-slash";
+    }
+    let level = volume.min(1.0);
+    if level > 2.0 / 3.0 {
+        "speaker-wave-3"
+    } else if level > 1.0 / 3.0 {
+        "speaker-wave-2"
     } else {
-        IconName::Volume2
+        "speaker-wave-1"
     }
 }
 
@@ -199,7 +206,7 @@ pub fn output_choices(devices: &[String], chosen: &str) -> Vec<OutputChoice> {
 /// L'icône de la sortie choisie : des écouteurs, sinon une sortie diffusée,
 /// jamais un haut-parleur (c'est celle du volume, sa voisine)
 /// (`AudioOutput.swift:40-44`).
-pub fn output_icon(chosen: &str) -> IconName {
+pub fn output_icon(chosen: &str) -> &'static str {
     let name = chosen.to_lowercase();
     let worn = [
         "airpods",
@@ -211,9 +218,9 @@ pub fn output_icon(chosen: &str) -> IconName {
         "beats",
     ];
     if worn.iter().any(|w| name.contains(w)) {
-        IconName::Headphones
+        "headphones"
     } else {
-        IconName::Cast
+        "airplay-audio"
     }
 }
 
@@ -227,10 +234,9 @@ fn output_id(value: &str) -> String {
     }
 }
 
-/// Un pictogramme plein dessiné pour l'app (`app/assets/icons`).
-fn glyph(name: &str) -> Icon {
-    Icon::empty().path(format!("icons/{name}.svg"))
-}
+/// La largeur du menu de la sortie audio : le symbole et la marge d'un
+/// menu sans bord du Mac, sans la cible minimale de 32.
+const OUTPUT_WIDTH: f32 = 21.0;
 
 /// Ce que la barre dit à la fenêtre.
 #[derive(Debug, Clone, PartialEq)]
@@ -496,15 +502,14 @@ impl ReaderBar {
     fn transport_button(
         &self,
         id: &'static str,
-        icon: Icon,
+        icon: &'static str,
         label: &'static str,
         key: &'static str,
         command: Command,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div().debug_selector(|| id.to_string()).child(
-            kit::bar_button(id, false, cx)
-                .icon(icon)
+            kit::glyph_button(id, icon, false, cx)
                 .accessibility_label(label)
                 .tooltip(format!("{label} ({key})"))
                 .enabled(self.snapshot.has_document)
@@ -520,8 +525,7 @@ impl ReaderBar {
             ("play-fill", dysflow::tr!("Play", "Lecture"))
         };
         div().debug_selector(|| "transport-play".to_string()).child(
-            kit::bar_button("transport-play", false, cx)
-                .icon(glyph(icon))
+            kit::glyph_button("transport-play", icon, false, cx)
                 .accessibility_label(label)
                 .tooltip(format!("{label} ({})", dysflow::tr!("Space", "Espace")))
                 .enabled(can_play(s))
@@ -565,8 +569,14 @@ impl ReaderBar {
             .debug_selector(|| "transport-speed".to_string())
             .child(
                 kit::bar_button("transport-speed", false, cx)
+                    // Un menu sans bord du Mac : l'intitulé et sa petite
+                    // marge, sans cible minimale.
+                    .pl(px(4.5))
+                    .pr(px(3.5))
+                    .min_w(px(0.0))
                     .label(SharedString::from(speed(current)))
                     .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::colors(cx).menu_ink())
                     .tooltip(dysflow::tr!("Speed (+ −)", "Vitesse (+ −)"))
                     .enabled(self.snapshot.has_document)
                     .dropdown_menu(move |menu, _, _| {
@@ -599,13 +609,17 @@ impl ReaderBar {
     fn volume_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.snapshot;
         let enabled = s.has_document;
-        let button = kit::bar_button("transport-volume", self.volume_open && enabled, cx)
-            .icon(volume_icon(s.volume, s.muted))
-            .accessibility_label(dysflow::tr!("Volume", "Volume"))
-            .tooltip(dysflow::tr!("Volume", "Volume"))
-            .tab_stop(enabled)
-            .track_focus(&self.volume_focus)
-            .enabled(enabled);
+        let button = kit::glyph_button(
+            "transport-volume",
+            volume_icon(s.volume, s.muted),
+            self.volume_open && enabled,
+            cx,
+        )
+        .accessibility_label(dysflow::tr!("Volume", "Volume"))
+        .tooltip(dysflow::tr!("Volume", "Volume"))
+        .tab_stop(enabled)
+        .track_focus(&self.volume_focus)
+        .enabled(enabled);
         let trigger = div().debug_selector(|| "transport-volume".to_string());
         if !enabled {
             return trigger.child(button);
@@ -677,45 +691,50 @@ impl ReaderBar {
         div()
             .debug_selector(|| "transport-output".to_string())
             .child(
-                kit::bar_button("transport-output", false, cx)
-                    .icon(output_icon(&chosen))
-                    .accessibility_label(dysflow::tr!("Audio output", "Sortie audio"))
-                    .tooltip(dysflow::tr!(
-                        en = "Audio output: {}",
-                        fr = "Sortie audio : {}",
-                        shown
-                    ))
-                    .tab_stop(enabled)
-                    .track_focus(&self.output_focus)
-                    .enabled(enabled)
-                    .dropdown_menu(move |menu, _, _| {
-                        choices.iter().fold(menu, |menu, choice| {
-                            let focus = focus.clone();
-                            let bar = bar.clone();
-                            let title = choice.title.clone();
-                            let value = choice.value.clone();
-                            let id = output_id(&value);
-                            menu.item(
-                                PopupMenuItem::element(move |_, _| {
-                                    let id = id.clone();
-                                    div().debug_selector(move || id).child(title.clone())
-                                })
-                                .checked(choice.value == chosen)
-                                .on_click(move |_, window, cx| {
-                                    let _ = bar
-                                        .update(cx, |bar, cx| bar.choose_output(value.clone(), cx));
-                                    focus.focus(window, cx);
-                                }),
-                            )
-                        })
+                kit::glyph_button_wide(
+                    "transport-output",
+                    output_icon(&chosen),
+                    OUTPUT_WIDTH,
+                    false,
+                    cx,
+                )
+                .accessibility_label(dysflow::tr!("Audio output", "Sortie audio"))
+                .tooltip(dysflow::tr!(
+                    en = "Audio output: {}",
+                    fr = "Sortie audio : {}",
+                    shown
+                ))
+                .tab_stop(enabled)
+                .track_focus(&self.output_focus)
+                .enabled(enabled)
+                .dropdown_menu(move |menu, _, _| {
+                    choices.iter().fold(menu, |menu, choice| {
+                        let focus = focus.clone();
+                        let bar = bar.clone();
+                        let title = choice.title.clone();
+                        let value = choice.value.clone();
+                        let id = output_id(&value);
+                        menu.item(
+                            PopupMenuItem::element(move |_, _| {
+                                let id = id.clone();
+                                div().debug_selector(move || id).child(title.clone())
+                            })
+                            .checked(choice.value == chosen)
+                            .on_click(move |_, window, cx| {
+                                let _ =
+                                    bar.update(cx, |bar, cx| bar.choose_output(value.clone(), cx));
+                                focus.focus(window, cx);
+                            }),
+                        )
                     })
-                    // Refermé (Échap compris), les touches reviennent à la
-                    // lecture.
-                    .on_open_change(move |open, window, cx| {
-                        if !*open {
-                            closed.focus(window, cx);
-                        }
-                    }),
+                })
+                // Refermé (Échap compris), les touches reviennent à la
+                // lecture.
+                .on_open_change(move |open, window, cx| {
+                    if !*open {
+                        closed.focus(window, cx);
+                    }
+                }),
             )
     }
 }
@@ -763,15 +782,19 @@ fn volume_popover(
         .text_color(theme::colors(cx).chrome())
         .child(
             div().debug_selector(|| "volume-mute".to_string()).child(
-                kit::bar_button("volume-mute", false, cx)
-                    .icon(volume_icon(state.volume, state.muted))
-                    .accessibility_label(label)
-                    .tooltip(label)
-                    .tab_stop(true)
-                    .track_focus(&focus.mute)
-                    .on_click(move |_, _, _| {
-                        mute.send(Request::Command(Command::ToggleMute));
-                    }),
+                kit::glyph_button(
+                    "volume-mute",
+                    volume_icon(state.volume, state.muted),
+                    false,
+                    cx,
+                )
+                .accessibility_label(label)
+                .tooltip(label)
+                .tab_stop(true)
+                .track_focus(&focus.mute)
+                .on_click(move |_, _, _| {
+                    mute.send(Request::Command(Command::ToggleMute));
+                }),
             ),
         )
         .child(
@@ -842,7 +865,7 @@ impl Render for ReaderBar {
         let enabled = s.has_document;
         let previous = self.transport_button(
             "transport-previous",
-            glyph("backward-end-fill"),
+            "backward-end-fill",
             dysflow::tr!("Previous sentence", "Phrase précédente"),
             "←",
             Command::Sentences(-1),
@@ -850,7 +873,7 @@ impl Render for ReaderBar {
         );
         let next = self.transport_button(
             "transport-next",
-            glyph("forward-end-fill"),
+            "forward-end-fill",
             dysflow::tr!("Next sentence", "Phrase suivante"),
             "→",
             Command::Sentences(1),
@@ -861,6 +884,22 @@ impl Render for ReaderBar {
         let speed = self.speed_menu(cx);
         let volume = self.volume_button(cx);
         let output = self.output_menu(cx);
+        // Passer en mini (`ReaderView.swift:234-237`) : le mini lecteur n'existe
+        // pas encore ici. Le bouton est à sa place, au repos, sans effet ;
+        // son infobulle le dit.
+        let mini = div().debug_selector(|| "transport-mini".to_string()).child(
+            kit::glyph_button(
+                "transport-mini",
+                "arrow-down-right-and-arrow-up-left",
+                false,
+                cx,
+            )
+            .accessibility_label(dysflow::tr!("Collapse", "Passer en mini"))
+            .tooltip(dysflow::tr!(
+                "Collapse to the mini player: not available yet",
+                "Passer en mini : pas encore disponible"
+            )),
+        );
         div()
             .flex()
             .items_center()
@@ -895,6 +934,7 @@ impl Render for ReaderBar {
             .child(speed)
             .child(volume)
             .child(output)
+            .child(mini)
     }
 }
 
@@ -939,9 +979,13 @@ mod tests {
         assert_eq!(volume_key_step("left"), Some(-VOLUME_STEP));
         assert_eq!(volume_key_step("down"), Some(-VOLUME_STEP));
         assert_eq!(volume_key_step("space"), None);
-        assert_eq!(volume_icon(0.0, false), IconName::VolumeX);
-        assert_eq!(output_icon("Casque de Léa"), IconName::Headphones);
-        assert_eq!(output_icon("Haut-parleurs"), IconName::Cast);
+        assert_eq!(volume_icon(0.0, false), "speaker-slash");
+        assert_eq!(volume_icon(1.0, true), "speaker-slash");
+        assert_eq!(volume_icon(0.2, false), "speaker-wave-1");
+        assert_eq!(volume_icon(0.5, false), "speaker-wave-2");
+        assert_eq!(volume_icon(1.5, false), "speaker-wave-3");
+        assert_eq!(output_icon("Casque de Léa"), "headphones");
+        assert_eq!(output_icon("Haut-parleurs"), "airplay-audio");
         let c = output_choices(&["A".into()], "B");
         assert_eq!(
             c.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(),
