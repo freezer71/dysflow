@@ -168,6 +168,10 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Pas de feux sur le Mac (`ReadingPanel.swift:47-49`) : Réduire et
+        // Fermer sont des boutons de l'en-tête.
+        #[cfg(target_os = "macos")]
+        window.set_native_titlebar_visibility(false);
         let focus = cx.focus_handle();
         let reading = cx.new(|cx| ReadingView::new(Arc::clone(&session), cx));
         let bar = cx.new(|cx| ReaderBar::new(Arc::clone(&session), focus.clone(), window, cx));
@@ -1009,11 +1013,14 @@ impl MainWindow {
 
     /// L'en-tête (`ReaderView.swift:96-200`) : la marque, le fil d'Ariane, la
     /// recherche quand elle est ouverte, les quatre boutons titrés (Coller,
-    /// Sommaire, Rechercher, Modifier), puis Ouvrir, Aide et Réglages en
-    /// icônes seules. Le `TitleBar` de gpui-component tient le déplacement
-    /// de la fenêtre ; sous Windows et Linux, il dessine aussi Réduire,
-    /// Agrandir et Fermer. Trop étroit (`frame::header_compact`), les boutons
-    /// perdent leurs intitulés et le titre se coupe.
+    /// Sommaire, Rechercher, Modifier), puis Réglages et, sur le Mac,
+    /// Réduire et Fermer, en icônes seules, groupés à droite comme sur le
+    /// Mac. Ouvrir un fichier (⌘O) et l'aide (?) n'y ont pas de bouton,
+    /// comme sur le Mac : ils passent par le clavier. Le `TitleBar` de
+    /// gpui-component tient le déplacement de la fenêtre ; sous Windows et
+    /// Linux, il dessine aussi Réduire, Agrandir et Fermer (alors pas les
+    /// nôtres). Trop étroit (`frame::header_compact`), les boutons perdent
+    /// leurs intitulés et le titre se coupe.
     fn header(
         &self,
         has_document: bool,
@@ -1034,78 +1041,59 @@ impl MainWindow {
         } else {
             self.breadcrumb.clone()
         };
-        let titled = |id: &'static str,
-                      icon: IconName,
-                      label: &'static str,
-                      selected: bool,
-                      tip: String,
-                      cx: &App| {
-            kit::bar_button(id, selected, cx)
-                .icon(icon)
-                .when(!compact, |b| b.label(label))
-                // L'intitulé reste dit, même caché.
-                .accessibility_label(label)
-                .tooltip(tip)
-        };
-        // Une icône seule : son nom pour un lecteur d'écran (l'infobulle
-        // n'en est que la description).
-        let iconic = |id: &'static str,
-                      icon: IconName,
-                      label: &'static str,
-                      selected: bool,
-                      tip: String,
-                      cx: &App| {
-            kit::bar_button(id, selected, cx)
-                .icon(icon)
-                .accessibility_label(label)
-                .tooltip(tip)
-        };
-        let paste = titled(
+        let paste = kit::header_button(
             "paste",
-            IconName::ClipboardPaste,
-            dysflow::tr!("Paste", "Coller"),
+            kit::PASTE_ICON,
+            dysflow::tr!("Paste", "Coller").into(),
+            compact,
             false,
-            format!(
-                "{} ({})",
-                dysflow::tr!("Read the clipboard", "Lire le presse-papiers"),
-                inputs::command_label("v")
-            ),
             cx,
         )
+        .tooltip(format!(
+            "{} ({})",
+            dysflow::tr!("Read the clipboard", "Lire le presse-papiers"),
+            inputs::command_label("v")
+        ))
         .on_click(cx.listener(|this, _, _, cx| this.paste(cx)));
-        let contents = titled(
+        let contents = kit::header_button(
             "header-contents",
-            IconName::List,
-            dysflow::tr!("Contents", "Sommaire"),
+            kit::CONTENTS_ICON,
+            dysflow::tr!("Contents", "Sommaire").into(),
+            compact,
             self.panel == Some(Panel::Contents),
-            format!("{} (t)", dysflow::tr!("Contents", "Sommaire")),
             cx,
         )
+        .tooltip(format!("{} (t)", dysflow::tr!("Contents", "Sommaire")))
         .enabled(has_document)
         .on_click(cx.listener(|this, _, window, cx| this.toggle_contents(window, cx)));
-        let search = titled(
+        let search = kit::header_button(
             "header-search",
-            IconName::Search,
-            dysflow::tr!("Search", "Rechercher"),
+            kit::SEARCH_ICON,
+            dysflow::tr!("Search", "Rechercher").into(),
+            compact,
             self.searching,
-            format!(
-                "{} (/ {} {})",
-                dysflow::tr!("Search", "Rechercher"),
-                dysflow::tr!("or", "ou"),
-                inputs::command_label("f")
-            ),
             cx,
         )
+        .tooltip(format!(
+            "{} (/ {} {})",
+            dysflow::tr!("Search", "Rechercher"),
+            dysflow::tr!("or", "ou"),
+            inputs::command_label("f")
+        ))
         .enabled(has_document)
         .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx)));
-        let edit = titled(
+        let edit = kit::header_button(
             "header-edit",
-            IconName::Pencil,
-            dysflow::tr!("Edit", "Modifier"),
+            kit::EDIT_ICON,
+            dysflow::tr!("Edit", "Modifier").into(),
+            compact,
             self.editing(),
-            format!("{} (e)", dysflow::tr!("Edit the text", "Modifier le texte")),
             cx,
         )
+        .tooltip(format!(
+            "{} (e)",
+            dysflow::tr!("Edit the text", "Modifier le texte")
+        ))
         .enabled(has_document)
         .on_click(cx.listener(|this, _, window, cx| {
             if this.editing() {
@@ -1114,45 +1102,37 @@ impl MainWindow {
                 this.begin_editing(window, cx);
             }
         }));
-        let open = iconic(
-            "open",
-            IconName::FolderOpen,
-            dysflow::tr!("Open", "Ouvrir"),
-            false,
-            format!(
-                "{} ({})",
-                dysflow::tr!("Open a file", "Ouvrir un fichier"),
-                inputs::command_label("o")
-            ),
-            cx,
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx)));
-        let help = iconic(
-            "help",
-            IconName::CircleQuestionMark,
-            dysflow::tr!("Shortcuts", "Raccourcis"),
-            self.help,
-            dysflow::tr!("Shortcuts (?)", "Raccourcis (?)").to_string(),
-            cx,
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.help = !this.help;
-            cx.notify();
-        }));
-        let settings = iconic(
-            "settings",
-            IconName::Settings,
-            dysflow::tr!("Settings", "Réglages"),
-            self.gear_selected(),
-            format!(
+        // Une icône seule : son nom pour un lecteur d'écran (l'infobulle
+        // n'en est que la description).
+        let settings = kit::glyph_button("settings", "gearshape", self.gear_selected(), cx)
+            .accessibility_label(dysflow::tr!("Settings", "Réglages"))
+            .tooltip(format!(
                 "{} ({})",
                 dysflow::tr!("Settings", "Réglages"),
                 inputs::command_label(",")
-            ),
-            cx,
-        )
-        .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)));
-        let group_gap = if tight { 0.0 } else { 4.0 };
+            ))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)));
+        // Réduire et Fermer : sur le Mac, où les feux sont masqués
+        // (`MainWindow::build`) ; ailleurs, la barre du système les a.
+        let window_buttons = (mac && !caption).then(|| {
+            let minimize = kit::glyph_button("minimize", "minus", false, cx)
+                .accessibility_label(dysflow::tr!("Minimize to Dock", "Réduire dans le Dock"))
+                .tooltip(dysflow::tr!(
+                    "Minimize to the Dock, reading continues",
+                    "Réduire dans le Dock, la lecture continue"
+                ))
+                .on_click(|_, window, _| window.minimize_window());
+            let close = kit::glyph_button("close", "xmark", false, cx)
+                .accessibility_label(dysflow::tr!("Close", "Fermer"))
+                .tooltip(format!(
+                    "{} ({})",
+                    dysflow::tr!("Close, reading stops", "Fermer, la lecture s'arrête"),
+                    inputs::command_label("w")
+                ))
+                .on_click(cx.listener(|this, _, window, _| this.close(window)));
+            [selector("minimize", minimize), selector("close", close)]
+        });
+        let row_gap = if tight { 0.0 } else { 4.0 };
         // Hors du flux : la rangée du `TitleBar` (qui ne rétrécit pas) prend
         // ainsi la largeur de la fenêtre, et non celle du titre entier ; le
         // titre peut se couper.
@@ -1161,7 +1141,8 @@ impl MainWindow {
             .inset_0()
             .flex()
             .items_center()
-            .gap(px(group_gap))
+            // `HStack(spacing: 4)` : entre tous les éléments de la rangée.
+            .gap(px(row_gap))
             .overflow_hidden()
             .text_size(px(13.0))
             .text_color(p.chrome())
@@ -1206,22 +1187,15 @@ impl MainWindow {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(6.0))
+                    // `HStack(spacing: 6)` entre les quatre boutons titrés.
+                    .gap(px(if tight { 0.0 } else { 6.0 }))
                     .child(selector("paste", paste))
                     .child(selector("header-contents", contents))
                     .child(selector("header-search", search))
                     .child(selector("header-edit", edit)),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(selector("open", open))
-                    .child(selector("help", help))
-                    .child(selector("settings", settings)),
-            );
+            .child(selector("settings", settings))
+            .children(window_buttons.into_iter().flatten());
         gpui_component::TitleBar::new()
             .h(px(HEADER_TOP + kit::TARGET + STACK_GAP))
             .pt(px(HEADER_TOP))
@@ -1230,9 +1204,11 @@ impl MainWindow {
             .border_b_0()
             .map(|bar| {
                 if mac {
-                    // La marge gauche de 80 laisse la place aux feux ; les
-                    // coins suivent le cadre arrondi, au filet près.
-                    bar.pr(px(PANEL_PAD))
+                    // Sans feux (masqués), la rangée a la marge du lecteur
+                    // des deux côtés ; les coins suivent le cadre arrondi,
+                    // au filet près.
+                    bar.pl(px(PANEL_PAD))
+                        .pr(px(PANEL_PAD))
                         .rounded_tl(px(PANEL_RADIUS - 1.0))
                         .rounded_tr(px(PANEL_RADIUS - 1.0))
                 } else {
@@ -1332,6 +1308,8 @@ impl MainWindow {
                 one_line()
                     .debug_selector(|| "status-model".to_string())
                     .text_size(px(11.0))
+                    // La hauteur d'une ligne de SF Pro à 11 sur le Mac.
+                    .line_height(px(14.0))
                     .when(fallback, |this| {
                         this.font_weight(FontWeight::SEMIBOLD).text_color(p.error())
                     })
@@ -1463,9 +1441,7 @@ impl Render for MainWindow {
             // rectangulaires : le fond doit suivre lui-même ces arrondis.
             .map(|this| {
                 if cfg!(target_os = "macos") {
-                    this.rounded(px(PANEL_RADIUS))
-                        .border_1()
-                        .border_color(p.border())
+                    this.relative().rounded(px(PANEL_RADIUS))
                 } else {
                     let r = gpui_component::window_corner_radii(window, cx);
                     this.rounded_tl(r.top_left)
@@ -1528,5 +1504,18 @@ impl Render for MainWindow {
                     )
                     .child(self.status_lines(&snapshot, p, cx)),
             )
+            // Le filet du cadre, par-dessus le contenu (`strokeBorder`,
+            // `PanelContent.swift:26-31`) : il ne le pousse pas d'un point
+            // vers l'intérieur. Sans écouteur, il ne prend aucun clic.
+            .when(cfg!(target_os = "macos"), |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(PANEL_RADIUS))
+                        .border_1()
+                        .border_color(p.border()),
+                )
+            })
     }
 }

@@ -891,10 +891,16 @@ fn every_header_button_inside(cx: &mut VisualTestContext, inside: gpui::Bounds<g
         "header-contents",
         "header-search",
         "header-edit",
-        "open",
-        "help",
         "settings",
-    ] {
+    ]
+    .into_iter()
+    // Réduire et Fermer : sur le Mac seulement (ailleurs, ceux du système).
+    .chain(
+        cfg!(target_os = "macos")
+            .then_some(["minimize", "close"])
+            .into_iter()
+            .flatten(),
+    ) {
         let b = cx
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} est affiché"));
