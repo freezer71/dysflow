@@ -1493,16 +1493,20 @@ impl Render for MainWindow {
                     .gap(px(6.0))
                     .px(px(PANEL_PAD))
                     .mt(px(STACK_GAP))
-                    .child(
-                        div()
-                            // Un clic à côté des boutons rend aussi les
-                            // touches à la lecture.
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
-                            )
-                            .child(self.bar.clone()),
-                    )
+                    // En édition, la barre de lecture disparaît ; les lignes
+                    // d'état restent (`ReaderView.swift:32-34`).
+                    .when(!self.editing(), |this| {
+                        this.child(
+                            div()
+                                // Un clic à côté des boutons rend aussi les
+                                // touches à la lecture.
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
+                                )
+                                .child(self.bar.clone()),
+                        )
+                    })
                     .child(self.status_lines(&snapshot, p, cx)),
             )
             // Le filet du cadre, par-dessus le contenu (`strokeBorder`,

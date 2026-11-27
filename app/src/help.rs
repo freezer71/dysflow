@@ -194,6 +194,14 @@ fn key_cells(keys: String, label: &'static str, p: &Palette) -> [gpui::Div; 2] {
     ]
 }
 
+fn grid() -> gpui::Div {
+    div()
+        .grid()
+        .grid_cols_max_content(2)
+        .gap_x(px(18.0))
+        .gap_y(px(7.0))
+}
+
 /// La carte de l'aide (`PanelContent.swift:80-144`), centrée sur la
 /// lecture, sans voile : un clic à côté va au texte, un clic dessus non.
 /// Elle prend la largeur de son contenu, au plus celle de la place laissée
@@ -242,25 +250,23 @@ pub fn card(modifier: Modifier, p: &Palette) -> impl IntoElement {
                 .flex_shrink(1.0)
                 .min_h(px(0.0))
                 .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                // Deux colonnes à la largeur de leur contenu, 18 × 7. Les
+                // touches de l'éditeur ont leur grille à elles : leurs
+                // touches longues n'élargissent pas la colonne du lecteur,
+                // qui garde celle du Mac.
+                .child(grid().children(keys))
                 .child(
-                    // Deux colonnes à la largeur de leur contenu, 18 × 7.
                     div()
-                        .grid()
-                        .grid_cols_max_content(2)
-                        .gap_x(px(18.0))
-                        .gap_y(px(7.0))
-                        .children(keys)
-                        .child(
-                            div()
-                                .col_span_full()
-                                .pt(px(5.0))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.chrome())
-                                .child(dysflow::tr!("In the editor (e)", "Dans l'éditeur (e)")),
-                        )
-                        .children(editor),
-                ),
+                        .pt(px(5.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.chrome())
+                        .child(dysflow::tr!("In the editor (e)", "Dans l'éditeur (e)")),
+                )
+                .child(grid().children(editor)),
         )
         .child(
             div()
