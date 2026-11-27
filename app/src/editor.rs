@@ -418,34 +418,46 @@ impl Render for TextEditor {
                             )
                             .child(
                                 div().debug_selector(|| "editor-cancel".to_string()).child(
-                                    kit::button("editor-cancel", kit::Kind::Plain, true, cx)
-                                        .label(tr!("Cancel", "Annuler"))
-                                        .track_focus(&self.cancel_focus)
-                                        .tooltip(format!(
-                                            "{} ({})",
-                                            tr!("Forget the changes", "Oublier les modifications"),
-                                            tr!("F6, then Enter", "F6, puis Entrée")
-                                        ))
-                                        .on_click(
-                                            cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Cancel)),
-                                        ),
+                                    kit::button(
+                                        "editor-cancel",
+                                        kit::Kind::Plain,
+                                        true,
+                                        crate::theme::colors(cx),
+                                        cx,
+                                    )
+                                    .label(tr!("Cancel", "Annuler"))
+                                    .track_focus(&self.cancel_focus)
+                                    .tooltip(format!(
+                                        "{} ({})",
+                                        tr!("Forget the changes", "Oublier les modifications"),
+                                        tr!("F6, then Enter", "F6, puis Entrée")
+                                    ))
+                                    .on_click(
+                                        cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Cancel)),
+                                    ),
                                 ),
                             )
                             .child(
                                 div().debug_selector(|| "editor-done".to_string()).child(
-                                    kit::button("editor-done", kit::Kind::Primary, true, cx)
-                                        .label(tr!("Done", "Terminé"))
-                                        .track_focus(&self.done_focus)
-                                        .tooltip(format!(
-                                            "{} ({} {} {})",
-                                            tr!("Apply the changes", "Appliquer les modifications"),
-                                            tr!("Esc", "Échap"),
-                                            tr!("or", "ou"),
-                                            crate::inputs::command_label("↩")
-                                        ))
-                                        .on_click(
-                                            cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Done)),
-                                        ),
+                                    kit::button(
+                                        "editor-done",
+                                        kit::Kind::Primary,
+                                        true,
+                                        crate::theme::colors(cx),
+                                        cx,
+                                    )
+                                    .label(tr!("Done", "Terminé"))
+                                    .track_focus(&self.done_focus)
+                                    .tooltip(format!(
+                                        "{} ({} {} {})",
+                                        tr!("Apply the changes", "Appliquer les modifications"),
+                                        tr!("Esc", "Échap"),
+                                        tr!("or", "ou"),
+                                        crate::inputs::command_label("↩")
+                                    ))
+                                    .on_click(
+                                        cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Done)),
+                                    ),
                                 ),
                             ),
                     ),

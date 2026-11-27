@@ -30,7 +30,10 @@ pub const MEDIUM: FontWeight = FontWeight(501.0);
 /// les captures (`target/captures-felt/final/mac`).
 #[derive(Debug, Clone, Copy)]
 pub struct Native {
-    /// Le fond d'un menu local, d'un compteur.
+    /// Le fond d'un menu local, d'un compteur : translucide, comme le
+    /// biseau d'AppKit, il fonce la page autant que la carte (#EBEBEB sur
+    /// une carte blanche, #E0E0E0 sur la page #F2F2F2 ; #2E2E2E sur la
+    /// carte sombre, #202020 sur sa page).
     pub field: Hsla,
     pub field_hover: Hsla,
     /// La double flèche d'un menu local.
@@ -48,6 +51,13 @@ pub struct Native {
     /// La piste d'un interrupteur éteint, allumé dans une fenêtre inactive.
     pub switch_off: Hsla,
     pub switch_on_inactive: Hsla,
+    /// La ligne choisie d'une liste (`List`, style `.inset`) dont la fenêtre
+    /// n'a pas le clavier : #E0E0E0 / #373737 (le Mac dit #DCDCDC / #464646,
+    /// où le texte secondaire ne garde pas 4,5:1).
+    pub list_selected: Hsla,
+    /// Le filet entre deux lignes d'une liste : #E5E5E5 sur la carte
+    /// blanche, #383838 sur la sombre.
+    pub list_rule: Hsla,
 }
 
 fn hex(v: u32) -> Hsla {
@@ -55,8 +65,8 @@ fn hex(v: u32) -> Hsla {
 }
 
 const LIGHT_NATIVE: fn() -> Native = || Native {
-    field: hex(0xebebeb),
-    field_hover: hex(0xe1e1e1),
+    field: gpui::hsla(0.0, 0.0, 0.0, 20.0 / 255.0),
+    field_hover: gpui::hsla(0.0, 0.0, 0.0, 30.0 / 255.0),
     chevron: hex(0x242424),
     stepper_arrow: hex(0x767676),
     stepper_line: hex(0xcbcbcb),
@@ -67,11 +77,17 @@ const LIGHT_NATIVE: fn() -> Native = || Native {
     knob_shadow: gpui::hsla(0.0, 0.0, 0.0, 0.28),
     switch_off: hex(0xe3e3e3),
     switch_on_inactive: hex(0xdbdbdb),
+    list_selected: hex(0xe0e0e0),
+    list_rule: gpui::hsla(0.0, 0.0, 0.0, 26.0 / 255.0),
 };
 
+/// La ligne choisie d'une liste, en sombre : le #464646 du Mac laisserait
+/// le texte secondaire (`muted`) sous 4,5:1.
+const LIST_SELECTED_DARK: Rgb = Rgb(0x373737);
+
 const DARK_NATIVE: fn() -> Native = || Native {
-    field: hex(0x2e2e2e),
-    field_hover: hex(0x383838),
+    field: gpui::hsla(0.0, 0.0, 1.0, 18.0 / 227.0),
+    field_hover: gpui::hsla(0.0, 0.0, 1.0, 28.0 / 227.0),
     chevron: hex(0xdfdfdf),
     stepper_arrow: hex(0xa1a1a1),
     stepper_line: hex(0x4e4e4e),
@@ -82,6 +98,8 @@ const DARK_NATIVE: fn() -> Native = || Native {
     knob_shadow: gpui::hsla(0.0, 0.0, 0.0, 0.5),
     switch_off: hex(0x3a3a3a),
     switch_on_inactive: hex(0x3a3a3a),
+    list_selected: LIST_SELECTED_DARK.hsla(),
+    list_rule: gpui::hsla(0.0, 0.0, 1.0, 28.0 / 227.0),
 };
 
 /// Les couleurs natives de la palette des réglages (`settings::palette`).
@@ -145,7 +163,7 @@ pub fn focus_ring(p: &Palette, radius: f32) -> impl IntoElement {
 pub const POPUP_HEIGHT: f32 = 24.0;
 /// Ce qui s'ajoute au plus long des intitulés pour la largeur d'un menu « à
 /// sa taille » (`fixedSize`) : la marge, la double flèche et la sienne.
-pub const POPUP_CHROME: f32 = 45.0;
+pub const POPUP_CHROME: f32 = 47.5;
 
 /// La largeur d'un menu local à sa taille : son plus long intitulé, puis
 /// ses marges et sa double flèche.
@@ -186,6 +204,9 @@ pub fn popup(
         .h(px(POPUP_HEIGHT))
         .px_0()
         .rounded(px(7.0))
+        // Le fond au repos, tel quel : le bouton peindrait sinon sa couleur
+        // à 20 %, à peine visible (le survol, lui, garde `field_hover`).
+        .bg(n.field)
         .cursor_pointer()
         .child(
             div()
@@ -687,4 +708,19 @@ pub fn unavailable(
         .flex_none()
         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(why).build(window, cx))
         .child(control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{contrast, LIGHT};
+
+    #[test]
+    fn list_selection_keeps_the_text_readable() {
+        // En sombre, le texte secondaire d'une ligne choisie garde 4,5:1.
+        assert!(contrast(DARK.muted, LIST_SELECTED_DARK) >= 4.5);
+        assert!(contrast(DARK.ink, LIST_SELECTED_DARK) >= 4.5);
+        // En clair, la sélection reste celle de la palette, jamais plus foncée.
+        assert_eq!(LIGHT_NATIVE().list_selected, LIGHT.selected.hsla());
+    }
 }

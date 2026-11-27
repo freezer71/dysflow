@@ -254,8 +254,21 @@ pub enum Kind {
 /// (88 % au survol, `primary_pressed` à l'appui) ; un bouton secondaire
 /// sur `control`, un bouton plain transparent, puis `hover` au survol et
 /// `selected` à l'appui. Désactivé, à 45 % (`BUTTON_DISABLED_OPACITY`).
-pub fn button(id: impl Into<ElementId>, kind: Kind, enabled: bool, cx: &App) -> Button {
-    let p = theme::colors(cx);
+/// `p` : la palette de la surface (les réglages gardent le clair ou le
+/// sombre même en contraste, `settings::palette`).
+pub fn button(
+    id: impl Into<ElementId>,
+    kind: Kind,
+    enabled: bool,
+    p: &Palette,
+    cx: &App,
+) -> Button {
+    // Le fond au repos, posé tel quel : la variante le peindrait à 20 %.
+    let rest = match kind {
+        Kind::Primary => p.primary(),
+        Kind::Secondary => p.control(),
+        Kind::Plain => gpui::transparent_black(),
+    };
     let variant = match kind {
         Kind::Primary => ButtonCustomVariant::new(cx)
             .color(p.primary())
@@ -279,6 +292,7 @@ pub fn button(id: impl Into<ElementId>, kind: Kind, enabled: bool, cx: &App) -> 
         .h(px(32.0))
         .px(px(16.0))
         .rounded(px(RADIUS))
+        .bg(rest)
         .font_weight(if kind == Kind::Primary {
             FontWeight::SEMIBOLD
         } else {

@@ -22,7 +22,7 @@ use crate::theme::Palette;
 const DOT: f32 = 22.0;
 const SIZE_COLUMN: f32 = 80.0;
 const ACTIONS: f32 = 58.0;
-const BADGE: f32 = 28.0;
+pub(super) const BADGE: f32 = 28.0;
 const GAP: f32 = 14.0;
 /// Le cadre de survol déborde de 8 de chaque côté.
 const HOVER_OVERFLOW: f32 = 8.0;

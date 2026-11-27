@@ -33,6 +33,16 @@ use crate::theme::Palette;
 /// La taille d'une feuille du Mac, et ses marges.
 pub const SHEET_SIZE: (f32, f32) = (760.0, 680.0);
 const PAD: f32 = 28.0;
+/// Une ligne de liste du Mac (`List`, style `.inset`) : la sélection à 10
+/// du bord de la carte (la marge de la liste), le contenu à 6 de la
+/// sélection, et 4 de plus en haut et en bas que la marge de 6 de la ligne.
+const ROW_PAD_X: f32 = 6.0;
+const ROW_PAD_Y: f32 = 10.0;
+/// L'écart entre ce qui ouvre une ligne (logo, bouton « Écouter ») et son
+/// texte, où commence le filet.
+const ROW_GAP: f32 = 12.0;
+/// Le bouton « Écouter » d'une voix.
+const PLAY_WIDTH: f32 = 46.0;
 /// Au-delà, le texte de l'aperçu est coupé (`MAX_PREVIEW_CHARS`).
 const MAX_CHARS: usize = dysflow::reader::library::MAX_PREVIEW_CHARS;
 
@@ -502,7 +512,8 @@ impl SettingsPage {
             .child(
                 div()
                     .text_size(px(22.0))
-                    .line_height(px(27.0))
+                    // La hauteur de ligne de SwiftUI à 22 pt.
+                    .line_height(px(26.0))
                     .font_weight(FontWeight::EXTRA_BOLD)
                     .text_color(p.ink())
                     .child(title),
@@ -514,6 +525,19 @@ impl SettingsPage {
                     .text_color(p.muted())
                     .child(subtitle),
             )
+    }
+
+    /// Le filet sous une ligne, du début de son texte (après `lead`) à la
+    /// fin de son contenu, comme les séparateurs d'une `List` du Mac : posé
+    /// sur le bas de la ligne, il n'en change pas la hauteur.
+    fn row_rule(lead: f32, p: &Palette) -> impl IntoElement {
+        div()
+            .absolute()
+            .bottom_0()
+            .left(px(ROW_PAD_X + lead + ROW_GAP))
+            .right(px(ROW_PAD_X))
+            .h(px(1.0))
+            .bg(controls::native(p).list_rule)
     }
 
     fn search_field(
@@ -651,7 +675,7 @@ impl SettingsPage {
         use_tooltip: Option<&'static str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let use_button = kit::button("settings-sheet-use", kit::Kind::Primary, use_enabled, cx)
+        let use_button = kit::button("settings-sheet-use", kit::Kind::Primary, use_enabled, p, cx)
             .label(tr!("Use", "Utiliser"))
             .on_click(cx.listener(|page, _, _, cx| {
                 if page.sheet_open() == Some(SheetKind::Voices) {
@@ -676,7 +700,7 @@ impl SettingsPage {
                     .child(chosen),
             )
             .child(
-                kit::button("settings-sheet-cancel", kit::Kind::Secondary, true, cx)
+                kit::button("settings-sheet-cancel", kit::Kind::Secondary, true, p, cx)
                     .font_weight(controls::MEDIUM)
                     .label(tr!("Cancel", "Annuler"))
                     .on_click(cx.listener(|page, _, _, cx| page.close_sheet(cx))),
@@ -774,6 +798,10 @@ impl SettingsPage {
                 let key = key_of(v);
                 let is_playing = playing.as_ref() == Some(&key);
                 let is_selected = selected.as_ref() == Some(&key);
+                // Le Mac ne tire pas de filet contre la ligne choisie.
+                let rule = shown
+                    .get(i + 1)
+                    .is_some_and(|next| !is_selected && selected.as_ref() != Some(&key_of(next)));
                 let play_key = key.clone();
                 let pick = key.clone();
                 let detail = [
@@ -787,16 +815,20 @@ impl SettingsPage {
                 .join(" · ");
                 div()
                     .id(("settings-voice-row", i))
+                    .relative()
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
-                    .py(px(6.0))
-                    .px(px(10.0))
+                    .gap(px(ROW_GAP))
+                    .py(px(ROW_PAD_Y))
+                    .px(px(ROW_PAD_X))
                     .rounded(px(6.0))
                     .role(Role::ListItem)
                     .aria_label(v.label.clone())
                     .aria_selected(is_selected)
-                    .when(is_selected, |this| this.bg(p.selected()))
+                    .when(is_selected, |this| {
+                        this.bg(controls::native(p).list_selected)
+                    })
+                    .when(rule, |this| this.child(Self::row_rule(PLAY_WIDTH, p)))
                     .on_click(cx.listener(move |page, _, _, cx| {
                         if let Some(sheet) = page.voice_sheet_mut() {
                             sheet.selected = Some(pick.clone());
@@ -804,31 +836,37 @@ impl SettingsPage {
                         cx.notify();
                     }))
                     .child(
-                        kit::button(("settings-voice-play", i), kit::Kind::Secondary, true, cx)
-                            .font_weight(controls::MEDIUM)
-                            .w(px(46.0))
-                            .px_0()
-                            .icon(
-                                Icon::new(if is_playing {
-                                    IconName::Square
-                                } else {
-                                    IconName::Play
-                                })
-                                .with_size(px(11.0)),
-                            )
-                            .accessibility_label(if is_playing {
-                                tr!(en = "Stop {}", fr = "Arrêter {}", v.label)
+                        kit::button(
+                            ("settings-voice-play", i),
+                            kit::Kind::Secondary,
+                            true,
+                            p,
+                            cx,
+                        )
+                        .font_weight(controls::MEDIUM)
+                        .w(px(PLAY_WIDTH))
+                        .px_0()
+                        .icon(
+                            Icon::new(if is_playing {
+                                IconName::Square
                             } else {
-                                tr!(en = "Listen to {}", fr = "Écouter {}", v.label)
+                                IconName::Play
                             })
-                            .tooltip(if is_playing {
-                                tr!("Stop", "Arrêter")
-                            } else {
-                                tr!("Listen", "Écouter")
-                            })
-                            .on_click(cx.listener(move |page, _, _, cx| {
-                                page.toggle_voice_preview(play_key.clone(), cx)
-                            })),
+                            .with_size(px(11.0)),
+                        )
+                        .accessibility_label(if is_playing {
+                            tr!(en = "Stop {}", fr = "Arrêter {}", v.label)
+                        } else {
+                            tr!(en = "Listen to {}", fr = "Écouter {}", v.label)
+                        })
+                        .tooltip(if is_playing {
+                            tr!("Stop", "Arrêter")
+                        } else {
+                            tr!("Listen", "Écouter")
+                        })
+                        .on_click(cx.listener(move |page, _, _, cx| {
+                            page.toggle_voice_preview(play_key.clone(), cx)
+                        })),
                     )
                     .child(
                         div()
@@ -1113,6 +1151,10 @@ impl SettingsPage {
             .map(|(i, m)| {
                 let state = models::row_state(m, download.as_ref());
                 let is_selected = selected.as_ref() == Some(&m.id);
+                // Le Mac ne tire pas de filet contre la ligne choisie.
+                let rule = shown
+                    .get(i + 1)
+                    .is_some_and(|next| !is_selected && selected.as_ref() != Some(&next.id));
                 let pick = m.id.clone();
                 let detail = [m.languages_label.as_str(), m.precision.as_str()]
                     .into_iter()
@@ -1132,8 +1174,10 @@ impl SettingsPage {
                             ("settings-sheet-download", i),
                             kit::Kind::Secondary,
                             !busy,
+                            p,
                             cx,
                         )
+                        .font_weight(controls::MEDIUM)
                         .label(tr!("Download", "Télécharger"))
                         .on_click(cx.listener(move |page, _, _, cx| page.install(&id, cx)));
                         if busy {
@@ -1150,21 +1194,31 @@ impl SettingsPage {
                             button.into_any_element()
                         }
                     }
-                    RowState::Downloading => {
-                        kit::button(("settings-sheet-cancel-dl", i), kit::Kind::Plain, true, cx)
-                            .label(tr!("Cancel", "Annuler"))
-                            .on_click(cx.listener(|page, _, _, cx| page.cancel_download(cx)))
-                            .into_any_element()
-                    }
-                    RowState::Failed => {
-                        kit::button(("settings-sheet-retry", i), kit::Kind::Secondary, true, cx)
-                            .font_weight(controls::MEDIUM)
-                            .label(tr!("Retry", "Réessayer"))
-                            .on_click(cx.listener(move |page, _, _, cx| page.install(&id, cx)))
-                            .into_any_element()
-                    }
+                    RowState::Downloading => kit::button(
+                        ("settings-sheet-cancel-dl", i),
+                        kit::Kind::Plain,
+                        true,
+                        p,
+                        cx,
+                    )
+                    .font_weight(controls::MEDIUM)
+                    .label(tr!("Cancel", "Annuler"))
+                    .on_click(cx.listener(|page, _, _, cx| page.cancel_download(cx)))
+                    .into_any_element(),
+                    RowState::Failed => kit::button(
+                        ("settings-sheet-retry", i),
+                        kit::Kind::Secondary,
+                        true,
+                        p,
+                        cx,
+                    )
+                    .font_weight(controls::MEDIUM)
+                    .label(tr!("Retry", "Réessayer"))
+                    .on_click(cx.listener(move |page, _, _, cx| page.install(&id, cx)))
+                    .into_any_element(),
                     RowState::Installed | RowState::Used => {
-                        kit::button(("settings-sheet-delete", i), kit::Kind::Plain, true, cx)
+                        kit::button(("settings-sheet-delete", i), kit::Kind::Plain, true, p, cx)
+                            .font_weight(controls::MEDIUM)
                             .label(tr!("Delete…", "Supprimer…"))
                             .on_click(cx.listener(move |page, _, _, cx| {
                                 page.ask_removal(model.clone(), cx)
@@ -1174,16 +1228,20 @@ impl SettingsPage {
                 };
                 div()
                     .id(("settings-model-sheet-row", i))
+                    .relative()
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
-                    .py(px(6.0))
-                    .px(px(10.0))
+                    .gap(px(ROW_GAP))
+                    .py(px(ROW_PAD_Y))
+                    .px(px(ROW_PAD_X))
                     .rounded(px(6.0))
                     .role(Role::ListItem)
                     .aria_label(m.name.clone())
                     .aria_selected(is_selected)
-                    .when(is_selected, |this| this.bg(p.selected()))
+                    .when(is_selected, |this| {
+                        this.bg(controls::native(p).list_selected)
+                    })
+                    .when(rule, |this| this.child(Self::row_rule(models::BADGE, p)))
                     .on_click(cx.listener(move |page, _, _, cx| {
                         if let Some(Sheet::Models(sheet)) = page.sheet.as_mut() {
                             sheet.selected = Some(pick.clone());
@@ -1217,6 +1275,7 @@ impl SettingsPage {
                                                 .items_center()
                                                 .gap(px(3.0))
                                                 .text_size(px(12.0))
+                                                .line_height(px(16.0))
                                                 .font_weight(controls::MEDIUM)
                                                 .child(
                                                     Icon::new(IconName::Check).with_size(px(11.0)),
@@ -1294,7 +1353,7 @@ impl SettingsPage {
             .child(Self::search_field(
                 p,
                 &search,
-                160.0,
+                150.0,
                 tr!("Search for a model", "Rechercher un modèle"),
             ))
             .child(self.filter(

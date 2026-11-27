@@ -103,7 +103,9 @@ struct ModelLibrarySheet: View {
                 .focused($focus, equals: .search)
                 // Retour : la recherche est faite, le clavier passe à la liste.
                 .onSubmit { focus = .list }
-                .frame(minWidth: 160)
+                // 150 au plus : les libellés et les menus, à leur taille, tiennent
+                // alors dans les 704 pt de la feuille.
+                .frame(minWidth: 150)
                 .accessibilityLabel("Search for a model by name")
                 .accessibilityIdentifier("modeles-recherche")
             filter(String(localized: "Developer"), identifier: "modeles-editeur",
@@ -121,6 +123,9 @@ struct ModelLibrarySheet: View {
             Text(title)
                 .font(Typo.caption)
                 .foregroundStyle(Palette.muted)
+                // Le libellé entier, sur une ligne : sinon le champ de
+                // recherche le comprime (« La / ng / ue »).
+                .fixedSize()
                 .accessibilityHidden(true)
             PopUpPicker(label: title, identifier: identifier, options: options, selection: selection)
                 .fixedSize()

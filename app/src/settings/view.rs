@@ -466,7 +466,7 @@ impl SettingsPage {
                 window,
                 cx,
             );
-            let listen = kit::button("settings-listen", kit::Kind::Secondary, true, cx)
+            let listen = kit::button("settings-listen", kit::Kind::Secondary, true, p, cx)
                 .font_weight(controls::MEDIUM)
                 .gap(px(5.0))
                 .child(Icon::new(IconName::Play).with_size(px(10.0)))
@@ -509,7 +509,7 @@ impl SettingsPage {
                             .child(line),
                     )
                     .child(
-                        kit::button("settings-stop", kit::Kind::Plain, previewing, cx)
+                        kit::button("settings-stop", kit::Kind::Plain, previewing, p, cx)
                             .label(tr!("Stop", "Arrêter"))
                             .accessibility_label(tr!("Stop listening", "Arrêter l'écoute"))
                             .on_click(cx.listener(|page, _, _, cx| page.stop_listening(cx))),
@@ -538,7 +538,7 @@ impl SettingsPage {
                     "All installed voices, to try on your text before choosing",
                     "Toutes les voix installées, à écouter sur votre texte avant de choisir"
                 )),
-                kit::button("settings-browse-voices", kit::Kind::Secondary, true, cx)
+                kit::button("settings-browse-voices", kit::Kind::Secondary, true, p, cx)
                     .font_weight(controls::MEDIUM)
                     .label(tr!("Browse voices…", "Parcourir les voix…"))
                     .on_click(cx.listener(|page, _, window, cx| {
@@ -822,7 +822,7 @@ impl SettingsPage {
                     "All dictation models, to search, download and choose",
                     "Tous les modèles de dictée, à chercher, télécharger et choisir"
                 )),
-                kit::button("settings-browse-models", kit::Kind::Secondary, true, cx).font_weight(controls::MEDIUM)
+                kit::button("settings-browse-models", kit::Kind::Secondary, true, p, cx).font_weight(controls::MEDIUM)
                     .label(tr!("Browse models…", "Parcourir les modèles…"))
                     .on_click(cx.listener(|page, _, window, cx| page.open_sheet(sheets::SheetKind::Models, window, cx))),
             ))
@@ -946,7 +946,7 @@ impl SettingsPage {
         detail: &'static str,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let button = kit::button(id, kit::Kind::Primary, false, cx)
+        let button = kit::button(id, kit::Kind::Primary, false, p, cx)
             .label(tr!("Allow…", "Autoriser…"))
             .accessibility_label(tr!(en = "Allow: {}", fr = "Autoriser : {}", title));
         setting_row(
@@ -1040,7 +1040,7 @@ impl SettingsPage {
                 )),
             )
             .child(
-                kit::button("settings-replace-config", kit::Kind::Secondary, true, cx).font_weight(controls::MEDIUM)
+                kit::button("settings-replace-config", kit::Kind::Secondary, true, p, cx).font_weight(controls::MEDIUM)
                     .label(tr!("Replace config.toml with the current settings…", "Remplacer config.toml par les réglages actuels…"))
                     .on_click(cx.listener(|page, _, _, cx| {
                         page.replacing = true;
@@ -1104,7 +1104,7 @@ impl SettingsPage {
                             .gap(px(8.0))
                             .pt(px(6.0))
                             .child(
-                                kit::button((id, 0usize), kit::Kind::Secondary, true, cx)
+                                kit::button((id, 0usize), kit::Kind::Secondary, true, p, cx)
                                     .font_weight(controls::MEDIUM)
                                     .flex_1()
                                     .label(tr!("Cancel", "Annuler"))
@@ -1113,7 +1113,7 @@ impl SettingsPage {
                                     ),
                             )
                             .child(
-                                kit::button((id, 1usize), kit::Kind::Primary, true, cx)
+                                kit::button((id, 1usize), kit::Kind::Primary, true, p, cx)
                                     .flex_1()
                                     .label(action)
                                     .on_click(
@@ -1216,7 +1216,7 @@ impl SettingsPage {
                 }))
                 .child(div().flex_1().min_w(px(0.0)).line_clamp(2).child(text))
                 .children(retry.map(|id| {
-                    kit::button("settings-retry-voice", kit::Kind::Secondary, true, cx)
+                    kit::button("settings-retry-voice", kit::Kind::Secondary, true, p, cx)
                         .font_weight(controls::MEDIUM)
                         .label(tr!("Retry", "Réessayer"))
                         .accessibility_label(tr!(
