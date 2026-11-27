@@ -219,7 +219,6 @@ impl MainWindow {
                     this.reading.update(cx, |r, cx| r.follow(cx));
                     this.focus.focus(window, cx);
                 }
-                SearchEvent::Moved => this.reading.update(cx, |r, cx| r.follow(cx)),
                 SearchEvent::Cancel => this.close_search(window, cx),
             }
         });

@@ -96,7 +96,7 @@ fn selector(name: String) -> &'static str {
 }
 
 fn of(position: usize, count: usize) -> String {
-    dysflow::tr!(en = "{} of {}", fr = "{} sur {}", position, count)
+    format!("{position} / {count}")
 }
 
 const TEXT: &str = "Un deux trois. Quatre cinq. Deux six. Sept deux. Huit neuf.";
@@ -399,20 +399,21 @@ fn a_resting_reader_forgets_the_answer(cx: &mut TestAppContext) {
     assert_eq!(result(&main, cx), Some(of(position, 3)));
 }
 
+/// N avance au résultat suivant (sans chevron, comme sur le Mac) : la vue,
+/// figée ailleurs, le suit.
 #[gpui::test]
-fn chevrons_advance_and_the_reading_follows(cx: &mut TestAppContext) {
+fn next_result_advances_and_the_reading_follows(cx: &mut TestAppContext) {
     let session = session();
     open_text(&session, TEXT);
     let (main, cx) = window(cx, &session);
     search_for(cx, "deux");
     wait_for(&session, "la recherche", |s| s.search.is_some());
     tick(cx);
-    // La vue figée ailleurs (↓), puis le chevron suivant : la vue suit.
+    // La vue figée ailleurs (↓), puis N : la vue suit.
     cx.simulate_keystrokes("down");
     tick(cx);
-    let next = cx.debug_bounds("search-next").expect("le chevron suivant");
-    cx.simulate_click(next.center(), Modifiers::none());
-    wait_for(&session, "chevron : le résultat 2", |s| {
+    cx.simulate_keystrokes("shift-n");
+    wait_for(&session, "N : le résultat 2", |s| {
         s.search.as_ref().is_some_and(|q| q.position == 2)
     });
     tick(cx);

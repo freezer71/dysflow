@@ -879,7 +879,7 @@ fn narrow_header_keeps_every_button_inside(cx: &mut TestAppContext) {
     tick(cx);
     assert!(main.read_with(cx, |m, _| m.search_visible()));
     assert!(
-        cx.debug_bounds("search-close").is_some(),
+        cx.debug_bounds("search-result").is_some(),
         "la recherche est affichée"
     );
     every_header_button_inside(cx, inside);

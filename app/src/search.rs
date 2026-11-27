@@ -1,5 +1,7 @@
-//! La recherche, dans l'en-tête : un champ de gpui-component, le rang du
-//! résultat (« 1 sur 3 », « Aucun résultat »), précédent, suivant et fermer.
+//! La recherche, dans l'en-tête : un champ de gpui-component et le rang du
+//! résultat (« 1 / 3 », « Aucun résultat »), comme sur le Mac
+//! (`ReaderView.swift:129-148`) : ni chevrons ni croix, N et P avancent,
+//! Échap ferme.
 //!
 //! Comme l'app Mac, la recherche part à Entrée, pas à chaque lettre : la
 //! lecture ne saute pas d'un mot à l'autre pendant qu'on tape. Entrée sur la
@@ -17,30 +19,24 @@ use dysflow::reader::command::Command;
 use dysflow::reader::handle::Request;
 use dysflow::reader::view::{SearchState, Snapshot};
 use gpui::{
-    div, prelude::*, px, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    IntoElement, Window,
+    div, prelude::*, px, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    Window,
 };
 use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState};
-use gpui_component::{Icon, Sizable};
-use gpui_kit_assets::IconName;
 
-use crate::kit::{self, BarButton};
+use crate::kit;
 use crate::session::Session;
 use crate::theme;
 
 /// Le champ, comme celui du Mac.
 const FIELD_WIDTH: f32 = 200.0;
 const FIELD_HEIGHT: f32 = 30.0;
-/// Les chevrons et la croix.
-const SMALL: f32 = 28.0;
 
 /// Ce que la barre demande à la fenêtre.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchEvent {
     /// La requête est partie : le focus retourne à la lecture.
     Submitted,
-    /// Un chevron : la lecture suit le résultat, le focus ne bouge pas.
-    Moved,
     /// Échap dans le champ : la recherche s'annule, la barre se ferme.
     Cancel,
 }
@@ -56,7 +52,7 @@ struct Sent {
     answered: bool,
 }
 
-/// Le rang à afficher : « 1 sur 3 » quand la recherche publiée est celle
+/// Le rang à afficher : « 1 / 3 » quand la recherche publiée est celle
 /// qu'on a envoyée (ou qu'aucune n'est en attente), « Aucun résultat » quand
 /// le lecteur a répondu sans en publier, rien sinon.
 pub fn result_label(
@@ -73,7 +69,7 @@ pub fn result_label(
 }
 
 fn of(s: &SearchState) -> String {
-    dysflow::tr!(en = "{} of {}", fr = "{} sur {}", s.position, s.count)
+    format!("{} / {}", s.position, s.count)
 }
 
 pub struct SearchBar {
@@ -129,7 +125,7 @@ impl SearchBar {
         self.input.read(cx).value().to_string()
     }
 
-    /// Le rang affiché : « 1 sur 3 », « Aucun résultat », ou rien.
+    /// Le rang affiché : « 1 / 3 », « Aucun résultat », ou rien.
     pub fn result(&self) -> Option<String> {
         self.result.clone()
     }
@@ -181,7 +177,7 @@ impl SearchBar {
         cx.emit(SearchEvent::Submitted);
     }
 
-    /// Échap ou le bouton « fermer » : la recherche s'annule ; la barre
+    /// Échap : la recherche s'annule ; la barre
     /// rouverte repartira vide.
     pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.session.send(Request::Command(Command::SearchCancel));
@@ -190,12 +186,6 @@ impl SearchBar {
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.refresh(cx);
-    }
-
-    fn advance(&mut self, delta: isize, cx: &mut Context<Self>) {
-        self.session
-            .send(Request::Command(Command::SearchAdvance(delta)));
-        cx.emit(SearchEvent::Moved);
     }
 
     /// Le nouvel instantané publié ; ne redessine que si le rang change.
@@ -237,59 +227,14 @@ impl SearchBar {
             cx.notify();
         }
     }
-
-    fn nav_button(
-        &self,
-        id: &'static str,
-        icon: IconName,
-        label: &'static str,
-        keys: &'static str,
-        delta: isize,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        div().debug_selector(|| id.to_string()).child(
-            small_button(id, cx)
-                .icon(icon)
-                .accessibility_label(label)
-                .tooltip(format!("{label} ({keys})"))
-                .enabled(self.search.is_some())
-                .on_click(cx.listener(move |this, _, _, cx| this.advance(delta, cx))),
-        )
-    }
-}
-
-/// Les chevrons et la croix : des boutons de barre de 28, le glyphe de 16
-/// au milieu.
-fn small_button(id: &'static str, cx: &App) -> gpui_component::button::Button {
-    kit::bar_button(id, false, cx)
-        .size(px(SMALL))
-        .min_w(px(SMALL))
-        .px(px((SMALL - kit::GLYPH) / 2.0))
 }
 
 impl Render for SearchBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::colors(cx);
-        let missing = self.search.is_none() && self.result.is_some();
         let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
-        let previous = self.nav_button(
-            "search-previous",
-            IconName::ChevronUp,
-            dysflow::tr!("Previous match", "Résultat précédent"),
-            "⇧P, ⇧↩",
-            -1,
-            cx,
-        );
-        let next = self.nav_button(
-            "search-next",
-            IconName::ChevronDown,
-            dysflow::tr!("Next match", "Résultat suivant"),
-            "⇧N, ↩",
-            1,
-            cx,
-        );
         // Une rangée de l'en-tête (`ReaderView.swift:129-148`) : le champ
-        // plein, le rang, ↑ ↓ et ×.
+        // plein, puis le rang.
         div()
             .id("search-bar")
             .flex()
@@ -346,36 +291,10 @@ impl Render for SearchBar {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .font_weight(FontWeight::MEDIUM)
                     .font_features(kit::tabular())
                     .whitespace_nowrap()
-                    .text_color(if missing { p.error() } else { p.chrome() })
-                    .when(missing, |this| {
-                        this.child(
-                            Icon::new(IconName::CircleAlert)
-                                .with_size(px(14.0))
-                                .text_color(p.error()),
-                        )
-                    })
+                    .text_color(p.chrome())
                     .children(self.result.clone()),
-            )
-            .child(previous)
-            .child(next)
-            .child(
-                div().debug_selector(|| "search-close".to_string()).child(
-                    small_button("search-close", cx)
-                        .icon(IconName::Close)
-                        .accessibility_label(dysflow::tr!(
-                            "Close the search",
-                            "Fermer la recherche"
-                        ))
-                        .tooltip(format!(
-                            "{} ({})",
-                            dysflow::tr!("Close the search", "Fermer la recherche"),
-                            dysflow::tr!("Esc", "Échap")
-                        ))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(SearchEvent::Cancel))),
-                ),
             )
     }
 }
@@ -395,7 +314,7 @@ mod tests {
     #[test]
     fn the_result_follows_what_was_sent() {
         let deux = state("deux", 1, 3);
-        let of = |p, c| dysflow::tr!(en = "{} of {}", fr = "{} sur {}", p, c);
+        let of = |p, c| format!("{p} / {c}");
         assert_eq!(result_label(Some(&deux), None, false), Some(of(1, 3)));
         assert_eq!(
             result_label(Some(&deux), Some("deux"), true),
