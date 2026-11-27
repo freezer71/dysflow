@@ -30,6 +30,9 @@ final class FeltCapturesTests: XCTestCase {
     /// Le mot où la lecture est en pause dans `lecture-en-cours` : le 12e
     /// (indice global 11), comme côté GPUI.
     static let pausedWord: UInt32 = 11
+    /// La recherche de la scène `recherche` : trois phrases du texte la
+    /// contiennent (le titre, « pause », « espace ») ; le rang dit « 1 / 3 ».
+    static let searchQuery = "pa"
 
     private var output: URL!
     private var controllers: [PanelController] = []
@@ -95,10 +98,59 @@ final class FeltCapturesTests: XCTestCase {
         }
     }
 
+    /// Les surfaces du lecteur, sur le texte de démonstration : le sommaire
+    /// ouvert, la recherche validée (« 1 / 3 »), l'aide des raccourcis, et
+    /// l'éditeur. L'éditeur ne s'ouvre que dans le lecteur
+    /// (`beginEditing`) : le contrôleur passe en mode lecteur, sa fenêtre
+    /// reste invisible (l'hôte des tests, `Headless`), et la vue capturée
+    /// est toujours celle de `ReaderCapture`.
+    func testReaderSurfaceScenes() throws {
+        let text = try Self.demoText()
+        for variant in Variant.allCases {
+            let contents = try readerController(text: text)
+            contents.sidebarVisible = true
+            try capture(ReaderCapture(controller: contents, theme: variant.theme), size: Self.readerSize,
+                        appearance: variant.appearance, name: "sommaire-\(variant.rawValue)")
+
+            let search = try readerController(text: text)
+            search.searchActive = true
+            search.model.send(.search(query: Self.searchQuery))
+            XCTAssertTrue(waitUntil { search.model.refresh(); return search.model.snapshot.search?.count == 3 },
+                          "« \(Self.searchQuery) » : \(String(describing: search.model.snapshot.search))")
+            try capture(ReaderCapture(controller: search, theme: variant.theme),
+                        size: Self.readerSize, appearance: variant.appearance,
+                        name: "recherche-\(variant.rawValue)")
+
+            let help = try readerController(text: text)
+            help.helpVisible = true
+            try capture(ReaderCapture(controller: help, theme: variant.theme), size: Self.readerSize,
+                        appearance: variant.appearance, name: "aide-\(variant.rawValue)")
+
+            let editor = try readerController(text: text)
+            editor.apply(.choose(.reader))
+            editor.beginEditing()
+            XCTAssertTrue(editor.editing, "l'éditeur ne s'ouvre pas")
+            try capture(ReaderCapture(controller: editor, theme: variant.theme), size: Self.readerSize,
+                        appearance: variant.appearance, name: "edition-\(variant.rawValue)")
+        }
+    }
+
+    /// La feuille « Bibliothèque des voix », à sa taille, sur les voix de la
+    /// doublure (`CaptureReader.voiceLibrary`) ; les voix de macOS
+    /// installées sur ce Mac (genre, qualité) remplacées par aucune.
+    func testVoiceLibrarySheetScenes() throws {
+        let size = CGSize(width: VoiceLibrarySheet.width, height: VoiceLibrarySheet.height)
+        for variant in Variant.allCases {
+            let model = ReaderModel(reader: CaptureReader.make())
+            let sheet = VoiceLibrarySheet(model: model, sampleText: previewSampleText(language: "fr"), speed: 1,
+                                          macVoices: { [] }, onUse: { _ in })
+            try capture(sheet, size: size, appearance: variant.appearance,
+                        name: "reglages-bibliotheque-voix-\(variant.rawValue)", settle: 1.0)
+        }
+    }
+
     /// La feuille « Bibliothèque des modèles » (Dictée), à sa taille, sur les
-    /// modèles de la doublure ; la dictée de macOS choisie. La bibliothèque
-    /// des voix n'a pas de scène : elle liste les voix installées sur ce Mac
-    /// (`VoiceSection.installedMacVoices`), qui changent d'un Mac à l'autre.
+    /// modèles de la doublure ; la dictée de macOS choisie.
     func testLibrarySheetScenes() throws {
         let size = CGSize(width: ModelLibrarySheet.width, height: ModelLibrarySheet.height)
         for variant in Variant.allCases {
@@ -273,6 +325,7 @@ private struct ReaderCapture: View {
                     .overlay(RoundedRectangle(cornerRadius: 20)
                         .strokeBorder(Color(nsColor: theme.border), lineWidth: 1))
             )
+            .overlay { if controller.helpVisible { HelpOverlay(theme: theme) } }
             .ignoresSafeArea()
     }
 }
@@ -297,6 +350,23 @@ final class CaptureReader: DysflowReader, @unchecked Sendable {
          parakeet,
          VoiceModel.sample(id: "whisper_tiny_4bit", name: "Whisper tiny", bytes: 40_000_000, kind: "dictation",
                            installed: false)]
+    }
+
+    /// Les voix de la bibliothèque, celles du banc GPUI (`library()` dans
+    /// `app/tests/captures.rs`) : ni les modèles, ni les voix de ce Mac.
+    override func voiceLibrary(systemLocale: String) -> [LibraryVoice] {
+        func voice(_ model: String, _ label: String, _ id: String, _ accent: String, _ gender: String,
+                   recommended: Bool = false, active: Bool = false) -> LibraryVoice {
+            LibraryVoice(modelId: model == "macOS" ? "system" : "kokoro_82m_mlx", modelLabel: model,
+                         voiceId: id, label: label, language: "fr", accent: accent, gender: gender, locale: "",
+                         recommended: recommended, modelActive: model == "Kokoro", active: active)
+        }
+        return [voice("Kokoro", "ff_siwis", "ff_siwis", "française", "femme", recommended: true, active: true),
+                voice("Kokoro", "af_heart", "af_heart", "américaine", "femme"),
+                voice("Kokoro", "am_fenrir", "am_fenrir", "américaine", "homme"),
+                voice("Kokoro", "bf_emma", "bf_emma", "britannique", "femme"),
+                voice("macOS", "Voix par défaut de macOS", "", "française", ""),
+                voice("macOS", "Thomas", "Thomas", "française", "")]
     }
 
     override func modelsDiskUsage() -> UInt64 { 982_264_783 }

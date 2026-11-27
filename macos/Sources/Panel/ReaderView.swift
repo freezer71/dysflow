@@ -136,8 +136,13 @@ struct ReaderHeader: View {
                         model.send(.search(query: query))
                         searchFocused = false
                     }
-                    // Le champ n'accepte le focus qu'une fois posé dans la fenêtre.
-                    .onAppear { DispatchQueue.main.async { searchFocused = true } }
+                    .onAppear {
+                        // Une recherche déjà faite (rouverte, ou posée par les
+                        // captures) : le champ la montre.
+                        if query.isEmpty, let search = model.snapshot.search { query = search.query }
+                        // Le champ n'accepte le focus qu'une fois posé dans la fenêtre.
+                        DispatchQueue.main.async { searchFocused = true }
+                    }
                     // « / » de nouveau, champ déjà ouvert : le focus y revient.
                     .onChange(of: controller.openSearchRequests) { searchFocused = true }
             }

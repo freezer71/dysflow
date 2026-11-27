@@ -20,11 +20,15 @@ struct VoiceLibrarySheet: View {
     static let width: CGFloat = 760
     static let height: CGFloat = 680
 
+    /// `macVoices` : les voix de macOS installées (genre, qualité) ; les
+    /// captures y passent une doublure, l'app la valeur par défaut.
     init(model: ReaderModel, sampleText: String, speed: Float,
+         macVoices: @escaping () -> [VoiceSection.MacVoice] = VoiceSection.installedMacVoices,
          onUse: @escaping (VoiceLibraryEntry) async throws -> Void) {
         self.model = model
         self.onUse = onUse
-        _library = State(initialValue: VoiceLibraryStore(backend: model, sampleText: sampleText, speed: speed))
+        _library = State(initialValue: VoiceLibraryStore(backend: model, sampleText: sampleText, speed: speed,
+                                                         macVoices: macVoices))
     }
 
     var body: some View {

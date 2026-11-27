@@ -48,7 +48,8 @@ mod banc {
     use dysflow_app::settings::{Catalog, Section, SettingsPage, SettingsWindow};
     use dysflow_app::window::MainWindow;
     use gpui::{
-        px, size, AnyWindowHandle, AppContext, Entity, HeadlessAppContext, Pixels, Size, Styled,
+        px, size, AnyWindowHandle, AppContext, Entity, HeadlessAppContext, Keystroke, Pixels, Size,
+        Styled,
     };
 
     /// Le dossier de sortie, donné par le script.
@@ -63,6 +64,10 @@ mod banc {
     const SHEET: (f32, f32) = dysflow_app::settings::sheets::SHEET_SIZE;
     /// Le 12e mot du texte (indice global 11) : la pause de `lecture-en-cours`.
     const PAUSED_WORD: usize = 11;
+    /// La recherche de `recherche` : trois phrases la contiennent (« 1 / 3 »),
+    /// comme côté Mac (`FeltCapturesTests.searchQuery`).
+    /// Elle s'écrit lettre à lettre, entre « / » et Entrée.
+    const SEARCH_KEYS: [&str; 4] = ["/", "p", "a", "enter"];
 
     #[derive(Clone, Copy)]
     enum Variant {
@@ -100,16 +105,31 @@ mod banc {
         Repos,
         EnCours,
         Vide,
+        /// Le sommaire ouvert (t).
+        Sommaire,
+        /// La recherche validée (/, la requête, Entrée) : « 1 / 3 ».
+        Recherche,
+        /// L'aide des raccourcis (?).
+        Aide,
+        /// L'éditeur ouvert sur le texte (e).
+        Edition,
         /// La fenêtre des réglages seule, sur une section.
         Reglages(Section),
-        /// Une feuille des réglages seule (pas de scène en face côté Mac :
-        /// elle se compare à la spécification).
+        /// Une feuille des réglages seule.
         Feuille(SheetKind),
     }
 
     impl Scene {
         fn all() -> Vec<Scene> {
-            let mut all = vec![Scene::Repos, Scene::EnCours, Scene::Vide];
+            let mut all = vec![
+                Scene::Repos,
+                Scene::EnCours,
+                Scene::Vide,
+                Scene::Sommaire,
+                Scene::Recherche,
+                Scene::Aide,
+                Scene::Edition,
+            ];
             all.extend(Section::ALL.into_iter().map(Scene::Reglages));
             all.push(Scene::Feuille(SheetKind::Voices));
             all.push(Scene::Feuille(SheetKind::Models));
@@ -121,6 +141,10 @@ mod banc {
                 Scene::Repos => "lecture-repos".into(),
                 Scene::EnCours => "lecture-en-cours".into(),
                 Scene::Vide => "vide".into(),
+                Scene::Sommaire => "sommaire".into(),
+                Scene::Recherche => "recherche".into(),
+                Scene::Aide => "aide".into(),
+                Scene::Edition => "edition".into(),
                 Scene::Reglages(section) => format!("reglages-{}", section.id()),
                 Scene::Feuille(SheetKind::Voices) => "reglages-bibliotheque-voix".into(),
                 Scene::Feuille(SheetKind::Models) => "reglages-bibliotheque-modeles".into(),
@@ -137,7 +161,26 @@ mod banc {
         }
 
         fn has_text(self) -> bool {
-            matches!(self, Scene::Repos | Scene::EnCours)
+            matches!(
+                self,
+                Scene::Repos
+                    | Scene::EnCours
+                    | Scene::Sommaire
+                    | Scene::Recherche
+                    | Scene::Aide
+                    | Scene::Edition
+            )
+        }
+
+        /// Les touches qui ouvrent la surface de la scène, une à une.
+        fn keys(self) -> &'static [&'static str] {
+            match self {
+                Scene::Sommaire => &["t"],
+                Scene::Recherche => &SEARCH_KEYS,
+                Scene::Aide => &["shift-/->?"],
+                Scene::Edition => &["e"],
+                _ => &[],
+            }
         }
     }
 
@@ -389,6 +432,18 @@ mod banc {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("la fenêtre principale"))?;
         settle(&mut cx, handle)?;
+        for &key in scene.keys() {
+            let stroke = Keystroke::parse(key)?;
+            cx.update_window(handle, |_, window, cx| {
+                window.dispatch_keystroke(stroke, cx);
+            })?;
+            settle(&mut cx, handle)?;
+        }
+        if let Scene::Recherche = scene {
+            wait_for(&session, "les trois résultats", |s| {
+                s.search.as_ref().is_some_and(|r| r.count == 3)
+            })?;
+        }
 
         // L'état final : rien ne glisse en pause, mais la vue suit le lecteur à
         // chaque tour de sa boucle.

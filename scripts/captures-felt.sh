@@ -15,11 +15,13 @@
 #   mac.log, gpui.log             la sortie des deux tests
 #
 # Variantes : clair, sombre, contraste. Scènes : lecture-repos,
-# lecture-en-cours (pause au 12e mot), vide, reglages-<section> (chaque
-# section de la fenêtre des réglages, 880 × 640), reglages-bibliotheque-
-# modeles (la feuille de la Dictée, 760 × 680) ; reglages-bibliotheque-voix
-# n'existe que côté GPUI (le Mac y liste les voix installées sur la machine).
-# Toutes à 2 pixels par point. Le texte : tests/fixtures/felt-captures.md.
+# lecture-en-cours (pause au 12e mot), vide, sommaire (ouvert), recherche
+# (« pa » validée : « 1 / 3 »), aide (les raccourcis), edition (l'éditeur
+# ouvert), reglages-<section> (chaque section de la fenêtre des réglages,
+# 880 × 640), reglages-bibliotheque-modeles et reglages-bibliotheque-voix
+# (les feuilles de la Dictée et de la Voix, 760 × 680, sur des voix et des
+# modèles de doublure). Toutes à 2 pixels par point. Le texte :
+# tests/fixtures/felt-captures.md.
 #
 # Côté Mac : ./scripts/test-macos.sh, l'hôte des tests sans fenêtre visible ;
 # le dossier de sortie passe par TEST_RUNNER_DYSFLOW_CAPTURES_DIR (xcodebuild
