@@ -95,9 +95,11 @@ impl AssetSource for Assets {
         if let Some((_, bytes)) = OWN_ICONS.iter().find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        match gpui_kit_assets::Assets.load(path)? {
+        // `ExtraIcons` d'abord : `gpui_kit_assets::Assets` répond d'une
+        // erreur, et non de `None`, pour un chemin qu'il n'a pas.
+        match ExtraIcons.load(path)? {
             Some(found) => Ok(Some(found)),
-            None => ExtraIcons.load(path),
+            None => gpui_kit_assets::Assets.load(path),
         }
     }
 
@@ -258,4 +260,34 @@ pub fn run(path: Option<PathBuf>) {
             }
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Chaque source d'icônes se lit par `Assets` : celles de
+    /// gpui-component, celles de la barre (`ExtraIcons`, absentes du jeu par
+    /// défaut, que `gpui_kit_assets::Assets` refuse d'une erreur), et les
+    /// dessins de l'app.
+    #[test]
+    fn every_icon_source_loads() {
+        for path in [
+            "icons/settings.svg",
+            "icons/volume-2.svg",
+            "icons/headphones.svg",
+            "icons/list.svg",
+            "icons/pencil.svg",
+            "icons/play-fill.svg",
+        ] {
+            let found = Assets.load(path);
+            assert!(
+                matches!(found, Ok(Some(_))),
+                "{path} : {:?}",
+                found.map(|f| f.map(|b| b.len()))
+            );
+        }
+        // Un chemin inconnu reste une erreur, comme chez gpui-component.
+        assert!(Assets.load("icons/inconnue.svg").is_err());
+    }
 }
