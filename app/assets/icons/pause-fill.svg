@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
-  <!-- Pause : deux barres pleines de 4 × 14, au rayon 1. -->
-  <rect x="6" y="5" width="4" height="14" rx="1" fill="black"/>
-  <rect x="14" y="5" width="4" height="14" rx="1" fill="black"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Pause (pause.fill) : deux barres pleines arrondies, dans la cible de 32 pt (unités : demi-points). -->
+  <rect x="19.5" y="20" width="8" height="25" rx="2"/>
+  <rect x="36.5" y="20" width="8" height="25" rx="2"/>
 </svg>

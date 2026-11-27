@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
-  <!-- Phrase précédente : une barre de 2,5 × 14, puis un triangle plein pointé à gauche. -->
-  <rect x="5" y="5" width="2.5" height="14" fill="black"/>
-  <path d="M19 5 L8 12 L19 19 Z" fill="black"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Phrase précédente (backward.end.fill) : une barre, puis un triangle plein pointé à gauche, dans la cible de 32 pt (unités : demi-points). -->
+  <rect x="18" y="20.5" width="7.5" height="24" rx="1.6"/>
+  <path d="M45 22.3 V42.7 L27.6 32.5 Z" stroke="black" stroke-width="3" stroke-linejoin="round"/>
 </svg>

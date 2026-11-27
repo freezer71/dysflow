@@ -1,4 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
-  <!-- Lecture : un triangle plein aux coins arrondis, de (8, 5) à (19, 12) et à (8, 19). -->
-  <path d="M8 5 L19 12 L8 19 Z" fill="black" stroke="black" stroke-width="2" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Lecture (play.fill) : un triangle plein aux coins arrondis, un peu à droite du centre comme sur le Mac, dans la cible de 32 pt (unités : demi-points). -->
+  <g transform="translate(-1.5 0)">
+  <path d="M25.7 21.3 V44.2 L45.6 32.75 Z" stroke="black" stroke-width="3.2" stroke-linejoin="round"/>
+  </g>
 </svg>

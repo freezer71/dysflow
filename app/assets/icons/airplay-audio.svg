@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 42 64" width="42" height="64">
+  <!-- Sortie audio (airplayaudio) : trois anneaux ouverts en bas et un triangle plein. Boîte de 21 × 32 pt (unités : demi-points). -->
+  <g transform="translate(-1 0)">
+  <g fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round">
+    <path d="M13.2 41.1 A12.2 12.2 0 1 1 31.3 41.1"/>
+    <path d="M15.74 38.37 A8.5 8.5 0 1 1 28.76 38.37"/>
+    <path d="M19.1 36.15 A4.5 4.5 0 1 1 25.4 36.15"/>
+  </g>
+  <path d="M22.25 36.3 L30.4 45.2 H14.1 Z" stroke="black" stroke-width="1.2" stroke-linejoin="round"/>
+  </g>
+</svg>

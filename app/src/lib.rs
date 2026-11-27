@@ -55,34 +55,42 @@ gpui_kit_assets::icon_assets!(
     ]
 );
 
+/// Un dessin de `app/assets/icons`, embarqué sous son chemin d'icône.
+macro_rules! own_icon {
+    ($name:literal) => {
+        (
+            concat!("icons/", $name, ".svg"),
+            include_bytes!(concat!("../assets/icons/", $name, ".svg")),
+        )
+    };
+}
+
 /// Les dessins propres à l'app (`app/assets/icons`), embarqués : la marque
-/// de Dysflow et les symboles pleins du transport, en une encre que GPUI
-/// teinte.
+/// de Dysflow, et les symboles du lecteur Mac (SF Symbols) redessinés à
+/// leurs mesures, en une encre que GPUI teinte. Le transport, l'en-tête et
+/// la barre s'en servent ; les réglages gardent les icônes Lucide.
 const OWN_ICONS: &[(&str, &[u8])] = &[
-    (
-        "icons/dysflow-mark.svg",
-        include_bytes!("../assets/icons/dysflow-mark.svg"),
-    ),
-    (
-        "icons/dysflow-mark-small.svg",
-        include_bytes!("../assets/icons/dysflow-mark-small.svg"),
-    ),
-    (
-        "icons/play-fill.svg",
-        include_bytes!("../assets/icons/play-fill.svg"),
-    ),
-    (
-        "icons/pause-fill.svg",
-        include_bytes!("../assets/icons/pause-fill.svg"),
-    ),
-    (
-        "icons/backward-end-fill.svg",
-        include_bytes!("../assets/icons/backward-end-fill.svg"),
-    ),
-    (
-        "icons/forward-end-fill.svg",
-        include_bytes!("../assets/icons/forward-end-fill.svg"),
-    ),
+    own_icon!("dysflow-mark"),
+    own_icon!("dysflow-mark-small"),
+    own_icon!("play-fill"),
+    own_icon!("pause-fill"),
+    own_icon!("backward-end-fill"),
+    own_icon!("forward-end-fill"),
+    own_icon!("doc-on-clipboard"),
+    own_icon!("list-bullet"),
+    own_icon!("magnifyingglass"),
+    own_icon!("pencil"),
+    own_icon!("gearshape"),
+    own_icon!("minus"),
+    own_icon!("xmark"),
+    own_icon!("speaker-wave-0"),
+    own_icon!("speaker-wave-1"),
+    own_icon!("speaker-wave-2"),
+    own_icon!("speaker-wave-3"),
+    own_icon!("speaker-slash"),
+    own_icon!("airplay-audio"),
+    own_icon!("headphones"),
+    own_icon!("arrow-down-right-and-arrow-up-left"),
 ];
 
 /// Les icônes de l'app : celles de gpui-component, celles de la barre, et
@@ -279,6 +287,8 @@ mod tests {
             "icons/list.svg",
             "icons/pencil.svg",
             "icons/play-fill.svg",
+            "icons/speaker-wave-3.svg",
+            "icons/airplay-audio.svg",
         ] {
             let found = Assets.load(path);
             assert!(

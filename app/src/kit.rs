@@ -43,15 +43,15 @@ pub struct BarColors {
 }
 
 /// Les couleurs Felt : le texte à 8 % au survol et choisi, à 14 % à
-/// l'appui ; l'encre des contrôles, celle du texte quand le bouton est
-/// choisi.
+/// l'appui ; l'encre des boutons (`bar_ink`, celle des libellés du Mac),
+/// celle du texte quand le bouton est choisi.
 pub fn bar_colors(p: &Palette) -> BarColors {
     BarColors {
         rest: gpui::transparent_black(),
         hover: p.bar_hover(),
         pressed: p.bar_pressed(),
         selected: p.bar_hover(),
-        foreground: p.chrome(),
+        foreground: p.bar_ink(),
         selected_foreground: p.text(),
     }
 }
@@ -87,6 +87,127 @@ pub fn bar_button(id: impl Into<ElementId>, selected: bool, cx: &App) -> Button 
         .tab_stop(false)
         .cursor_pointer()
         .selected(selected)
+}
+
+/// Le chemin d'un dessin de l'app (`app/assets/icons`, `OWN_ICONS`).
+pub fn icon_path(name: &str) -> SharedString {
+    format!("icons/{name}.svg").into()
+}
+
+/// L'encre d'un bouton de barre : celle des contrôles, celle du texte quand
+/// il est choisi.
+fn ink(selected: bool, cx: &App) -> Hsla {
+    let c = bar_colors(theme::colors(cx));
+    if selected {
+        c.selected_foreground
+    } else {
+        c.foreground
+    }
+}
+
+/// Un dessin de l'app, `width` × 32 de haut : les symboles du Mac y sont
+/// posés à leurs mesures (`app/assets/icons`), sans redimensionnement.
+fn drawing(name: &str, width: f32, color: Hsla) -> gpui::Svg {
+    gpui::svg()
+        .path(icon_path(name))
+        .flex_none()
+        .w(px(width))
+        .h(px(TARGET))
+        .text_color(color)
+}
+
+/// Un bouton de barre fait d'un seul dessin (`BarIconButton`) : la cible de
+/// 32 × 32, le dessin à cette taille, le symbole du Mac à sa place
+/// (`app/assets/icons`, une boîte de 32 pt).
+pub fn glyph_button(id: impl Into<ElementId>, name: &str, selected: bool, cx: &App) -> Button {
+    glyph_button_wide(id, name, TARGET, selected, cx)
+}
+
+/// Un bouton de barre fait d'un seul dessin, d'une autre largeur que la
+/// cible (le menu de la sortie audio du Mac, sans cadre minimal, fait 21).
+pub fn glyph_button_wide(
+    id: impl Into<ElementId>,
+    name: &str,
+    width: f32,
+    selected: bool,
+    cx: &App,
+) -> Button {
+    bar_button(id, selected, cx)
+        .px_0()
+        .w(px(width))
+        .min_w(px(width))
+        .child(drawing(name, width, ink(selected, cx)))
+}
+
+/// L'icône d'un bouton titré de l'en-tête (`HeaderButton`) : son dessin, la
+/// largeur de sa boîte (jusqu'au début de l'intitulé, l'espace du `Label`
+/// du Mac compris), et le milieu de son trait, pour la centrer seule.
+#[derive(Debug, Clone, Copy)]
+pub struct HeaderIcon {
+    pub name: &'static str,
+    pub width: f32,
+    pub center: f32,
+}
+
+/// Coller (`doc.on.clipboard`).
+pub const PASTE_ICON: HeaderIcon = HeaderIcon {
+    name: "doc-on-clipboard",
+    width: 24.0,
+    center: 8.9,
+};
+/// Sommaire (`list.bullet`).
+pub const CONTENTS_ICON: HeaderIcon = HeaderIcon {
+    name: "list-bullet",
+    width: 24.0,
+    center: 9.0,
+};
+/// Rechercher (`magnifyingglass`).
+pub const SEARCH_ICON: HeaderIcon = HeaderIcon {
+    name: "magnifyingglass",
+    width: 24.0,
+    center: 8.5,
+};
+/// Modifier (`pencil`).
+pub const EDIT_ICON: HeaderIcon = HeaderIcon {
+    name: "pencil",
+    width: 21.0,
+    center: 6.0,
+};
+
+/// Un bouton titré de l'en-tête (`HeaderButton`, `BarControls.swift:106-133`) :
+/// l'icône puis l'intitulé en 13, 8 de marge de chaque côté, 32 de haut.
+/// Compact (`labelStyle(.iconOnly)`), l'icône seule, centrée sur 32 × 32.
+pub fn header_button(
+    id: impl Into<ElementId>,
+    icon: HeaderIcon,
+    label: SharedString,
+    compact: bool,
+    selected: bool,
+    cx: &App,
+) -> Button {
+    let color = ink(selected, cx);
+    let button = bar_button(id, selected, cx).accessibility_label(label.clone());
+    if compact {
+        button.px_0().w(px(TARGET)).child(
+            div().relative().flex_none().size(px(TARGET)).child(
+                drawing(icon.name, icon.width, color)
+                    .absolute()
+                    .top_0()
+                    .left(px(TARGET / 2.0 - icon.center)),
+            ),
+        )
+    } else {
+        button.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::NORMAL)
+                .child(drawing(icon.name, icon.width, color))
+                .child(label),
+        )
+    }
 }
 
 /// L'état actif d'un bouton de barre.
@@ -389,7 +510,7 @@ mod tests {
         assert_eq!(c.rest.a, 0.0);
         for p in [&LIGHT, &DARK, &CONTRAST] {
             let c = bar_colors(p);
-            assert_eq!(c.foreground, p.chrome());
+            assert_eq!(c.foreground, p.bar_ink());
             assert_eq!(c.selected_foreground, p.text());
         }
     }

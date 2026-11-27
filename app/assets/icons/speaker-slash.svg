@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Son coupé (speaker.slash) : le haut-parleur barré d'un trait, dans la cible de 32 pt (unités : demi-points). -->
+  <g transform="translate(-1 0)">
+  <defs>
+    <mask id="cut">
+      <rect width="64" height="64" fill="white"/>
+      <path d="M12 16 L44 50" stroke="black" stroke-width="6"/>
+    </mask>
+  </defs>
+  <path mask="url(#cut)" d="M21 27.9 H15.5 A2 2 0 0 0 13.5 29.9 V36.5 A2 2 0 0 0 15.5 38.5 H21 L27.2 44.5 A1 1 0 0 0 28.8 43.8 V21.2 A1 1 0 0 0 27.2 20.5 Z" fill="none" stroke="black" stroke-width="2.2" stroke-linejoin="round"/>
+  <path d="M12 16 L44 50" stroke="black" stroke-width="2.2" stroke-linecap="round"/>
+  </g>
+</svg>

@@ -200,6 +200,15 @@ pub struct Palette {
     /// (`PlayerBar.swift:110`).
     pub bar_hover: Tint,
     pub bar_pressed: Tint,
+    /// L'encre des boutons de barre et d'en-tête : sur le Mac, la couleur
+    /// des libellés du système (`.foregroundStyle(.foreground)` dans
+    /// `BarButtonStyle`, `PlayerBar.swift:105-106`), le noir ou le blanc à
+    /// 85 %, et non `chrome`. En contraste, `chrome` : le noir du système y
+    /// serait invisible sur la page noire.
+    pub bar_ink: Tint,
+    /// L'intitulé d'un menu sans bord (la vitesse, `.borderlessButton`) :
+    /// presque plein.
+    pub menu_ink: Tint,
     /// La part à lire de la frise (`PlayerBar.swift:28`).
     pub track: Tint,
     /// Le fond d'une touche dans l'aide et l'éditeur.
@@ -248,6 +257,8 @@ pub const LIGHT: Palette = Palette {
     selection: tint(0xc6f36b, 0.45),
     bar_hover: tint(0x1a1a1a, 0.08),
     bar_pressed: tint(0x1a1a1a, 0.14),
+    bar_ink: tint(0x000000, 0.85),
+    menu_ink: tint(0x000000, 0.98),
     track: tint(0x1a1a1a, 0.12),
     keycap: tint(0x1a1a1a, 0.07),
     editing: tint(0x1a1a1a, 0.05),
@@ -291,6 +302,8 @@ pub const DARK: Palette = Palette {
     selection: tint(0xc6f36b, 0.30),
     bar_hover: tint(0xe6e6e6, 0.08),
     bar_pressed: tint(0xe6e6e6, 0.14),
+    bar_ink: tint(0xffffff, 0.85),
+    menu_ink: tint(0xffffff, 0.98),
     track: tint(0xe6e6e6, 0.12),
     keycap: tint(0xe6e6e6, 0.07),
     editing: tint(0xe6e6e6, 0.05),
@@ -335,6 +348,8 @@ pub const CONTRAST: Palette = Palette {
     selection: tint(0xffe600, 0.35),
     bar_hover: tint(0xffffff, 0.08),
     bar_pressed: tint(0xffffff, 0.14),
+    bar_ink: tint(0xffffff, 1.0),
+    menu_ink: tint(0xffffff, 1.0),
     track: tint(0xffffff, 0.12),
     keycap: tint(0xffffff, 0.07),
     editing: tint(0xffffff, 0.05),
@@ -405,6 +420,8 @@ paint!(
     selection,
     bar_hover,
     bar_pressed,
+    bar_ink,
+    menu_ink,
     track,
     keycap,
     editing,
@@ -453,6 +470,22 @@ impl Palette {
             self.chrome,
             self.bar_pressed.over(self.surface),
             "libellé sur un bouton appuyé",
+        );
+        for (bg, what) in [
+            (page, "bouton sur la page"),
+            (self.surface, "bouton sur la surface"),
+            (self.bar_hover.over(page), "bouton survolé sur la page"),
+            (
+                self.bar_pressed.over(self.surface),
+                "bouton appuyé sur la surface",
+            ),
+        ] {
+            push(self.bar_ink.over(bg), bg, what);
+        }
+        push(
+            self.menu_ink.over(self.surface),
+            self.surface,
+            "menu sur la surface",
         );
         push(self.text, self.surface, "texte sur la surface");
         push(self.text, self.keycap.over(page), "texte sur une touche");
