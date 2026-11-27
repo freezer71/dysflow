@@ -53,6 +53,21 @@ gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] 
 # Les essais ne touchent jamais aux fichiers de l'utilisateur (positions,
 # réglages, cache) : les répertoires du lecteur sont ceux des essais.
 dysflow = { path = "..", default-features = false, features = ["clipboard", "test-paths"] }
+# Le banc de captures (`tests/captures.rs`) : le rendu Metal hors écran
+# (`current_headless_renderer`), et les PNG qu'il écrit. Déjà dans Cargo.lock.
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["font-kit", "test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# Le vrai système de texte du Mac (CoreText) pour le banc de captures, sans
+# plateforme Mac (qui exige le fil principal d'AppKit). Déjà dans Cargo.lock.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_apple = { package = "gpui-pre-apple", version = "=0.3.14", features = ["font-kit"] }
+
+# Le banc de captures : son propre `main`, sauté sans DYSFLOW_CAPTURES_DIR.
+[[test]]
+name = "captures"
+path = "tests/captures.rs"
+harness = false
 
 [features]
 # Les tests construisent sans moteur ; les paquets choisissent leurs features.

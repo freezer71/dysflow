@@ -86,8 +86,9 @@ const OWN_ICONS: &[(&str, &[u8])] = &[
 ];
 
 /// Les icônes de l'app : celles de gpui-component, celles de la barre, et
-/// les siennes.
-struct Assets;
+/// les siennes. Publique pour les essais qui rendent la fenêtre en image
+/// (`tests/captures.rs`) : sans elles, aucune icône ne se dessine.
+pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {

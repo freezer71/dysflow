@@ -2168,7 +2168,9 @@ dependencies = [
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",
+ "gpui-pre-apple",
  "gpui-pre-platform",
+ "image",
  "objc2-app-kit 0.3.2",
  "sys-locale",
  "windows-sys 0.61.2",
@@ -2431,6 +2433,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
 dependencies = [
  "simd-adler32",
+]
+
+[[package]]
+name = "felt-compare"
+version = "0.1.0"
+dependencies = [
+ "image",
 ]
 
 [[package]]
@@ -3366,6 +3375,7 @@ dependencies = [
  "gpui-pre-linux",
  "gpui-pre-macos",
  "gpui-pre-web",
+ "gpui-pre-wgpu",
  "gpui-pre-windows",
 ]
 
@@ -3522,6 +3532,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-collections",
  "gpui-pre-util",
+ "image",
  "itertools 0.14.0",
  "js-sys",
  "log",
