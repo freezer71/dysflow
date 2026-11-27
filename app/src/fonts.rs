@@ -1,6 +1,7 @@
 //! Les polices de lecture, embarquées dans le binaire : Literata, Atkinson
-//! Hyperlegible et OpenDyslexic (SIL Open Font License 1.1, sans
-//! modification ; licences dans `assets/fonts/`, avis dans `NOTICE`).
+//! Hyperlegible et OpenDyslexic (SIL Open Font License 1.1 ; licences dans
+//! `assets/fonts/`, avis dans `NOTICE`). Seuls les deux gras de Literata
+//! sont tirés des fichiers variables (voir `EMBEDDED`).
 //!
 //! Elles s'enregistrent au démarrage dans le système de texte de GPUI
 //! (`register`) : le texte s'affiche pareil sous macOS, Windows et Linux,
@@ -27,11 +28,26 @@ macro_rules! embed {
     };
 }
 
-/// Chaque style de chaque famille : Literata est variable (graisse et taille
-/// optique dans un fichier, l'italique dans l'autre).
+/// Chaque style de chaque famille. Literata est variable (graisse et taille
+/// optique dans un fichier, l'italique dans l'autre) ; le système de texte
+/// de GPUI ne choisit pas une graisse sur l'axe `wght` (il prendrait le
+/// romain pour le gras des titres, que le Mac dessine à la graisse 700).
+/// Ses deux gras sont donc des instances de ces fichiers, l'axe `wght`
+/// fixé à 700, l'axe `opsz` gardé (la taille optique suit toujours la
+/// taille du texte) :
+///
+/// ```text
+/// fonttools varLib.instancer 'Literata[opsz,wght].ttf' wght=700 \
+///     --update-name-table -o Literata-Bold.ttf
+/// ```
+///
+/// (de même pour l'italique), puis les noms remis à la famille « Literata »,
+/// style « Bold » / « Bold Italic ».
 pub const EMBEDDED: &[EmbeddedFont] = embed![
     "Literata[opsz,wght].ttf",
     "Literata-Italic[opsz,wght].ttf",
+    "Literata-Bold.ttf",
+    "Literata-BoldItalic.ttf",
     "AtkinsonHyperlegible-Regular.ttf",
     "AtkinsonHyperlegible-Bold.ttf",
     "AtkinsonHyperlegible-Italic.ttf",

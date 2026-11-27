@@ -410,18 +410,23 @@ fn reload_settings_applies_a_new_size_and_lays_out_again(cx: &mut TestAppContext
     });
 }
 
+/// La hauteur naturelle de la police sur la plateforme de test (1,3 × 22),
+/// son ascendante et sa descendante arrondies chacune au point comme sur le
+/// Mac (`reading::natural_height`) : 29, et non 28,6.
+const NATURAL: f32 = 29.0;
+
 #[gpui::test]
 fn column_is_capped_and_centered(cx: &mut TestAppContext) {
     let (_session, view, cx) = open(cx, "Un deux trois.");
     cx.simulate_resize(size(px(1200.0), px(300.0)));
     draw(cx);
-    view.read_with(cx, |v, _| assert_eq!(v.column(), (255.0, 690.0)));
+    view.read_with(cx, |v, _| assert_eq!(v.column(), (251.0, 698.0)));
     cx.simulate_resize(size(px(600.0), px(300.0)));
     draw(cx);
-    view.read_with(cx, |v, _| assert_eq!(v.column(), (35.0, 530.0)));
+    view.read_with(cx, |v, _| assert_eq!(v.column(), (31.0, 538.0)));
     // La fonction pure, que l'éditeur appelle avec sa propre largeur.
-    assert_eq!(dysflow_app::reading::column(1200.0), (255.0, 690.0));
-    assert_eq!(dysflow_app::reading::column(20.0), (35.0, 0.0));
+    assert_eq!(dysflow_app::reading::column(1200.0), (251.0, 698.0));
+    assert_eq!(dysflow_app::reading::column(20.0), (31.0, 0.0));
 }
 
 #[gpui::test]
@@ -430,7 +435,7 @@ fn lines_follow_the_font_metrics(cx: &mut TestAppContext) {
     cx.run_until_parked();
     draw(cx);
     let n = session.settings().unwrap().line_spacing as f32;
-    let h = 1.3 * 22.0 * (1.35 + 0.25 * n);
+    let h = NATURAL * (1.35 + 0.25 * n);
     view.read_with(cx, |v, _| {
         let lines = &v.layout().lines;
         assert_eq!(lines.len(), 2);
@@ -586,11 +591,10 @@ fn close(a: f32, b: f32) -> bool {
 }
 
 /// Le haut de la boîte des glyphes de la ligne `line`, en coordonnées de
-/// fenêtre : la hauteur naturelle (1,3 × 22 sur la plateforme de test) posée
-/// au bas de la ligne.
+/// fenêtre : la hauteur naturelle (`NATURAL`) posée au bas de la ligne.
 fn glyph_top(v: &ReadingView, line: usize) -> f32 {
     let line = &v.layout().lines[line];
-    TOP + line.y - v.scroll_offset() + line.height - 28.6
+    TOP + line.y - v.scroll_offset() + line.height - NATURAL
 }
 
 /// L'abscisse, en fenêtre, de la pastille du mot `word` de la ligne 0.
@@ -610,14 +614,20 @@ fn band_and_pill_hug_the_word(cx: &mut TestAppContext) {
         let b = v.layout().lines[0].words[1].clone();
         let band = one(v, Mark::Band);
         assert!(close(band.bounds.origin.y.as_f32(), top - 7.0), "{band:?}");
-        assert!(close(band.bounds.size.height.as_f32(), 42.6), "{band:?}");
-        assert!(close(band.bounds.origin.x.as_f32(), column_x - 13.0));
-        assert!(close(band.bounds.size.width.as_f32(), column_w + 26.0));
+        assert!(
+            close(band.bounds.size.height.as_f32(), NATURAL + 14.0),
+            "{band:?}"
+        );
+        assert!(close(band.bounds.origin.x.as_f32(), column_x - 9.0));
+        assert!(close(band.bounds.size.width.as_f32(), column_w + 18.0));
         assert_eq!(band.radii, [12.0; 4]);
         assert_eq!(band.color, LIGHT.band());
         let pill = one(v, Mark::Pill);
         assert!(close(pill.bounds.origin.y.as_f32(), top - 4.0), "{pill:?}");
-        assert!(close(pill.bounds.size.height.as_f32(), 36.6), "{pill:?}");
+        assert!(
+            close(pill.bounds.size.height.as_f32(), NATURAL + 8.0),
+            "{pill:?}"
+        );
         assert!(close(pill.bounds.origin.x.as_f32(), column_x + b.x - 5.0));
         assert!(close(pill.bounds.size.width.as_f32(), b.width + 10.0));
         assert_eq!(pill.radii, [9.0; 4]);

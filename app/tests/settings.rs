@@ -667,9 +667,10 @@ fn fonts_are_embedded() {
     for family in ["Literata", "Atkinson Hyperlegible", "OpenDyslexic"] {
         assert!(names.iter().any(|n| n == family), "{family} : {names:?}");
     }
-    // Les quatre styles d'Atkinson et d'OpenDyslexic, les deux de Literata
-    // (variable) : rien ne manque pour le gras ni l'italique.
-    assert_eq!(fonts::EMBEDDED.len(), 10);
+    // Les quatre styles d'Atkinson et d'OpenDyslexic ; Literata variable
+    // (romain, italique) et ses deux gras, que GPUI ne tire pas de l'axe de
+    // graisse : rien ne manque pour le gras ni l'italique.
+    assert_eq!(fonts::EMBEDDED.len(), 12);
     cx.quit();
 }
 

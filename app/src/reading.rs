@@ -41,11 +41,11 @@ use crate::session::Session;
 use crate::theme::{self, Palette};
 
 /// Le bord du texte de chaque côté, comme sur le Mac : 22
-/// (`PanelGeometry.horizontalPadding`) + 8 (`textContainerInset`) + 5
+/// (`PanelGeometry.horizontalPadding`) + 4 (`textContainerInset.width`) + 5
 /// (`lineFragmentPadding`).
-pub const SIDE: f32 = 35.0;
-/// L'air au-dessus du texte, et sous lui (`textContainerInset`).
-pub const TOP: f32 = 4.0;
+pub const SIDE: f32 = 31.0;
+/// L'air au-dessus du texte, et sous lui (`textContainerInset.height`).
+pub const TOP: f32 = 8.0;
 /// La colonne la plus large : la fenêtre du Mac fait 760 au plus.
 pub const COLUMN_MAX: f32 = 760.0 - 2.0 * SIDE;
 /// L'air autour du mot, dans son fond arrondi (`ReadingTextView.pillPadding`).
@@ -57,9 +57,9 @@ const BAND_RADIUS: f32 = 12.0;
 /// La bande déborde la boîte des glyphes de 7 en hauteur (`pad.height + 3`,
 /// `ReadingTextView.swift:342`).
 const BAND_PAD: f32 = PILL_PAD.1 + 3.0;
-/// …et la colonne de 13 de chaque côté : le bord de la vue de texte du Mac
-/// (8 + 5).
-const BAND_SIDE: f32 = 13.0;
+/// …et la colonne de 9 de chaque côté : le bord de la vue de texte du Mac
+/// (4 + 5).
+const BAND_SIDE: f32 = 9.0;
 /// La ligne lue se tient à 35 % de la hauteur de la vue
 /// (`ReadingTextView.keepLineInPlace`) : dans le tiers haut.
 const ANCHOR: f32 = 0.35;
@@ -336,9 +336,12 @@ pub fn column(view_width: f32) -> (f32, f32) {
 }
 
 /// La hauteur naturelle d'une police, celle que TextKit multiplie par
-/// `lineHeightMultiple`.
+/// `lineHeightMultiple` : l'ascendante et la descendante arrondies chacune
+/// au point, comme le fait AppKit pour la hauteur de ligne par défaut
+/// (Literata à 22 : 26 + 7 = 33, et non 32,7 ; mesuré sur les captures du
+/// Mac, une ligne de 52,8 et non de 52,3).
 pub fn natural_height(ascent: f32, descent: f32) -> f32 {
-    ascent + descent.abs()
+    ascent.round() + descent.abs().round()
 }
 
 /// Ce qui se peint sous le texte.

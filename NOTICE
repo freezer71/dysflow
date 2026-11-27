@@ -154,10 +154,13 @@ and Contributors, et licence MIT pour la partie issue de Feather, Copyright
 (c) 2013-present Cole Bemis — LICENSE-LUCIDE de la crate) ; ces crates et
 celles qu'elles lient sont dans THIRD-PARTY-RUST.txt. Son binaire embarque
 aussi les trois polices de lecture ci-dessus (Literata, OpenDyslexic,
-Atkinson Hyperlegible), sous SIL Open Font License 1.1, sans modification,
-copiées dans app/assets/fonts avec le texte de leur licence
-(OFL-Literata.txt, OFL-OpenDyslexic.txt, OFL-AtkinsonHyperlegible.txt), à
-joindre à tout paquet de l'app.
+Atkinson Hyperlegible), sous SIL Open Font License 1.1, copiées dans
+app/assets/fonts avec le texte de leur licence (OFL-Literata.txt,
+OFL-OpenDyslexic.txt, OFL-AtkinsonHyperlegible.txt), à joindre à tout
+paquet de l'app. Elles y sont sans modification, sauf Literata-Bold.ttf et
+Literata-BoldItalic.ttf : deux versions modifiées (instances à la graisse
+700, faites avec fonttools varLib.instancer) des fichiers variables de
+Literata, sous la même licence ; Literata n'a pas de nom de police réservé.
 
 Le terminal (dossier produit par scripts/package.sh) contient ce fichier,
 THIRD-PARTY-RUST.txt (les crates Rust liées au binaire, mêmes licences que

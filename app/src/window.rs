@@ -1468,8 +1468,8 @@ impl Render for MainWindow {
                     // la marge du panneau (`ReaderView.swift:16-19`). Le
                     // cadre du texte commence à son bord, sans le chevaucher :
                     // la carte garde ses clics et sa molette. Sa marge à lui
-                    // (`reading::SIDE`, 35) met le texte à 35 de la carte,
-                    // contre 33 (20 + 13) sur le Mac.
+                    // (`reading::SIDE`, 31) met le texte à 31 de la carte,
+                    // contre 29 (20 + 9) sur le Mac.
                     .when(self.panel == Some(Panel::Contents), |this| {
                         this.child(
                             div()
