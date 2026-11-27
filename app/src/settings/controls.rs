@@ -58,7 +58,16 @@ pub struct Native {
     /// Le filet entre deux lignes d'une liste : #E5E5E5 sur la carte
     /// blanche, #383838 sur la sombre.
     pub list_rule: Hsla,
+    /// La ligne choisie d'une liste qui a le clavier, dans la fenêtre
+    /// active : l'accent du système (#0064E1 / #0059D1), texte en blanc.
+    pub list_emphasis: Hsla,
 }
+
+/// Le texte sur `list_emphasis` : blanc, secondaire compris (le Mac y
+/// garde un gris teinté, sous 4,5:1).
+pub const ON_LIST_EMPHASIS: Rgb = Rgb(0xffffff);
+const LIST_EMPHASIS_LIGHT: Rgb = Rgb(0x0064e1);
+const LIST_EMPHASIS_DARK: Rgb = Rgb(0x0059d1);
 
 fn hex(v: u32) -> Hsla {
     Rgb(v).hsla()
@@ -79,6 +88,7 @@ const LIGHT_NATIVE: fn() -> Native = || Native {
     switch_on_inactive: hex(0xdbdbdb),
     list_selected: hex(0xe0e0e0),
     list_rule: gpui::hsla(0.0, 0.0, 0.0, 26.0 / 255.0),
+    list_emphasis: LIST_EMPHASIS_LIGHT.hsla(),
 };
 
 /// La ligne choisie d'une liste, en sombre : le #464646 du Mac laisserait
@@ -100,6 +110,7 @@ const DARK_NATIVE: fn() -> Native = || Native {
     switch_on_inactive: hex(0x3a3a3a),
     list_selected: LIST_SELECTED_DARK.hsla(),
     list_rule: gpui::hsla(0.0, 0.0, 1.0, 28.0 / 227.0),
+    list_emphasis: LIST_EMPHASIS_DARK.hsla(),
 };
 
 /// Les couleurs natives de la palette des réglages (`settings::palette`).
@@ -720,6 +731,9 @@ mod tests {
         // En sombre, le texte secondaire d'une ligne choisie garde 4,5:1.
         assert!(contrast(DARK.muted, LIST_SELECTED_DARK) >= 4.5);
         assert!(contrast(DARK.ink, LIST_SELECTED_DARK) >= 4.5);
+        for blue in [LIST_EMPHASIS_LIGHT, LIST_EMPHASIS_DARK] {
+            assert!(contrast(ON_LIST_EMPHASIS, blue) >= 4.5);
+        }
         // En clair, la sélection reste celle de la palette, jamais plus foncée.
         assert_eq!(LIGHT_NATIVE().list_selected, LIGHT.selected.hsla());
     }

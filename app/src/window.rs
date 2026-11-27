@@ -1414,6 +1414,14 @@ impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::colors(cx);
         self.renders += 1;
+        // À côté du sommaire, le texte commence à 29 de la carte, comme sur
+        // le Mac (20 d'écart + le bord de 9 de la vue de texte).
+        let lead = if self.panel == Some(Panel::Contents) {
+            crate::reading::CONTENTS_LEAD
+        } else {
+            crate::reading::SIDE
+        };
+        self.reading.update(cx, |r, cx| r.set_lead(lead, cx));
         let snapshot = self.reading.read(cx).snapshot().clone();
         let has_document = snapshot.has_document;
         let reading = div()
@@ -1429,20 +1437,6 @@ impl Render for MainWindow {
             .child(self.reading.clone())
             .when(!has_document && self.opening.is_none(), |this| {
                 this.child(self.invitation(cx))
-            })
-            // L'aide, sans voile (`PanelContent.swift`) : hors de la carte,
-            // rien ne prend le clic, il va au texte.
-            .when(self.help, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p(px(16.0))
-                        .child(help::card(command_modifier(), p)),
-                )
             });
         // La pile du lecteur (`ReaderView.swift:11`, `PanelContent.swift`) :
         // l'en-tête et son filet, le corps, la barre, les lignes d'état.
@@ -1457,6 +1451,7 @@ impl Render for MainWindow {
                     this.open(path.clone(), cx);
                 }
             }))
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1497,8 +1492,8 @@ impl Render for MainWindow {
                     // la marge du panneau (`ReaderView.swift:16-19`). Le
                     // cadre du texte commence à son bord, sans le chevaucher :
                     // la carte garde ses clics et sa molette. Sa marge à lui
-                    // (`reading::SIDE`, 31) met le texte à 31 de la carte,
-                    // contre 29 (20 + 9) sur le Mac.
+                    // (`reading::CONTENTS_LEAD`) met le texte à 29 de la
+                    // carte, comme sur le Mac (20 + 9).
                     .when(self.panel == Some(Panel::Contents), |this| {
                         this.child(
                             div()
@@ -1545,6 +1540,21 @@ impl Render for MainWindow {
                         .rounded(px(PANEL_RADIUS))
                         .border_1()
                         .border_color(p.border()),
+                )
+            })
+            // L'aide, sans voile, sur tout le lecteur à 16 de ses bords
+            // (`PanelContent.swift`, `.overlay`) : hors de la carte, rien ne
+            // prend le clic, il va dessous.
+            .when(self.help, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p(px(16.0))
+                        .child(help::card(command_modifier(), p)),
                 )
             })
     }

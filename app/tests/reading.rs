@@ -445,7 +445,14 @@ fn lines_follow_the_font_metrics(cx: &mut TestAppContext) {
             lines[0].height
         );
         assert!((lines[1].y - (lines[0].y + h + 22.0 * 0.6)).abs() < 1e-3);
-        assert!((v.editor_font().line_height - h).abs() < 1e-3);
+        // L'éditeur, comme le `TextEditor` du Mac : la hauteur naturelle
+        // plus l'interligne (`lineSpacing`, la taille × (0,35 + 0,25 n)).
+        let editor = NATURAL + 22.0 * (0.35 + 0.25 * n);
+        assert!(
+            (v.editor_font().line_height - editor).abs() < 1e-3,
+            "{} ≠ {editor}",
+            v.editor_font().line_height
+        );
     });
 }
 

@@ -147,7 +147,8 @@ struct ReaderHeader: View {
                     .onChange(of: controller.openSearchRequests) { searchFocused = true }
             }
             if let search = model.snapshot.search {
-                Text(search.count == 0 ? "No results" : "\(search.position + 1) / \(search.count)")
+                // Le rang vient du moteur à partir de un (`Search::position`).
+                Text(search.count == 0 ? "No results" : "\(search.position) / \(search.count)")
                     .monospacedDigit()
                     .accessibilityIdentifier("resultats-recherche")
             }

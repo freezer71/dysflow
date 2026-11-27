@@ -31,7 +31,6 @@ use gpui::{
 };
 use gpui_component::input::{Enter, Escape, InputEvent, Textarea, TextareaState};
 use gpui_component::{Icon, Sizable};
-use gpui_kit_assets::IconName;
 
 use crate::session::Session;
 use crate::{kit, reading, theme};
@@ -327,6 +326,8 @@ impl TextEditor {
 /// La marge du champ (`TextEditingView.swift`) : elle aligne son texte sur
 /// celui de la lecture.
 const FIELD_PAD: f32 = 8.0;
+/// Le bord du champ, depuis celui du lecteur.
+const EDGE: f32 = 22.0;
 
 impl Render for TextEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -347,8 +348,9 @@ impl Render for TextEditor {
             // de la dernière image de la lecture, qui n'est plus peinte). La
             // marge et la largeur la plus grande de la colonne, élargies de
             // celle du champ.
-            .pt(px(reading::TOP))
-            .px(px(reading::SIDE - FIELD_PAD))
+            // Le champ du Mac va d'une marge du lecteur à l'autre (22,
+            // `PanelGeometry.horizontalPadding`), juste sous le filet.
+            .px(px(EDGE))
             .bg(p.background())
             // Échap : le champ le laisse passer, l'éditeur le prend et valide
             // (« la saisie se valide », comme l'app Mac).
@@ -378,7 +380,7 @@ impl Render for TextEditor {
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
-                    .max_w(px(reading::COLUMN_MAX + 2.0 * FIELD_PAD))
+                    .max_w(px(reading::COLUMN_MAX + 2.0 * (reading::SIDE - EDGE)))
                     .mx_auto()
                     .gap(px(12.0))
                     .child(
@@ -392,7 +394,21 @@ impl Render for TextEditor {
                                     .h_full()
                                     .w_full()
                                     .bordered(false)
-                                    .p(px(FIELD_PAD))
+                                    // Les marges internes du champ, les plus
+                                    // petites (4 de côté, 0 en haut) : le
+                                    // reste vient d'ici, mesuré sur le Mac
+                                    // (le texte à 14 du bord du champ, son
+                                    // haut à 16,5 ; la ligne de GPUI centre
+                                    // l'interligne, le Mac le pose dessous).
+                                    .xsmall()
+                                    .pl(px(FIELD_PAD + 1.0))
+                                    // À droite, le champ garde déjà 10 hors
+                                    // du retour à la ligne (`RIGHT_MARGIN`
+                                    // de gpui-component) : 4 + 10, les 14 du
+                                    // Mac.
+                                    .pr(px(0.0))
+                                    .pt(px(1.5))
+                                    .pb(px(FIELD_PAD))
                                     .rounded(px(8.0))
                                     // En édition, le fond se teinte : on voit
                                     // qu'on écrit.
@@ -481,12 +497,23 @@ impl TextEditor {
             .w_full()
             .text_size(px(13.0))
             .text_color(p.chrome())
+            // `Label` du Mac : l'icône près de son libellé (le 10 de la
+            // rangée, moins la marge de la boîte du dessin).
             .child(
-                Icon::new(IconName::Pencil)
-                    .with_size(px(14.0))
-                    .text_color(p.chrome()),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.5))
+                    .child(
+                        // `pencil` du Mac, à la taille du libellé (13 sur 15 dans
+                        // l'en-tête, où sa boîte fait 21).
+                        Icon::empty()
+                            .path(kit::icon_path(kit::EDIT_ICON.name))
+                            .with_size(px(kit::EDIT_ICON.width * 13.0 / 15.0))
+                            .text_color(p.chrome()),
+                    )
+                    .child(tr!("Editing the text", "Modification du texte")),
             )
-            .child(div().child(tr!("Editing the text", "Modification du texte")))
             .child(div().flex_1().min_w(px(8.0)))
     }
 }

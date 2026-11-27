@@ -765,6 +765,8 @@ impl SettingsPage {
         let text = sheet.text.clone();
         let speed = sheet.speed.clone();
         let focus = sheet.list_focus.clone();
+        let list_active = window.is_window_active() && focus.is_focused(window);
+        let on_emphasis = controls::ON_LIST_EMPHASIS.hsla();
         let selected = sheet.selected.clone();
         let loaded = sheet.loaded;
         let using = sheet.using;
@@ -798,6 +800,7 @@ impl SettingsPage {
                 let key = key_of(v);
                 let is_playing = playing.as_ref() == Some(&key);
                 let is_selected = selected.as_ref() == Some(&key);
+                let emphasized = is_selected && list_active;
                 // Le Mac ne tire pas de filet contre la ligne choisie.
                 let rule = shown
                     .get(i + 1)
@@ -828,6 +831,12 @@ impl SettingsPage {
                     .when(is_selected, |this| {
                         this.bg(controls::native(p).list_selected)
                     })
+                    // Le clavier sur la liste, fenêtre active : l'accent,
+                    // comme une liste du Mac.
+                    .when(emphasized, |this| {
+                        this.bg(controls::native(p).list_emphasis)
+                            .text_color(on_emphasis)
+                    })
                     .when(rule, |this| this.child(Self::row_rule(PLAY_WIDTH, p)))
                     .on_click(cx.listener(move |page, _, _, cx| {
                         if let Some(sheet) = page.voice_sheet_mut() {
@@ -846,12 +855,13 @@ impl SettingsPage {
                         .font_weight(controls::MEDIUM)
                         .w(px(PLAY_WIDTH))
                         .px_0()
+                        // `play.fill` du Mac, plein ; l'arrêt, le carré.
                         .icon(
-                            Icon::new(if is_playing {
-                                IconName::Square
+                            if is_playing {
+                                Icon::new(IconName::Square)
                             } else {
-                                IconName::Play
-                            })
+                                Icon::empty().path(kit::icon_path("play-fill"))
+                            }
                             .with_size(px(11.0)),
                         )
                         .accessibility_label(if is_playing {
@@ -885,7 +895,11 @@ impl SettingsPage {
                                             .text_size(px(13.0))
                                             .line_height(px(16.0))
                                             .font_weight(controls::MEDIUM)
-                                            .text_color(p.ink())
+                                            .text_color(if emphasized {
+                                                on_emphasis
+                                            } else {
+                                                p.ink()
+                                            })
                                             .child(v.label.clone()),
                                     )
                                     .when(v.recommended, |this| {
@@ -898,7 +912,7 @@ impl SettingsPage {
                                 div()
                                     .text_size(px(12.0))
                                     .line_height(px(15.0))
-                                    .text_color(p.muted())
+                                    .text_color(if emphasized { on_emphasis } else { p.muted() })
                                     .child(detail),
                             ),
                     )
@@ -911,7 +925,7 @@ impl SettingsPage {
                                 .gap(px(4.0))
                                 .text_size(px(12.0))
                                 .font_weight(controls::MEDIUM)
-                                .text_color(p.ink())
+                                .text_color(if emphasized { on_emphasis } else { p.ink() })
                                 .child(Icon::new(IconName::Check).with_size(px(12.0)))
                                 .child(tr!("In use", "Utilisée")),
                         )
@@ -1038,40 +1052,33 @@ impl SettingsPage {
                             .child(counter.0),
                     ),
             )
-            .child(
-                kit::row(p, false)
-                    .child(kit::row_text(
+            .child(super::view::setting_row(
+                p,
+                false,
+                tr!("Preview speed", "Vitesse de l'essai"),
+                Some(tr!(
+                    "For previews only: reading keeps its own",
+                    "Pour l'écoute seulement : la lecture garde la sienne"
+                )),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(20.0))
+                    .child(controls::slider(
+                        "settings-sheet-speed",
+                        &speed,
+                        super::SLIDER_WIDTH,
+                        tr!("Preview speed", "Vitesse de l'essai"),
                         p,
-                        tr!("Preview speed", "Vitesse de l'essai").into(),
-                        Some(
-                            tr!(
-                                "For previews only: reading keeps its own",
-                                "Pour l'écoute seulement : la lecture garde la sienne"
-                            )
-                            .into(),
-                        ),
+                        window,
+                        cx,
                     ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(20.0))
-                            .child(controls::slider(
-                                "settings-sheet-speed",
-                                &speed,
-                                super::SLIDER_WIDTH,
-                                tr!("Preview speed", "Vitesse de l'essai"),
-                                p,
-                                window,
-                                cx,
-                            ))
-                            .child(kit::value_text(
-                                p,
-                                crate::transport::speed(speed_value).into(),
-                            )),
-                    ),
-            );
+                    .child(super::view::value_text(
+                        p,
+                        crate::transport::speed(speed_value).into(),
+                        48.0,
+                    )),
+            ));
         let chosen = chosen_label.map_or_else(String::new, |l| {
             tr!(en = "Selected voice: {}", fr = "Choisie : {}", l)
         });
@@ -1144,6 +1151,8 @@ impl SettingsPage {
         let (dev, lang, status) = (sheet.developer.clone(), sheet.language, sheet.status);
         let search = sheet.search.clone();
         let focus = sheet.list_focus.clone();
+        let list_active = window.is_window_active() && focus.is_focused(window);
+        let on_emphasis = controls::ON_LIST_EMPHASIS.hsla();
         let selected = sheet.selected.clone();
         let rows: Vec<AnyElement> = shown
             .iter()
@@ -1151,6 +1160,7 @@ impl SettingsPage {
             .map(|(i, m)| {
                 let state = models::row_state(m, download.as_ref());
                 let is_selected = selected.as_ref() == Some(&m.id);
+                let emphasized = is_selected && list_active;
                 // Le Mac ne tire pas de filet contre la ligne choisie.
                 let rule = shown
                     .get(i + 1)
@@ -1241,6 +1251,12 @@ impl SettingsPage {
                     .when(is_selected, |this| {
                         this.bg(controls::native(p).list_selected)
                     })
+                    // Le clavier sur la liste, fenêtre active : l'accent,
+                    // comme une liste du Mac.
+                    .when(emphasized, |this| {
+                        this.bg(controls::native(p).list_emphasis)
+                            .text_color(on_emphasis)
+                    })
                     .when(rule, |this| this.child(Self::row_rule(models::BADGE, p)))
                     .on_click(cx.listener(move |page, _, _, cx| {
                         if let Some(Sheet::Models(sheet)) = page.sheet.as_mut() {
@@ -1293,7 +1309,11 @@ impl SettingsPage {
                                     div()
                                         .text_size(px(12.0))
                                         .line_height(px(15.0))
-                                        .text_color(p.muted())
+                                        .text_color(if emphasized {
+                                            on_emphasis
+                                        } else {
+                                            p.muted()
+                                        })
                                         .whitespace_nowrap()
                                         .child(detail),
                                 )
@@ -1308,7 +1328,11 @@ impl SettingsPage {
                                     div()
                                         .text_size(px(12.0))
                                         .line_height(px(15.0))
-                                        .text_color(p.muted())
+                                        .text_color(if emphasized {
+                                            on_emphasis
+                                        } else {
+                                            p.muted()
+                                        })
                                         .overflow_hidden()
                                         .text_ellipsis()
                                         .whitespace_nowrap()

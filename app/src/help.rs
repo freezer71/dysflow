@@ -171,7 +171,8 @@ pub fn editor_rows(modifier: Modifier) -> Vec<(String, &'static str)> {
 
 /// Une ligne de la grille : la touche (`kit::keycap`), puis ce qu'elle
 /// fait, en 13 `chrome`. Deux cellules, à poser dans la grille.
-fn key_cells(keys: String, label: &'static str, p: &Palette) -> [gpui::Div; 2] {
+/// `wrap` : la largeur au plus de l'intitulé, qui passe alors à la ligne.
+fn key_cells(keys: String, label: &'static str, wrap: Option<f32>, p: &Palette) -> [gpui::Div; 2] {
     [
         div()
             .flex()
@@ -182,15 +183,19 @@ fn key_cells(keys: String, label: &'static str, p: &Palette) -> [gpui::Div; 2] {
             .items_center()
             .min_w(px(0.0))
             .text_size(px(13.0))
+            // La ligne de SwiftUI (16 pour 13) : 20 + 7 par rangée, comme
+            // le Mac, et non la hauteur de ligne de GPUI.
+            .line_height(px(16.0))
             .text_color(p.chrome())
-            .child(
-                div()
+            .child(match wrap {
+                Some(width) => div().max_w(px(width)).child(label),
+                None => div()
                     .min_w(px(0.0))
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
                     .child(label),
-            ),
+            }),
     ]
 }
 
@@ -207,13 +212,19 @@ fn grid() -> gpui::Div {
 /// Elle prend la largeur de son contenu, au plus celle de la place laissée
 /// (16 tout autour) ; trop haute, elle défile entre son titre et son pied. Les touches de l'éditeur
 /// suivent celles du lecteur, sous leur propre titre.
+/// La largeur au plus d'un intitulé des touches de l'éditeur.
+const EDITOR_LABEL: f32 = 220.0;
+
 pub fn card(modifier: Modifier, p: &Palette) -> impl IntoElement {
     let keys = rows(modifier)
         .into_iter()
-        .flat_map(|row| key_cells(row.keys, row.label, p));
+        .flat_map(|row| key_cells(row.keys, row.label, None, p));
     let editor = editor_rows(modifier)
         .into_iter()
-        .flat_map(|(keys, label)| key_cells(keys, label, p));
+        // Les intitulés de l'éditeur passent à la ligne : la carte garde la
+        // largeur des touches du lecteur, celle du Mac (qui n'a pas ces
+        // lignes).
+        .flat_map(|(keys, label)| key_cells(keys, label, Some(EDITOR_LABEL), p));
     div()
         .id("aide")
         .debug_selector(|| "help-card".to_string())
@@ -241,6 +252,7 @@ pub fn card(modifier: Modifier, p: &Palette) -> impl IntoElement {
         .child(
             div()
                 .text_size(px(14.0))
+                .line_height(px(17.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(dysflow::tr!("Shortcuts", "Raccourcis")),
         )
@@ -271,6 +283,7 @@ pub fn card(modifier: Modifier, p: &Palette) -> impl IntoElement {
         .child(
             div()
                 .text_size(px(12.0))
+                .line_height(px(15.0))
                 .text_color(p.chrome())
                 .child(dysflow::tr!("? or Esc to close", "? ou Échap pour fermer")),
         )

@@ -206,11 +206,12 @@ fn e_opens_editor_with_markdown(cx: &mut TestAppContext) {
     );
 }
 
-/// Le cadre de l'éditeur est celui du texte (`TextEditingView.swift`) :
-/// la colonne de lecture, calculée sur sa propre largeur ; la marge de 8
-/// du champ aligne son texte sur celui de la lecture.
+/// Le champ de l'éditeur est celui du Mac (`TextEditingView.swift`) : à 22
+/// des bords du lecteur (`PanelGeometry.horizontalPadding`), juste sous le
+/// filet, centré sur la colonne de lecture quand la fenêtre est large.
 #[gpui::test]
 fn editor_sits_in_the_reading_column(cx: &mut TestAppContext) {
+    const EDGE: f32 = 22.0;
     let session = session();
     open_text(&session, "Un. Deux.");
     let (main, cx) = window(cx, &session);
@@ -218,17 +219,15 @@ fn editor_sits_in_the_reading_column(cx: &mut TestAppContext) {
     let frame = cx.debug_bounds("editor").expect("le cadre de l'éditeur");
     let (column_x, column_width) = dysflow_app::reading::column(frame.size.width.as_f32());
     let text = cx.debug_bounds("editor-text").expect("le champ");
-    let expected = frame.origin.x.as_f32() + column_x - 8.0;
+    let margin = dysflow_app::reading::SIDE - EDGE;
+    let expected = frame.origin.x.as_f32() + column_x - margin;
     assert!(
         (text.origin.x.as_f32() - expected).abs() <= 1.0,
         "le champ à {:?}, la colonne à {expected}",
         text.origin.x
     );
-    assert!((text.size.width.as_f32() - (column_width + 16.0)).abs() <= 1.0);
-    assert!(
-        (text.origin.y.as_f32() - (frame.origin.y.as_f32() + dysflow_app::reading::TOP)).abs()
-            <= 1.0
-    );
+    assert!((text.size.width.as_f32() - (column_width + 2.0 * margin)).abs() <= 1.0);
+    assert!((text.origin.y.as_f32() - frame.origin.y.as_f32()).abs() <= 1.0);
 }
 
 /// Sans document, `e` n'ouvre rien.

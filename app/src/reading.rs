@@ -326,14 +326,27 @@ struct LayoutKey {
 /// largeur. Elle fait au plus `COLUMN_MAX`, centrée, à `SIDE` des bords au
 /// moins.
 pub fn column(view_width: f32) -> (f32, f32) {
+    column_after(view_width, SIDE)
+}
+
+/// La colonne quand la vue a, à gauche, `lead` de marge plutôt que `SIDE`
+/// (le sommaire ouvert : 20 + 9 sur le Mac, `CONTENTS_LEAD`).
+pub fn column_after(view_width: f32, lead: f32) -> (f32, f32) {
     let w = if view_width.is_finite() {
         view_width
     } else {
         0.0
     };
-    let width = COLUMN_MAX.min(w - 2.0 * SIDE).max(0.0);
-    (SIDE.max((w - width) / 2.0), width)
+    // Centrée entre ses deux marges.
+    let room = (w - lead - SIDE).max(0.0);
+    let width = COLUMN_MAX.min(room);
+    (lead + (room - width) / 2.0, width)
 }
+
+/// Le bord gauche du texte quand le sommaire est ouvert à côté : l'écart
+/// de 20 de `ReaderView` (`HStack(spacing: 20)`) plus le bord de la vue de
+/// texte du Mac (4 + 5).
+pub const CONTENTS_LEAD: f32 = 20.0 + 9.0;
 
 /// La hauteur naturelle d'une police, celle que TextKit multiplie par
 /// `lineHeightMultiple` : l'ascendante et la descendante arrondies chacune
@@ -411,6 +424,9 @@ pub struct ReadingView {
     scroll: f32,
     /// Le cadre de la vue à la dernière image.
     bounds: Option<Bounds<Pixels>>,
+    /// La marge gauche du texte : `SIDE`, ou `CONTENTS_LEAD` à côté du
+    /// sommaire.
+    lead: f32,
     policy: FollowPolicy,
     /// Le haut de la ligne tenue et la hauteur de la vue, la dernière fois.
     anchor_y: Option<(f32, f32)>,
@@ -463,6 +479,7 @@ impl ReadingView {
             highlight: None,
             scroll: 0.0,
             bounds: None,
+            lead: SIDE,
             policy: FollowPolicy::default(),
             anchor_y: None,
             scroll_glide: None,
@@ -521,7 +538,13 @@ impl ReadingView {
         crate::editor::EditorFont {
             family: self.fonts.family.clone(),
             size: self.fonts.size_of(&kind),
-            line_height: self.paragraph_line_height(),
+            // `TextEditor` du Mac : la hauteur naturelle plus l'interligne
+            // de `lineSpacing` (la taille × (0,35 + 0,25 par cran)), et non
+            // le multiple de la lecture.
+            line_height: {
+                let multiple = self.fonts.line_multiple;
+                self.paragraph_line_height() / multiple + self.fonts.size * (multiple - 1.0)
+            },
         }
     }
 
@@ -534,7 +557,19 @@ impl ReadingView {
 
     /// La colonne du texte à la dernière image (`column` de sa largeur).
     pub fn column(&self) -> (f32, f32) {
-        column(self.bounds.map_or(0.0, |b| b.size.width.as_f32()))
+        column_after(
+            self.bounds.map_or(0.0, |b| b.size.width.as_f32()),
+            self.lead,
+        )
+    }
+
+    /// La marge gauche du texte (`SIDE`, ou `CONTENTS_LEAD` à côté du
+    /// sommaire) ; le texte se recompose à sa nouvelle largeur.
+    pub fn set_lead(&mut self, lead: f32, cx: &mut Context<Self>) {
+        if self.lead != lead {
+            self.lead = lead;
+            cx.notify();
+        }
     }
 
     /// Vrai si la bande sous la ligne lue est montrée (le réglage « règle »).
@@ -1013,7 +1048,7 @@ impl ReadingView {
     ) -> Plan {
         self.bounds = Some(bounds);
         self.palette = p;
-        let (column_x, width) = column(bounds.size.width.as_f32());
+        let (column_x, width) = column_after(bounds.size.width.as_f32(), self.lead);
         self.ensure_layout(width, window);
         let animate = self.snapshot.playing && !reduce;
         self.place(false, animate, now);

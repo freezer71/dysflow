@@ -106,7 +106,7 @@ impl<T> Choice<T> {
 /// description 12 `muted`), le contrôle à droite, 20 entre eux et un ressort
 /// de 12 au moins ; marges 20 × 14, 56 de haut au moins ; un filet de 1 en
 /// retrait de 20 au-dessus, sauf la première ligne d'une carte.
-fn setting_row(
+pub(super) fn setting_row(
     p: &Palette,
     first: bool,
     title: &'static str,
@@ -186,7 +186,7 @@ fn group(p: &Palette) -> gpui::Div {
 
 /// Une valeur à côté d'un contrôle (`ValueText`) : 13 `muted`, chiffres
 /// fixes, alignée à droite sur `min`.
-fn value_text(p: &Palette, text: SharedString, min: f32) -> gpui::Div {
+pub(super) fn value_text(p: &Palette, text: SharedString, min: f32) -> gpui::Div {
     div()
         .flex()
         .flex_none()

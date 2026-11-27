@@ -29,7 +29,7 @@ pub const WIDTH: f32 = 220.0;
 /// Le retrait par niveau de titre.
 const INDENT: f32 = 12.0;
 /// La hauteur d'une ligne : toutes les lignes d'une `List` ont la même.
-const ROW: f32 = 28.0;
+const ROW: f32 = 32.0;
 /// Le rayon d'une ligne.
 const RADIUS: f32 = 8.0;
 
@@ -331,6 +331,7 @@ impl Render for ContentsPanel {
                     .pl(px(16.0))
                     .pt(px(12.0))
                     .text_size(px(12.0))
+                    .line_height(px(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.chrome())
                     .child(dysflow::tr!("Contents", "Sommaire")),
@@ -339,7 +340,9 @@ impl Render for ContentsPanel {
                 div()
                     .flex_1()
                     .min_h(px(0.0))
-                    .px(px(8.0))
+                    // La liste `.sidebar` du Mac : 10 de chaque côté, 10 au-dessus.
+                    .px(px(10.0))
+                    .pt(px(10.0))
                     .pb(px(8.0))
                     .child(List::new(&self.list)),
             )
