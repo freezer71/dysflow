@@ -51,7 +51,13 @@ gpui_kit_assets::icon_assets!(
         List,
         Pencil,
         Monitor,
-        Download
+        Download,
+        // La barre latérale et les jauges des réglages.
+        Command,
+        Hand,
+        Power,
+        Zap,
+        Crosshair
     ]
 );
 
@@ -61,6 +67,16 @@ macro_rules! own_icon {
         (
             concat!("icons/", $name, ".svg"),
             include_bytes!(concat!("../assets/icons/", $name, ".svg")),
+        )
+    };
+}
+
+/// Un logo d'éditeur de `app/assets/logos`, embarqué sous `logos/logo-<nom>.svg`.
+macro_rules! own_logo {
+    ($name:literal) => {
+        (
+            concat!("logos/logo-", $name, ".svg"),
+            include_bytes!(concat!("../assets/logos/logo-", $name, ".svg")),
         )
     };
 }
@@ -91,6 +107,24 @@ const OWN_ICONS: &[(&str, &[u8])] = &[
     own_icon!("airplay-audio"),
     own_icon!("headphones"),
     own_icon!("arrow-down-right-and-arrow-up-left"),
+    // Les contrôles du Mac redessinés pour les réglages : la double flèche
+    // d'un menu local, les flèches du compteur, les ronds de la table des
+    // modèles, la croix pleine.
+    own_icon!("chevron-up-down"),
+    own_icon!("stepper-up"),
+    own_icon!("stepper-down"),
+    own_icon!("xmark-circle-fill"),
+    own_icon!("largecircle-fill-circle"),
+    own_icon!("circle"),
+    own_icon!("arrow-down-circle"),
+    // Les logos des éditeurs de modèles (`app/assets/logos`, voir NOTICE),
+    // ceux de l'app Mac sans modification.
+    own_logo!("apple"),
+    own_logo!("cohere"),
+    own_logo!("mistral"),
+    own_logo!("nvidia"),
+    own_logo!("openai"),
+    own_logo!("qwen"),
 ];
 
 /// Les icônes de l'app : celles de gpui-component, celles de la barre, et

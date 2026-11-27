@@ -182,6 +182,10 @@ if [ -n "$APP" ]; then
         cp "$licence" "$OUT/licences/"
     done
     echo "Joint : les licences OFL des polices de l'app (licences/OFL-*.txt)"
+    # Les logos des éditeurs de modèles (app/assets/logos) : NVIDIA, OpenAI,
+    # Mistral, Qwen et Cohere viennent de LobeHub Icons (MIT).
+    cp third_party/licences/lobe-icons-LICENSE "$OUT/licences/"
+    echo "Joint : la licence des logos des éditeurs (licences/lobe-icons-LICENSE)"
 fi
 echo "Joint : NOTICE, THIRD-PARTY-RUST.txt et licences/"
 
