@@ -1250,10 +1250,12 @@ impl MainWindow {
                 div()
                     .debug_selector(|| "invitation-line".to_string())
                     .text_size(px(13.0))
+                    // La ligne de SF Pro à 13 sur le Mac.
+                    .line_height(px(16.0))
                     .text_color(p.chrome())
                     .child(dysflow::tr!(
                         en = "Paste some text ({}) or drop in a file",
-                        fr = "Colle un texte ({}) ou dépose un fichier",
+                        fr = "Collez un texte ({}) ou déposez un fichier",
                         inputs::command_label("v")
                     )),
             )

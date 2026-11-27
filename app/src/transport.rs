@@ -11,7 +11,8 @@
 //! durée estimée ; la vitesse (un menu des vitesses usuelles) ; le volume,
 //! un curseur dans une bulle ; la sortie audio, un menu. Pictogrammes de
 //! 16 sur des cibles de 32 ; chiffres à chasse fixe (`tnum` de la police
-//! du système). Sans document, tout est désactivé (à 40 %, pas caché).
+//! du système). Sans document, le transport est désactivé (à 40 %, pas
+//! caché) et la frise ne répond pas ; le reste marche, comme sur le Mac.
 //!
 //! Aucun contrôle ne prend le focus au clic : un clic laisse les touches à
 //! la vue de lecture (sinon Espace rappuierait le bouton au lieu de lire).
@@ -546,7 +547,6 @@ impl ReaderBar {
             .aria_max_numeric_value(100.0)
             .flex_1()
             .min_w(px(TIMELINE_MIN))
-            .when(!enabled, |d| d.opacity(kit::DISABLED_OPACITY))
             .child(
                 Timeline::new("transport-timeline", self.snapshot.progress)
                     .marks(self.marks.clone())
@@ -578,7 +578,6 @@ impl ReaderBar {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::colors(cx).menu_ink())
                     .tooltip(dysflow::tr!("Speed (+ −)", "Vitesse (+ −)"))
-                    .enabled(self.snapshot.has_document)
                     .dropdown_menu(move |menu, _, _| {
                         SPEEDS.iter().fold(menu, |menu, &value| {
                             let session = Arc::clone(&session);
@@ -608,22 +607,19 @@ impl ReaderBar {
     /// bouge pas quand le son se coupe.
     fn volume_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.snapshot;
-        let enabled = s.has_document;
+        // Avec ou sans document, comme sur le Mac (seul le transport s'y
+        // désactive).
         let button = kit::glyph_button(
             "transport-volume",
             volume_icon(s.volume, s.muted),
-            self.volume_open && enabled,
+            self.volume_open,
             cx,
         )
         .accessibility_label(dysflow::tr!("Volume", "Volume"))
         .tooltip(dysflow::tr!("Volume", "Volume"))
-        .tab_stop(enabled)
-        .track_focus(&self.volume_focus)
-        .enabled(enabled);
+        .tab_stop(true)
+        .track_focus(&self.volume_focus);
         let trigger = div().debug_selector(|| "transport-volume".to_string());
-        if !enabled {
-            return trigger.child(button);
-        }
         let bar = cx.weak_entity();
         let opened = bar.clone();
         let session = Arc::clone(&self.session);
@@ -687,7 +683,6 @@ impl ReaderBar {
         let focus = self.focus.clone();
         let closed = self.focus.clone();
         let bar = cx.weak_entity();
-        let enabled = self.snapshot.has_document;
         div()
             .debug_selector(|| "transport-output".to_string())
             .child(
@@ -704,9 +699,8 @@ impl ReaderBar {
                     fr = "Sortie audio : {}",
                     shown
                 ))
-                .tab_stop(enabled)
+                .tab_stop(true)
                 .track_focus(&self.output_focus)
-                .enabled(enabled)
                 .dropdown_menu(move |menu, _, _| {
                     choices.iter().fold(menu, |menu, choice| {
                         let focus = focus.clone();
@@ -862,7 +856,6 @@ impl Render for ReaderBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::colors(cx);
         let s = self.snapshot.clone();
-        let enabled = s.has_document;
         let previous = self.transport_button(
             "transport-previous",
             "backward-end-fill",
@@ -928,7 +921,6 @@ impl Render for ReaderBar {
                     .font_weight(FontWeight::MEDIUM)
                     // Les chiffres ne dansent pas d'une seconde à l'autre.
                     .font_features(kit::tabular())
-                    .when(!enabled, |d| d.opacity(kit::DISABLED_OPACITY))
                     .child(elapsed_total(s.elapsed, s.total)),
             )
             .child(speed)

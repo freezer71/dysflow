@@ -1,7 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 64" width="48" height="64">
-  <!-- Sommaire (list.bullet) : trois puces et trois traits. Boîte de 24 × 32 pt (unités : demi-points), l'intitulé suit. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 47 64" width="47" height="64">
+  <!-- Sommaire (list.bullet) : trois puces et trois traits. Boîte de 23,5 × 32 pt (unités : demi-points), l'intitulé suit. -->
+  <g transform="translate(-2 0)">
   <circle cx="5.5" cy="25" r="1.7"/>
   <circle cx="5.5" cy="32.7" r="1.7"/>
   <circle cx="5.5" cy="40.4" r="1.7"/>
   <path d="M10 25 H29.5 M10 32.7 H29.5 M10 40.4 H29.5" stroke="black" stroke-width="1.9"/>
+  </g>
 </svg>

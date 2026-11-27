@@ -153,19 +153,19 @@ pub struct HeaderIcon {
 pub const PASTE_ICON: HeaderIcon = HeaderIcon {
     name: "doc-on-clipboard",
     width: 24.0,
-    center: 8.9,
+    center: 8.4,
 };
 /// Sommaire (`list.bullet`).
 pub const CONTENTS_ICON: HeaderIcon = HeaderIcon {
     name: "list-bullet",
-    width: 24.0,
-    center: 9.0,
+    width: 23.5,
+    center: 8.0,
 };
 /// Rechercher (`magnifyingglass`).
 pub const SEARCH_ICON: HeaderIcon = HeaderIcon {
     name: "magnifyingglass",
-    width: 24.0,
-    center: 8.5,
+    width: 23.5,
+    center: 7.0,
 };
 /// Modifier (`pencil`).
 pub const EDIT_ICON: HeaderIcon = HeaderIcon {
