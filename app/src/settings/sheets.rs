@@ -1239,6 +1239,11 @@ impl SettingsPage {
                                         .child(detail),
                                 )
                             })
+                            // Les jauges de la table, comme la feuille du Mac.
+                            .when_some(
+                                models::Score::of(&m.id).filter(|_| !m.system),
+                                |this, score| this.child(models::gauges(score, p)),
+                            )
                             .when(!m.summary.is_empty(), |this| {
                                 this.child(
                                     div()

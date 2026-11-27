@@ -247,7 +247,7 @@ fn gauge(icon: IconName, value: u32, english: Option<bool>, p: &Palette) -> impl
 }
 
 /// Les jauges d'un modèle de dictée, côte à côte.
-fn gauges(score: Score, p: &Palette) -> impl IntoElement {
+pub(super) fn gauges(score: Score, p: &Palette) -> impl IntoElement {
     div()
         .flex()
         .items_center()
