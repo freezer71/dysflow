@@ -206,6 +206,31 @@ fn e_opens_editor_with_markdown(cx: &mut TestAppContext) {
     );
 }
 
+/// Le cadre de l'éditeur est celui du texte (`TextEditingView.swift`) :
+/// la colonne de lecture, calculée sur sa propre largeur ; la marge de 8
+/// du champ aligne son texte sur celui de la lecture.
+#[gpui::test]
+fn editor_sits_in_the_reading_column(cx: &mut TestAppContext) {
+    let session = session();
+    open_text(&session, "Un. Deux.");
+    let (main, cx) = window(cx, &session);
+    open_editor(&main, cx);
+    let frame = cx.debug_bounds("editor").expect("le cadre de l'éditeur");
+    let (column_x, column_width) = dysflow_app::reading::column(frame.size.width.as_f32());
+    let text = cx.debug_bounds("editor-text").expect("le champ");
+    let expected = frame.origin.x.as_f32() + column_x - 8.0;
+    assert!(
+        (text.origin.x.as_f32() - expected).abs() <= 1.0,
+        "le champ à {:?}, la colonne à {expected}",
+        text.origin.x
+    );
+    assert!((text.size.width.as_f32() - (column_width + 16.0)).abs() <= 1.0);
+    assert!(
+        (text.origin.y.as_f32() - (frame.origin.y.as_f32() + dysflow_app::reading::TOP)).abs()
+            <= 1.0
+    );
+}
+
 /// Sans document, `e` n'ouvre rien.
 #[gpui::test]
 fn e_without_a_document_opens_nothing(cx: &mut TestAppContext) {
@@ -598,8 +623,8 @@ fn e_right_after_a_paste_opens_and_keeps_the_editor(cx: &mut TestAppContext) {
     assert!(editing(&main, cx), "l'éditeur reste ouvert");
 }
 
-/// L'éditeur ouvert depuis les réglages prend leur place : l'écrou de la
-/// barre ne les montre plus ouverts.
+/// L'éditeur ouvert depuis les réglages prend leur place : le bouton des
+/// réglages de l'en-tête ne les montre plus ouverts.
 #[gpui::test]
 fn editing_from_the_settings_resets_the_gear(cx: &mut TestAppContext) {
     let session = session();

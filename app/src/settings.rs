@@ -31,13 +31,12 @@ use dysflow::reader::settings::{SettingsPatch, SettingsView, VoiceChoice, VoiceM
 use dysflow::reader::view::Snapshot;
 use dysflow::tr;
 use gpui::{
-    div, prelude::*, px, Anchor, App, Context, ElementId, Entity, EventEmitter, FocusHandle,
-    FontWeight, IntoElement, KeyDownEvent, SharedString, Subscription, Window,
+    div, prelude::*, px, Anchor, App, Context, Entity, EventEmitter, FocusHandle, IntoElement,
+    KeyDownEvent, SharedString, Subscription, Window,
 };
-use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::slider::{Slider, SliderEvent, SliderState};
-use gpui_component::{Disableable, Icon, Sizable};
+use gpui_component::{Icon, Sizable};
 use gpui_kit_assets::IconName;
 
 use crate::fonts;
@@ -742,42 +741,6 @@ pub fn tabular() -> gpui::FontFeatures {
     gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
-/// Un bouton plein (`NotionButtonStyle`, `Kit.swift:293-351`) : 13, 32 de
-/// haut, marges 16, rayon 10. L'action principale à l'encre (88 % au
-/// survol, `primary_pressed` à l'appui) ; un bouton secondaire sur
-/// `control`, puis `hover`, puis `selected`. Désactivé, à 45 %.
-fn notion_button(id: impl Into<ElementId>, primary: bool, enabled: bool, cx: &App) -> Button {
-    let p = theme::colors(cx);
-    let variant = if primary {
-        ButtonCustomVariant::new(cx)
-            .color(p.primary())
-            .foreground(p.on_primary())
-            .hover(p.primary().opacity(0.88))
-            .active(p.primary_pressed())
-    } else {
-        ButtonCustomVariant::new(cx)
-            .color(p.control())
-            .foreground(p.ink())
-            .hover(p.hover())
-            .active(p.selected())
-    };
-    Button::new(id)
-        .custom(variant)
-        // À cette taille, le texte est celui de l'interface (13).
-        .with_size(px(kit::GLYPH / 0.75))
-        .h(px(32.0))
-        .px(px(16.0))
-        .rounded(px(kit::RADIUS))
-        .font_weight(if primary {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .cursor_pointer()
-        .disabled(!enabled)
-        .when(!enabled, |b| b.opacity(0.45).cursor_default())
-}
-
 /// Un choix d'un menu local : sa valeur, son intitulé, ce qui le nomme
 /// pour les essais (`{menu}-{key}`) et, pour une police, sa famille.
 struct Choice<T> {
@@ -1014,12 +977,12 @@ impl SettingsPage {
         );
         let previewing = self.previewing();
         let listen = if previewing {
-            notion_button("settings-stop", true, true, cx)
+            kit::button("settings-stop", kit::Kind::Primary, true, cx)
                 .icon(Icon::new(IconName::Square).with_size(px(12.0)))
                 .label(tr!("Stop", "Arrêter"))
                 .on_click(cx.listener(|page, _, _, cx| page.stop_listening(cx)))
         } else {
-            notion_button("settings-listen", true, true, cx)
+            kit::button("settings-listen", kit::Kind::Primary, true, cx)
                 .icon(Icon::new(IconName::Play).with_size(px(12.0)))
                 .label(tr!("Listen", "Écouter"))
                 .tooltip(tr!(
@@ -1154,14 +1117,14 @@ impl SettingsPage {
                 kit::value_text(p, format!("{percent} %").into()).into_any_element()
             } else if m.installed {
                 let id = m.id.clone();
-                notion_button(("settings-use", i), false, true, cx)
+                kit::button(("settings-use", i), kit::Kind::Secondary, true, cx)
                     .label(tr!("Use", "Utiliser"))
                     .on_click(cx.listener(move |page, _, _, cx| page.use_model(&id, cx)))
                     .into_any_element()
             } else {
                 let id = m.id.clone();
                 let busy = download.as_ref().is_some_and(|d| d.failed.is_none());
-                notion_button(("settings-install", i), false, !busy, cx)
+                kit::button(("settings-install", i), kit::Kind::Secondary, !busy, cx)
                     .icon(Icon::new(IconName::Download).with_size(px(12.0)))
                     .label(tr!("Install", "Installer"))
                     .tooltip(tr!(

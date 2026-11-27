@@ -26,16 +26,15 @@ use dysflow::reader::command::Command;
 use dysflow::reader::editable::{editable_markdown, editable_source, resume_sentence};
 use dysflow::reader::handle::Request;
 use gpui::{
-    div, prelude::*, px, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    IntoElement, SharedString, Window,
+    div, prelude::*, px, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    SharedString, Window,
 };
-use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Enter, Escape, InputEvent, Textarea, TextareaState};
 use gpui_component::{Icon, Sizable};
 use gpui_kit_assets::IconName;
 
 use crate::session::Session;
-use crate::theme;
+use crate::{kit, reading, theme};
 
 /// Le texte à modifier, la source sous laquelle il se rouvrira, et la
 /// révision du document dont il vient.
@@ -325,33 +324,31 @@ impl TextEditor {
     }
 }
 
+/// La marge du champ (`TextEditingView.swift`) : elle aligne son texte sur
+/// celui de la lecture.
+const FIELD_PAD: f32 = 8.0;
+
 impl Render for TextEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::colors(cx);
         use dysflow::tr;
         let font = self.font.clone();
-        let keycap = |label: &'static str| {
-            div()
-                .px(px(6.0))
-                .py(px(1.0))
-                .rounded(px(5.0))
-                .bg(p.keycap())
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.chrome())
-                .child(label)
-        };
+        let keycap = |label: &'static str| kit::keycap(p, label.into());
         div()
             .id("editor")
+            .debug_selector(|| "editor".to_string())
             .flex()
             .flex_col()
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .gap(px(12.0))
-            .px(px(32.0))
-            .pt(px(24.0))
-            .pb(px(12.0))
+            // Le cadre est celui du texte : la colonne de `reading::column`,
+            // sur la largeur de l'éditeur à chaque mise en page (jamais celle
+            // de la dernière image de la lecture, qui n'est plus peinte). La
+            // marge et la largeur la plus grande de la colonne, élargies de
+            // celle du champ.
+            .pt(px(reading::TOP))
+            .px(px(reading::SIDE - FIELD_PAD))
             .bg(p.background())
             // Échap : le champ le laisse passer, l'éditeur le prend et valide
             // (« la saisie se valide », comme l'app Mac).
@@ -376,99 +373,109 @@ impl Render for TextEditor {
             }))
             .child(
                 div()
-                    .debug_selector(|| "editor-text".to_string())
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
-                    .max_w(px(760.0))
+                    .max_w(px(reading::COLUMN_MAX + 2.0 * FIELD_PAD))
                     .mx_auto()
+                    .gap(px(12.0))
                     .child(
-                        Textarea::new(&self.input)
-                            .h_full()
+                        div()
+                            .debug_selector(|| "editor-text".to_string())
+                            .flex_1()
+                            .min_h(px(0.0))
                             .w_full()
-                            .bordered(false)
-                            .p(px(16.0))
-                            .rounded(px(10.0))
-                            // En édition, le fond se teinte : on voit qu'on écrit.
-                            .bg(p.editing())
-                            .font_family(font.family)
-                            .text_size(px(font.size))
-                            .line_height(px(font.line_height))
-                            .text_color(p.text())
-                            .aria_label(tr!("Text to edit", "Texte à modifier")),
+                            .child(
+                                Textarea::new(&self.input)
+                                    .h_full()
+                                    .w_full()
+                                    .bordered(false)
+                                    .p(px(FIELD_PAD))
+                                    .rounded(px(8.0))
+                                    // En édition, le fond se teinte : on voit
+                                    // qu'on écrit.
+                                    .bg(p.editing())
+                                    .font_family(font.family)
+                                    .text_size(px(font.size))
+                                    .line_height(px(font.line_height))
+                                    .text_color(p.text())
+                                    .aria_label(tr!("Text to edit", "Texte à modifier")),
+                            ),
+                    )
+                    .child(
+                        self.bar(cx)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(keycap(tr!("Esc", "Échap")))
+                                    .child(tr!("confirm", "valider"))
+                                    .child(keycap("F6"))
+                                    .child(tr!("buttons", "boutons")),
+                            )
+                            .child(
+                                div().debug_selector(|| "editor-cancel".to_string()).child(
+                                    kit::button("editor-cancel", kit::Kind::Plain, true, cx)
+                                        .label(tr!("Cancel", "Annuler"))
+                                        .track_focus(&self.cancel_focus)
+                                        .tooltip(format!(
+                                            "{} ({})",
+                                            tr!("Forget the changes", "Oublier les modifications"),
+                                            tr!("F6, then Enter", "F6, puis Entrée")
+                                        ))
+                                        .on_click(
+                                            cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Cancel)),
+                                        ),
+                                ),
+                            )
+                            .child(
+                                div().debug_selector(|| "editor-done".to_string()).child(
+                                    kit::button("editor-done", kit::Kind::Primary, true, cx)
+                                        .label(tr!("Done", "Terminé"))
+                                        .track_focus(&self.done_focus)
+                                        .tooltip(format!(
+                                            "{} ({} {} {})",
+                                            tr!("Apply the changes", "Appliquer les modifications"),
+                                            tr!("Esc", "Échap"),
+                                            tr!("or", "ou"),
+                                            crate::inputs::command_label("↩")
+                                        ))
+                                        .on_click(
+                                            cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Done)),
+                                        ),
+                                ),
+                            ),
                     ),
             )
+    }
+}
+
+impl TextEditor {
+    /// La barre sous le texte (`EditingBar`) : en 13, « ✎ Modification du
+    /// texte » à `chrome`, puis la place laissée ; les touches et les
+    /// boutons suivent.
+    fn bar(&self, cx: &App) -> gpui::Div {
+        let p = theme::colors(cx);
+        use dysflow::tr;
+        div()
+            .debug_selector(|| "editor-bar".to_string())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(10.0))
+            .w_full()
+            .text_size(px(13.0))
+            .text_color(p.chrome())
             .child(
-                div()
-                    .debug_selector(|| "editor-bar".to_string())
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(10.0))
-                    .w_full()
-                    .max_w(px(760.0))
-                    .mx_auto()
-                    .h(px(40.0))
-                    .text_size(px(13.0))
-                    .text_color(p.chrome())
-                    .child(
-                        Icon::new(IconName::Pencil)
-                            .with_size(px(14.0))
-                            .text_color(p.chrome()),
-                    )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(tr!("Editing the text", "Modification du texte")),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(keycap(tr!("Esc", "Échap")))
-                            .child(tr!("confirms", "valide"))
-                            .child(keycap("F6"))
-                            .child(tr!("buttons", "boutons")),
-                    )
-                    .child(
-                        div().debug_selector(|| "editor-cancel".to_string()).child(
-                            Button::new("editor-cancel")
-                                .ghost()
-                                .label(tr!("Cancel", "Annuler"))
-                                .with_size(gpui_component::Size::Medium)
-                                .h(px(32.0))
-                                .rounded(px(10.0))
-                                .track_focus(&self.cancel_focus)
-                                .tooltip(format!(
-                                    "{} ({})",
-                                    tr!("Forget the changes", "Oublier les modifications"),
-                                    tr!("F6, then Enter", "F6, puis Entrée")
-                                ))
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Cancel))),
-                        ),
-                    )
-                    .child(
-                        div().debug_selector(|| "editor-done".to_string()).child(
-                            Button::new("editor-done")
-                                .primary()
-                                .label(tr!("Done", "Terminé"))
-                                .with_size(gpui_component::Size::Medium)
-                                .h(px(32.0))
-                                .rounded(px(10.0))
-                                .track_focus(&self.done_focus)
-                                .tooltip(format!(
-                                    "{} ({} {} {})",
-                                    tr!("Apply the changes", "Appliquer les modifications"),
-                                    tr!("Esc", "Échap"),
-                                    tr!("or", "ou"),
-                                    crate::inputs::command_label("↩")
-                                ))
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Done))),
-                        ),
-                    ),
+                Icon::new(IconName::Pencil)
+                    .with_size(px(14.0))
+                    .text_color(p.chrome()),
             )
+            .child(div().child(tr!("Editing the text", "Modification du texte")))
+            .child(div().flex_1().min_w(px(8.0)))
     }
 }
 

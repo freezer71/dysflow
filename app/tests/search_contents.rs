@@ -493,6 +493,21 @@ fn contents_lists_sections_and_marks_current(cx: &mut TestAppContext) {
     assert!(reading_focused(&main, cx));
 }
 
+/// Le sommaire est une carte de 220 posée à gauche du texte
+/// (`Sidebar.swift`), dans les marges du panneau, à 20 du texte.
+#[gpui::test]
+fn contents_is_a_card_beside_the_text(cx: &mut TestAppContext) {
+    let session = session();
+    open_text(&session, SECTIONS);
+    let (_main, cx) = window(cx, &session);
+    cx.simulate_keystrokes("t");
+    draw(cx);
+    let panel = cx.debug_bounds("contents-panel").expect("le sommaire");
+    assert_eq!(panel.size.width, px(220.0));
+    // À 1 près : le filet du cadre, sur le Mac.
+    assert!((panel.origin.x.as_f32() - dysflow_app::frame::PANEL_PAD).abs() <= 1.0);
+}
+
 #[gpui::test]
 fn choosing_a_section_seeks(cx: &mut TestAppContext) {
     let session = session();

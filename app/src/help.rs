@@ -5,9 +5,10 @@
 //! vérifie qu'elles mènent bien à une action de `keymap`, et que chaque
 //! action du clavier a sa ligne.
 
-use gpui::{div, prelude::*, px, IntoElement, SharedString};
+use gpui::{div, point, prelude::*, px, BoxShadow, FontWeight, IntoElement, SharedString};
 
 use crate::keymap::{KeyPress, Modifier};
+use crate::kit;
 use crate::theme::Palette;
 
 pub struct HelpRow {
@@ -168,87 +169,100 @@ pub fn editor_rows(modifier: Modifier) -> Vec<(String, &'static str)> {
     ]
 }
 
-/// Une ligne de l'aide : la touche dans sa pastille, puis ce qu'elle fait.
-fn key_line(row: HelpRow, p: &Palette) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(16.0))
-        .py(px(3.0))
-        .child(
-            div().w(px(104.0)).flex().child(
+/// Une ligne de la grille : la touche (`kit::keycap`), puis ce qu'elle
+/// fait, en 13 `chrome`. Deux cellules, à poser dans la grille.
+fn key_cells(keys: String, label: &'static str, p: &Palette) -> [gpui::Div; 2] {
+    [
+        div()
+            .flex()
+            .items_center()
+            .child(kit::keycap(p, SharedString::from(keys))),
+        div()
+            .flex()
+            .items_center()
+            .min_w(px(0.0))
+            .text_size(px(13.0))
+            .text_color(p.chrome())
+            .child(
                 div()
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(6.0))
-                    .bg(p.keycap())
-                    .text_color(p.text())
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child(SharedString::from(row.keys)),
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(label),
             ),
-        )
-        .child(div().text_color(p.chrome()).child(row.label))
+    ]
 }
 
-/// La carte de l'aide, centrée sur la lecture. Trop haute pour la fenêtre,
-/// elle défile entre son titre et son pied. Les touches de l'éditeur
+/// La carte de l'aide (`PanelContent.swift:80-144`), centrée sur la
+/// lecture, sans voile : un clic à côté va au texte. Elle prend la largeur
+/// de son contenu, au plus celle de la place laissée (16 tout autour) ; trop
+/// haute, elle défile entre son titre et son pied. Les touches de l'éditeur
 /// suivent celles du lecteur, sous leur propre titre.
 pub fn card(modifier: Modifier, p: &Palette) -> impl IntoElement {
-    let keys = rows(modifier).into_iter().map(|row| key_line(row, p));
-    let editor = editor_rows(modifier).into_iter().map(|(keys, label)| {
-        key_line(
-            HelpRow {
-                keys,
-                label,
-                presses: Vec::new(),
-            },
-            p,
-        )
-    });
+    let keys = rows(modifier)
+        .into_iter()
+        .flat_map(|row| key_cells(row.keys, row.label, p));
+    let editor = editor_rows(modifier)
+        .into_iter()
+        .flat_map(|(keys, label)| key_cells(keys, label, p));
     div()
         .id("aide")
+        .debug_selector(|| "help-card".to_string())
         .flex()
         .flex_col()
         .gap(px(12.0))
+        .max_w_full()
         .max_h_full()
-        .w(px(460.0))
         .p(px(20.0))
-        .rounded(px(16.0))
+        .rounded(px(kit::CARD_RADIUS))
         .bg(p.background())
         .border_1()
         .border_color(p.border())
-        .shadow_lg()
-        .text_size(px(13.0))
+        .shadow(vec![BoxShadow {
+            color: p.shadow(),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(18.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }])
+        .text_color(p.text())
         .child(
             div()
-                .text_size(px(15.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(p.text())
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
                 .child(dysflow::tr!("Shortcuts", "Raccourcis")),
         )
         .child(
             div()
                 .id("aide-touches")
-                .flex()
-                .flex_col()
                 .flex_shrink(1.0)
                 .min_h(px(0.0))
                 .overflow_y_scroll()
-                .children(keys)
                 .child(
+                    // Deux colonnes à la largeur de leur contenu, 18 × 7.
                     div()
-                        .pt(px(10.0))
-                        .pb(px(2.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(p.text())
-                        .child(dysflow::tr!("In the editor (e)", "Dans l'éditeur (e)")),
-                )
-                .children(editor),
+                        .grid()
+                        .grid_cols_max_content(2)
+                        .gap_x(px(18.0))
+                        .gap_y(px(7.0))
+                        .children(keys)
+                        .child(
+                            div()
+                                .col_span_full()
+                                .pt(px(5.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.chrome())
+                                .child(dysflow::tr!("In the editor (e)", "Dans l'éditeur (e)")),
+                        )
+                        .children(editor),
+                ),
         )
         .child(
             div()
                 .text_size(px(12.0))
-                .text_color(p.muted())
+                .text_color(p.chrome())
                 .child(dysflow::tr!("? or Esc to close", "? ou Échap pour fermer")),
         )
 }

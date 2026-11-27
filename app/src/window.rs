@@ -37,7 +37,7 @@ use gpui::{
 use gpui_component::Sizable;
 use gpui_kit_assets::IconName;
 
-use crate::contents::{ContentsEvent, ContentsPanel};
+use crate::contents::{self, ContentsEvent, ContentsPanel};
 use crate::editor::{ask_draft, play_if_paused, EditorEvent, Outcome, TextEditor};
 use crate::frame::{self, BOTTOM_PAD, HEADER_TOP, PANEL_PAD, PANEL_RADIUS, STACK_GAP};
 use crate::help;
@@ -1395,6 +1395,8 @@ impl Render for MainWindow {
             .when(!has_document && self.opening.is_none(), |this| {
                 this.child(self.invitation(cx))
             })
+            // L'aide, sans voile (`PanelContent.swift`) : hors de la carte,
+            // rien ne prend le clic, il va au texte.
             .when(self.help, |this| {
                 this.child(
                     div()
@@ -1458,11 +1460,29 @@ impl Render for MainWindow {
                     .flex_1()
                     .min_h(px(0.0))
                     .mt(px(STACK_GAP))
+                    // Le sommaire, une carte posée à gauche du texte, dans
+                    // la marge du panneau (`ReaderView.swift:16-19`). Le
+                    // cadre du texte compte déjà cette marge (`reading::SIDE`) :
+                    // il recule d'autant pour rester à 20 du sommaire.
                     .when(self.panel == Some(Panel::Contents), |this| {
-                        this.child(self.contents.clone())
+                        this.child(
+                            div()
+                                .flex_none()
+                                .ml(px(PANEL_PAD))
+                                .child(self.contents.clone()),
+                        )
                     })
-                    .when(self.editing(), |this| this.child(self.editor.clone()))
-                    .when(!self.editing(), |this| this.child(reading))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .when(self.panel == Some(Panel::Contents), |this| {
+                                this.ml(px(contents::GAP - PANEL_PAD))
+                            })
+                            .when(self.editing(), |this| this.child(self.editor.clone()))
+                            .when(!self.editing(), |this| this.child(reading)),
+                    )
                     .when(self.panel == Some(Panel::Settings), |this| {
                         this.child(self.settings.clone())
                     }),

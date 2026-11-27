@@ -102,6 +102,57 @@ impl BarButton for Button {
     }
 }
 
+/// Le genre d'un bouton de l'interface (`NotionButtonStyle.Kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// L'action principale, à l'encre.
+    Primary,
+    /// Un bouton plein, sur `control`.
+    Secondary,
+    /// Un bouton sans fond au repos.
+    Plain,
+}
+
+/// Un bouton de l'interface (`NotionButtonStyle`, `Kit.swift:293-351`) :
+/// 13, 32 de haut, marges 16, rayon 10. L'action principale à l'encre
+/// (88 % au survol, `primary_pressed` à l'appui) ; un bouton secondaire
+/// sur `control`, un bouton plain transparent, puis `hover` au survol et
+/// `selected` à l'appui. Désactivé, à 45 %.
+pub fn button(id: impl Into<ElementId>, kind: Kind, enabled: bool, cx: &App) -> Button {
+    let p = theme::colors(cx);
+    let variant = match kind {
+        Kind::Primary => ButtonCustomVariant::new(cx)
+            .color(p.primary())
+            .foreground(p.on_primary())
+            .hover(p.primary().opacity(0.88))
+            .active(p.primary_pressed()),
+        Kind::Secondary | Kind::Plain => ButtonCustomVariant::new(cx)
+            .color(if kind == Kind::Plain {
+                gpui::transparent_black()
+            } else {
+                p.control()
+            })
+            .foreground(p.ink())
+            .hover(p.hover())
+            .active(p.selected()),
+    };
+    Button::new(id)
+        .custom(variant)
+        // À cette taille, le texte est celui de l'interface (13).
+        .with_size(px(GLYPH / 0.75))
+        .h(px(32.0))
+        .px(px(16.0))
+        .rounded(px(RADIUS))
+        .font_weight(if kind == Kind::Primary {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .cursor_pointer()
+        .disabled(!enabled)
+        .when(!enabled, |b| b.opacity(0.45).cursor_default())
+}
+
 /// L'échelle des textes de l'interface (`Kit.swift:50-57`) : 13 pour tout
 /// ce qu'on lit, jamais moins de 12. Chaque taille avec sa graisse.
 pub mod typo {

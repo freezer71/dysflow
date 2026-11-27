@@ -1,6 +1,7 @@
 //! Le sommaire : la liste des titres du document (`List` de gpui-component),
-//! en retrait selon leur niveau, la section lue marquée d'un repère et en
-//! gras (pas seulement par la couleur).
+//! en retrait selon leur niveau, sur une carte posée à gauche du texte
+//! (`Sidebar.swift`). La section lue prend le fond plein `selected` ; le
+//! curseur du clavier, l'anneau du focus.
 //!
 //! ↑ ↓ parcourent la liste quand elle a le focus, Entrée ou un clic mènent
 //! au titre (`Command::SeekTo`) ; un titre sans phrase est désactivé : ni
@@ -19,13 +20,20 @@ use gpui::{
 use gpui_component::list::{List, ListDelegate, ListEvent, ListItem, ListState};
 use gpui_component::IndexPath;
 
+use crate::kit;
 use crate::session::Session;
 use crate::theme;
 
+/// La largeur du sommaire (`Sidebar.swift`).
+pub const WIDTH: f32 = 220.0;
+/// L'espace entre le sommaire et le cadre du texte (`ReaderView.swift`).
+pub const GAP: f32 = 20.0;
 /// Le retrait par niveau de titre.
-const INDENT: f32 = 14.0;
+const INDENT: f32 = 12.0;
 /// La hauteur d'une ligne : toutes les lignes d'une `List` ont la même.
-const ROW: f32 = 32.0;
+const ROW: f32 = 28.0;
+/// Le rayon d'une ligne.
+const RADIUS: f32 = 8.0;
 
 /// Une ligne du sommaire.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +81,8 @@ pub enum ContentsEvent {
 pub struct ContentsDelegate {
     rows: Vec<ContentsRow>,
     selected: Option<usize>,
+    /// Le focus de la liste : le curseur ne se montre que quand elle l'a.
+    focus: Option<FocusHandle>,
 }
 
 impl ListDelegate for ContentsDelegate {
@@ -85,26 +95,17 @@ impl ListDelegate for ContentsDelegate {
     fn render_item(
         &mut self,
         ix: IndexPath,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
         let p = theme::colors(cx);
         let i = ix.row;
         let row = self.rows.get(i)?;
         let enabled = row.enabled();
-        let selected = self.selected == Some(i);
+        // Le curseur du clavier : l'anneau du focus, quand la liste l'a.
+        let ringed =
+            self.selected == Some(i) && self.focus.as_ref().is_some_and(|f| f.is_focused(window));
         let indent = f32::from(row.level.saturating_sub(1)) * INDENT;
-        // Le repère de la section lue : une barre d'accent à gauche, avec
-        // le titre en gras.
-        let marker = div()
-            .flex_none()
-            .w(px(3.0))
-            .h(px(16.0))
-            .rounded(px(2.0))
-            .when(row.current, |this| {
-                this.bg(p.accent())
-                    .debug_selector(|| "contents-marker".to_string())
-            });
         let title = div()
             .debug_selector(move || format!("contents-title-{i}"))
             .min_w(px(0.0))
@@ -112,12 +113,13 @@ impl ListDelegate for ContentsDelegate {
             .text_ellipsis()
             .whitespace_nowrap()
             .ml(px(indent))
-            .font_weight(if row.current {
-                FontWeight::SEMIBOLD
+            .text_color(if !enabled {
+                p.muted()
+            } else if row.current {
+                p.ink()
             } else {
-                FontWeight::NORMAL
+                p.text()
             })
-            .text_color(if enabled { p.text() } else { p.muted() })
             .child(if row.title.trim().is_empty() {
                 dysflow::tr!("Untitled", "Sans titre").to_string()
             } else {
@@ -138,24 +140,33 @@ impl ListDelegate for ContentsDelegate {
                 .accessibility_label(label)
                 .disabled(!enabled)
                 .h(px(ROW))
-                .px(px(8.0))
-                .py(px(0.0))
-                .rounded(px(8.0))
-                .text_size(px(14.0))
-                // Une ligne désactivée n'a pas de fond choisi : un filet
-                // dit où est la sélection au clavier.
-                .when(!enabled && selected, |this| {
-                    this.border_1().border_color(p.focus())
+                .p(px(0.0))
+                .rounded(px(RADIUS))
+                .text_size(px(13.0))
+                // Le filet est toujours là, transparent hors du curseur :
+                // la ligne ne bouge pas quand il passe.
+                .border_1()
+                .border_color(if ringed {
+                    p.focus()
+                } else {
+                    gpui::transparent_black()
                 })
                 .child(
+                    // La section lue : le fond plein `selected`, qui porte
+                    // le repère.
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .h(px(ROW - 2.0))
+                        .px(px(7.0))
+                        .rounded(px(RADIUS - 1.0))
+                        .when(row.current, |this| {
+                            this.bg(p.selected())
+                                .debug_selector(|| "contents-marker".to_string())
+                        })
                         .when(!enabled, |this| {
                             this.debug_selector(move || format!("contents-disabled-{i}"))
                         })
-                        .child(marker)
                         .child(title),
                 ),
         )
@@ -168,10 +179,12 @@ impl ListDelegate for ContentsDelegate {
     ) -> impl IntoElement {
         let p = theme::colors(cx);
         div()
-            .px(px(16.0))
-            .py(px(8.0))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
             .text_size(px(13.0))
-            .text_color(p.muted())
+            .text_color(p.chrome())
             .child(dysflow::tr!("No headings", "Aucun titre"))
     }
 
@@ -200,8 +213,13 @@ impl ContentsPanel {
         let delegate = ContentsDelegate {
             rows: Vec::new(),
             selected: None,
+            focus: None,
         };
-        let list = cx.new(|cx| ListState::new(delegate, window, cx));
+        let list = cx.new(|cx| {
+            let mut list = ListState::new(delegate, window, cx);
+            list.delegate_mut().focus = Some(list.focus_handle(cx));
+            list
+        });
         let subscription = cx.subscribe(&list, |this: &mut Self, list, event: &ListEvent, cx| {
             match event {
                 ListEvent::Confirm(ix) => {
@@ -297,22 +315,21 @@ impl ContentsPanel {
 impl Render for ContentsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::colors(cx);
-        div()
+        // Une carte posée à côté du texte (`Sidebar.swift`, `PanelSurface`) :
+        // `surface`, rayon 16, le filet `edge` en contraste.
+        kit::card(p)
             .id("contents")
-            .flex()
-            .flex_col()
+            .debug_selector(|| "contents-panel".to_string())
             .flex_none()
-            .w(px(256.0))
+            .w(px(WIDTH))
             .h_full()
+            .gap(px(4.0))
             .bg(p.surface())
-            .border_r_1()
-            .border_color(p.border())
             .child(
                 div()
                     .flex_none()
-                    .px(px(16.0))
-                    .pt(px(14.0))
-                    .pb(px(6.0))
+                    .pl(px(16.0))
+                    .pt(px(12.0))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.chrome())

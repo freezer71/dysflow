@@ -312,6 +312,39 @@ fn help_lists_every_key(cx: &mut TestAppContext) {
     assert_eq!(cx.windows().len(), 1);
 }
 
+/// L'aide n'a pas de voile (`PanelContent.swift:80-144`) : une carte
+/// centrée, et un clic sur le texte à côté va à la lecture.
+#[gpui::test]
+fn help_has_no_veil(cx: &mut TestAppContext) {
+    let session = session();
+    let text: Vec<String> = (0..60).map(|i| format!("Phrase {i}.")).collect();
+    open_text(&session, &text.join(" "));
+    let (main, cx) = window(cx, &session, None);
+    tick(cx);
+    cx.simulate_keystrokes("shift-/->?");
+    draw(cx);
+    main.read_with(cx, |m, _| assert!(m.help_visible()));
+    let card = cx.debug_bounds("help-card").expect("la carte de l'aide");
+    // Une phrase du texte, hors de la carte et autre que la phrase lue.
+    let reading = main.read_with(cx, |m, _| m.reading().clone());
+    let (sentence, at) = (1..60)
+        .find_map(|sentence| {
+            let at = reading.read_with(cx, |v, _| v.word_position(sentence, 0))?;
+            (!card.contains(&at)).then_some((sentence, at))
+        })
+        .expect("une phrase à côté de la carte");
+    cx.simulate_click(at, Modifiers::none());
+    wait_for(&session, "le clic à côté de l'aide", |s| {
+        s.sentence == sentence
+    });
+    tick(cx);
+    let focus = main.read_with(cx, |m, _| m.focus_handle().clone());
+    assert!(
+        cx.update(|window, _| focus.is_focused(window)),
+        "les touches vont à la lecture"
+    );
+}
+
 /// Toutes les actions que `keymap` donne, sur toutes les touches nommées et
 /// tous les caractères ASCII imprimables, seuls, avec Maj ou avec la touche
 /// de commande.
