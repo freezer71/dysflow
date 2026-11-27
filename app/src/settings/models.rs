@@ -13,7 +13,7 @@ use gpui::{div, prelude::*, px, svg, Context, FontWeight, Hsla, Role, SharedStri
 use gpui_component::{Icon, Sizable};
 use gpui_kit_assets::IconName;
 
-use super::{controls, SettingsPage};
+use super::{controls, SettingsPage, System};
 use crate::kit;
 use crate::theme::Palette;
 
@@ -147,7 +147,10 @@ impl Score {
     pub fn of(id: &str) -> Option<Score> {
         let s = |wer, french, rtfx| Some(Score { wer, french, rtfx });
         match id {
-            "parakeet_tdt_v3" => s(4.68, true, Some(6132.0)),
+            // Le même modèle en int8 sur le processeur : les scores sont
+            // ceux des poids d'origine, comme pour chaque version réduite
+            // (`ModelScores.swift`).
+            "parakeet_tdt_v3" | "parakeet_tdt_v3_int8" => s(4.68, true, Some(6132.0)),
             "phonon_2" => s(6.87, false, Some(1967.0)),
             "whisper_tiny_4bit" => s(41.4, true, None),
             "whisper_small_4bit" => s(15.0, true, None),
@@ -305,10 +308,52 @@ pub enum Table {
     Dictation,
 }
 
-/// Les lignes de la dictée : « Dictée de macOS » en tête (utilisée : l'app
-/// GPUI ne dicte qu'avec elle), puis les modèles de dictée
-/// (`DictationRows.rows`).
-pub fn dictation_rows(all: &[VoiceModel]) -> Vec<VoiceModel> {
+/// Les paquets de dictée que le moteur de `system` calculera, à montrer à
+/// la place de ceux du lecteur : hors Mac, ceux d'ONNX Runtime sur le
+/// processeur (Parakeet v3 · int8), même si ce binaire, sans `stt-sherpa`,
+/// ne sait pas encore les charger. Sur le Mac, aucun : le lecteur donne les
+/// siens.
+pub fn system_dictation(system: System) -> Vec<&'static dysflow::models::ModelPackage> {
+    match system {
+        System::Mac => Vec::new(),
+        System::Other => dysflow::models::dictation_for(&[dysflow::compute::Accelerator::OrtCpu]),
+    }
+}
+
+/// Le catalogue que la page montre : celui du lecteur, dont les modèles de
+/// dictée sont, hors Mac, ceux de `system_dictation` décrits par `describe`
+/// (`voice_model`). La lecture garde ceux du lecteur.
+pub fn with_system_dictation(
+    system: System,
+    reader: Vec<VoiceModel>,
+    describe: impl Fn(&dysflow::models::ModelPackage) -> VoiceModel,
+) -> Vec<VoiceModel> {
+    match system {
+        System::Mac => reader,
+        System::Other => reader
+            .into_iter()
+            .filter(|m| m.kind != "dictation")
+            .chain(system_dictation(system).into_iter().map(describe))
+            .collect(),
+    }
+}
+
+/// Les lignes de la dictée (`DictationRows.rows`). Sur le Mac, « Dictée de
+/// macOS » en tête (utilisée : l'app GPUI ne dicte qu'avec elle), puis les
+/// modèles de dictée. Ailleurs, aucune dictée du système : les modèles
+/// seuls, aucun utilisé (l'app n'y dicte pas encore).
+pub fn dictation_rows(all: &[VoiceModel], system: System) -> Vec<VoiceModel> {
+    let models = all
+        .iter()
+        .filter(|m| m.kind == "dictation")
+        .cloned()
+        .map(|mut m| {
+            m.active = false;
+            m
+        });
+    if system == System::Other {
+        return models.collect();
+    }
     let system = VoiceModel {
         id: SYSTEM_DICTATION.into(),
         name: tr!("macOS dictation", "Dictée de macOS").into(),
@@ -333,17 +378,14 @@ pub fn dictation_rows(all: &[VoiceModel]) -> Vec<VoiceModel> {
         system: true,
         has_files: false,
     };
-    std::iter::once(system)
-        .chain(
-            all.iter()
-                .filter(|m| m.kind == "dictation")
-                .cloned()
-                .map(|mut m| {
-                    m.active = false;
-                    m
-                }),
-        )
-        .collect()
+    std::iter::once(system).chain(models).collect()
+}
+
+/// La dictée de `system` ne se choisit, ne se télécharge ni ne se supprime
+/// encore : hors Mac, le lecteur de l'app ne connaît pas ses paquets
+/// (`Reader::package`).
+pub fn dictation_frozen(system: System) -> bool {
+    system == System::Other
 }
 
 /// La taille montrée : celle sur le disque, sinon celle à télécharger ; le
@@ -364,7 +406,7 @@ impl SettingsPage {
         let all = self.catalog().models;
         match table {
             Table::Speech => all.into_iter().filter(|m| m.kind == "speech").collect(),
-            Table::Dictation => dictation_rows(&all),
+            Table::Dictation => dictation_rows(&all, self.system()),
         }
     }
 
@@ -455,6 +497,9 @@ impl SettingsPage {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let dictation = table == Table::Dictation;
+        // Hors Mac, ce binaire ne charge pas encore la dictée (`stt-sherpa`)
+        // : ni choix, ni téléchargement, ni suppression.
+        let frozen = dictation && dictation_frozen(self.system());
         // Ce qu'un clic sur la zone de choix fait. La dictée ne se choisit
         // pas dans l'app GPUI (elle ne dicte pas) : seul le téléchargement.
         #[derive(Clone, Copy, PartialEq)]
@@ -464,6 +509,7 @@ impl SettingsPage {
             Nothing,
         }
         let click = match state {
+            _ if frozen => Click::Nothing,
             RowState::System | RowState::Installed if !dictation => Click::Use,
             RowState::Missing if !busy => Click::Download,
             RowState::Failed => Click::Download,
@@ -531,6 +577,7 @@ impl SettingsPage {
         };
         let id = row.id.clone();
         let tooltip: Option<SharedString> = match click {
+            _ if frozen => Some(super::not_yet_available().into()),
             Click::Download => Some(
                 tr!(
                     en = "Download {} ({})",
@@ -681,8 +728,9 @@ impl SettingsPage {
             }
             _ => {}
         }
-        let removable = matches!(state, RowState::Installed | RowState::Used)
-            || (!row.system && row.has_files && state != RowState::Downloading);
+        let removable = !frozen
+            && (matches!(state, RowState::Installed | RowState::Used)
+                || (!row.system && row.has_files && state != RowState::Downloading));
         if removable {
             let model = row.clone();
             actions = actions.child(
@@ -763,6 +811,97 @@ mod tests {
         assert_eq!(mac_size(120_000_000_000), "120 Go");
         assert_eq!(mac_size(40_000_000), "40 Mo");
         assert_eq!(mac_size(84_300_000_000), "84,3 Go");
+    }
+
+    fn row(id: &str, kind: &str, system: bool, active: bool) -> VoiceModel {
+        VoiceModel {
+            id: id.into(),
+            name: id.into(),
+            bytes: 1,
+            installed: active,
+            active,
+            recommended: false,
+            summary: String::new(),
+            family: id.into(),
+            precision: String::new(),
+            languages_label: String::new(),
+            languages: vec!["fr".into()],
+            pace: String::new(),
+            voices_label: String::new(),
+            licenses: String::new(),
+            kind: kind.into(),
+            disk_bytes: 0,
+            system,
+            has_files: false,
+        }
+    }
+
+    /// Ce que le lecteur d'un Mac donne : la voix du système, une voix,
+    /// un modèle de dictée MLX.
+    fn reader_catalog() -> Vec<VoiceModel> {
+        vec![
+            row("system", "speech", true, true),
+            row("kokoro_82m_mlx", "speech", false, false),
+            row("parakeet_tdt_v3", "dictation", false, true),
+        ]
+    }
+
+    /// Décrit un paquet sans lire le disque.
+    fn describe(p: &dysflow::models::ModelPackage) -> VoiceModel {
+        row(p.id, "dictation", false, false)
+    }
+
+    #[test]
+    fn the_mac_keeps_its_dictation_and_the_reader_catalog() {
+        assert!(system_dictation(System::Mac).is_empty());
+        let all = with_system_dictation(System::Mac, reader_catalog(), describe);
+        assert_eq!(all, reader_catalog());
+        let rows = dictation_rows(&all, System::Mac);
+        let ids: Vec<_> = rows.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, [SYSTEM_DICTATION, "parakeet_tdt_v3"]);
+        assert!(
+            rows[0].system && rows[0].active,
+            "la dictée de macOS est utilisée"
+        );
+        assert!(!rows[1].active);
+        assert!(!dictation_frozen(System::Mac));
+    }
+
+    /// Hors Mac : pas de dictée du système, les paquets que son moteur
+    /// calculera (Parakeet v3 · int8, ONNX Runtime sur le processeur), même
+    /// si ce binaire ne les charge pas, aucun utilisé, et rien ne se choisit
+    /// ni ne se télécharge. La lecture garde le catalogue du lecteur.
+    #[test]
+    fn elsewhere_dictation_lists_the_cpu_models_none_in_use() {
+        let ids: Vec<_> = system_dictation(System::Other)
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, ["parakeet_tdt_v3_int8"]);
+        let all = with_system_dictation(System::Other, reader_catalog(), describe);
+        let speech: Vec<_> = all
+            .iter()
+            .filter(|m| m.kind == "speech")
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(speech, ["system", "kokoro_82m_mlx"]);
+        let mut used = all.clone();
+        used.iter_mut().for_each(|m| m.active = true);
+        let rows = dictation_rows(&used, System::Other);
+        let ids: Vec<_> = rows.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["parakeet_tdt_v3_int8"]);
+        assert!(rows.iter().all(|m| !m.system && !m.active));
+        assert!(dictation_frozen(System::Other));
+    }
+
+    #[test]
+    fn parakeet_int8_has_the_scores_of_its_weights() {
+        let int8 = Score::of("parakeet_tdt_v3_int8").unwrap();
+        let mlx = Score::of("parakeet_tdt_v3").unwrap();
+        assert_eq!(
+            (int8.accuracy(), int8.speed()),
+            (mlx.accuracy(), mlx.speed())
+        );
     }
 
     #[test]

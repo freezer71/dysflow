@@ -119,6 +119,25 @@ pub fn palette(cx: &App) -> &'static Palette {
     theme::palette(appearance)
 }
 
+/// Le système dont la page dit les touches, le matériel et la dictée : le
+/// Mac, ou un autre (Linux, Windows). `System::current()` dans l'app ; les
+/// essais, qui tournent sur un Mac, choisissent l'autre (`set_system`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum System {
+    Mac,
+    Other,
+}
+
+impl System {
+    pub fn current() -> System {
+        if cfg!(target_os = "macos") {
+            System::Mac
+        } else {
+            System::Other
+        }
+    }
+}
+
 /// Les sections, dans l'ordre de la barre latérale (`SettingsSection`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
@@ -140,13 +159,10 @@ impl Section {
         Section::Demarrage,
     ];
 
-    /// Les sections montrées : la Dictée n'existe que sur le Mac (là où
-    /// l'app Mac la montre, sous macOS 26).
+    /// Les sections montrées : toutes, sur chaque système. La Dictée y est
+    /// même là où l'app ne dicte pas encore (ses contrôles sont grisés).
     pub fn available() -> Vec<Section> {
-        Section::ALL
-            .into_iter()
-            .filter(|s| *s != Section::Dictee || cfg!(target_os = "macos"))
-            .collect()
+        Section::ALL.to_vec()
     }
 
     /// L'identifiant de la section (`SettingsSection.rawValue`), aussi celui
@@ -234,6 +250,8 @@ pub struct SettingsPage {
     /// Les modèles montrés à la place de ceux du lecteur (le banc de
     /// captures : ni disque, ni téléchargement).
     catalog_source: Option<CatalogSource>,
+    /// Le système dont la page parle (`System::current()`).
+    system: System,
     /// Les voix de la bibliothèque à la place de celles du lecteur (le banc
     /// de captures : pas les voix de ce Mac).
     pub(crate) library_fixture: Option<Vec<dysflow::reader::library::LibraryVoice>>,
@@ -322,6 +340,7 @@ impl SettingsPage {
                 .collect(),
             sheet: None,
             catalog_source: None,
+            system: System::current(),
             library_fixture: None,
             sheet_only: false,
             replacing: false,
@@ -360,6 +379,18 @@ impl SettingsPage {
     #[doc(hidden)]
     pub fn set_catalog_source(&mut self, source: impl Fn() -> Catalog + Send + Sync + 'static) {
         self.catalog_source = Some(Arc::new(source));
+    }
+
+    /// La page parle de `system` et non du sien : les essais montrent sur
+    /// un Mac la page de Linux et de Windows. Avant `load`.
+    #[doc(hidden)]
+    pub fn set_system(&mut self, system: System) {
+        self.system = system;
+    }
+
+    /// Le système dont la page parle.
+    pub fn system(&self) -> System {
+        self.system
     }
 
     /// Les voix de la bibliothèque viennent de `voices` (le banc de
@@ -430,18 +461,30 @@ impl SettingsPage {
     /// lecteur sur l'exécuteur d'arrière-plan.
     pub fn load(&mut self, cx: &mut Context<Self>) {
         let source = self.catalog_source.clone();
+        let system = self.system;
         let reply = self.session.post(move |reader| {
             let capabilities = reader.capabilities();
             let catalog = match &source {
                 Some(source) => source(),
-                None => Catalog {
-                    models: reader.voices(),
-                    used: dysflow::models::available_with(true)
+                None => {
+                    let mut counted = dysflow::models::available_with(true);
+                    for p in models::system_dictation(system) {
+                        if !counted.iter().any(|c| c.id == p.id) {
+                            counted.push(p);
+                        }
+                    }
+                    let used: u64 = counted
                         .into_iter()
                         .map(dysflow::models::installed_bytes)
-                        .sum(),
-                    free: dysflow::models::free_space(),
-                },
+                        .sum();
+                    Catalog {
+                        models: models::with_system_dictation(system, reader.voices(), |p| {
+                            dysflow::reader::settings::voice_model(p, "", true)
+                        }),
+                        used,
+                        free: dysflow::models::free_space(),
+                    }
+                }
             };
             Loaded {
                 values: reader.settings(),
@@ -1134,6 +1177,14 @@ pub const TITLEBAR_INSET: f32 = 44.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// La Dictée est montrée sur chaque système, même là où l'app ne dicte
+    /// pas encore.
+    #[test]
+    fn dictation_is_a_section_everywhere() {
+        assert_eq!(Section::available(), Section::ALL.to_vec());
+        assert!(Section::available().contains(&Section::Dictee));
+    }
 
     #[test]
     fn sections_keep_the_mac_order() {

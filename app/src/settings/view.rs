@@ -17,7 +17,7 @@ use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::{Disableable, Icon, Sizable};
 use gpui_kit_assets::IconName;
 
-use super::{controls, models, sheets, Section, SettingsEvent, SettingsPage};
+use super::{controls, models, sheets, Section, SettingsEvent, SettingsPage, System};
 use crate::fonts;
 use crate::kit;
 use crate::theme::Palette;
@@ -772,20 +772,17 @@ impl SettingsPage {
         vec![card.into_any_element()]
     }
 
-    fn dictation_shortcut_row(p: &'static Palette, first: bool) -> gpui::Div {
+    fn dictation_shortcut_row(p: &'static Palette, first: bool, system: System) -> gpui::Div {
         setting_row(
             p,
             first,
             tr!("Dictate", "Dicter"),
-            Some(tr!(
-                "Press once to open dictation, again to type the text where you're writing; Esc cancels. A single key (right Option…) requires Accessibility access",
-                "Un appui ouvre la dictée, un second saisit le texte là où vous écrivez ; Échap annule. Une touche seule (Option droite…) demande l'Accessibilité"
-            )),
+            Some(texts::dictation_shortcut_detail(system)),
             controls::unavailable(
                 "settings-shortcut-dictation-why",
                 controls::shortcut_field(
                     "settings-shortcut-dictation",
-                    tr!("Right Option or ⌃⌥D", "Option droite ou ⌃⌥D").into(),
+                    texts::dictation_shortcut(system).into(),
                     tr!("Dictation shortcut", "Raccourci de la dictée"),
                     super::not_yet_available().into(),
                     p,
@@ -826,12 +823,12 @@ impl SettingsPage {
                     .label(tr!("Browse models…", "Parcourir les modèles…"))
                     .on_click(cx.listener(|page, _, window, cx| page.open_sheet(sheets::SheetKind::Models, window, cx))),
             ))
-            .child(Self::dictation_shortcut_row(p, false))
+            .child(Self::dictation_shortcut_row(p, false, self.system()))
             .child(setting_row(
                 p,
                 false,
                 tr!("Language", "Langue"),
-                Some(tr!("Recognized on your Mac: nothing leaves it.", "Reconnue sur votre Mac : rien n'en sort.")),
+                Some(texts::dictation_language_detail(self.system())),
                 Self::unavailable_menu(
                     "settings-dictation-language",
                     tr!("French", "Français"),
@@ -845,15 +842,12 @@ impl SettingsPage {
                 p,
                 false,
                 tr!("Microphone", "Micro"),
-                Some(tr!(
-                    "The microphone of Bluetooth headphones switches them to call mode: music cuts out and comes back muffled. The Mac microphone avoids it",
-                    "Le micro d'écouteurs Bluetooth les fait passer en mode appel : la musique se coupe et revient étouffée. Le micro du Mac l'évite"
-                )),
+                Some(texts::microphone_detail(self.system())),
                 Self::unavailable_menu(
                     "settings-dictation-microphone",
-                    tr!("Mac microphone with Bluetooth headphones", "Micro du Mac avec des écouteurs Bluetooth"),
+                    texts::microphone_choice(self.system()),
                     &[
-                        tr!("Mac microphone with Bluetooth headphones", "Micro du Mac avec des écouteurs Bluetooth"),
+                        texts::microphone_choice(self.system()),
                         tr!("System input", "Entrée du système"),
                     ],
                     p,
@@ -902,7 +896,7 @@ impl SettingsPage {
     }
 
     fn shortcuts_section(&mut self, p: &'static Palette) -> Vec<AnyElement> {
-        let mut card = group(p)
+        let card = group(p)
             .child(Self::shortcut_row(
                 p,
                 true,
@@ -912,7 +906,7 @@ impl SettingsPage {
                     "The selected text, or the clipboard if nothing is selected",
                     "Le texte sélectionné, sinon le presse-papiers"
                 ),
-                tr!("⌃⌥Space", "⌃⌥Espace"),
+                texts::read_shortcut(self.system()),
             ))
             .child(Self::shortcut_row(
                 p,
@@ -920,22 +914,14 @@ impl SettingsPage {
                 "settings-shortcut-reader",
                 tr!("Show / hide the reader", "Afficher / masquer le lecteur"),
                 tr!("At its last size", "Dans sa dernière taille"),
-                "⌃⌥S",
-            ));
-        if cfg!(target_os = "macos") {
-            card = card.child(Self::dictation_shortcut_row(p, false));
-        }
-        let callout = kit::callout(
-            p,
-            IconName::Info,
-            tr!(
-                "⌃⌥ is also the VoiceOver key: with VoiceOver on, choose other keys.",
-                "⌃⌥ est aussi la touche de VoiceOver : avec VoiceOver actif, choisissez d'autres touches."
-            )
-            .into(),
-        )
-        .mt(px(14.0));
-        vec![card.into_any_element(), callout.into_any_element()]
+                texts::reader_shortcut(self.system()),
+            ))
+            .child(Self::dictation_shortcut_row(p, false, self.system()));
+        let callout = texts::voiceover_callout(self.system())
+            .map(|text| kit::callout(p, IconName::Info, text.into()).mt(px(14.0)));
+        std::iter::once(card.into_any_element())
+            .chain(callout.map(IntoElement::into_any_element))
+            .collect()
     }
 
     fn permission_row(
@@ -963,7 +949,7 @@ impl SettingsPage {
         p: &'static Palette,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut card = group(p).child(Self::permission_row(
+        let card = group(p).child(Self::permission_row(
             p,
             true,
             "settings-allow-accessibility",
@@ -974,19 +960,14 @@ impl SettingsPage {
             ),
             cx,
         ));
-        if cfg!(target_os = "macos") {
-            card = card.child(Self::permission_row(
-                p,
-                false,
-                "settings-allow-microphone",
-                tr!("Microphone", "Micro"),
-                tr!(
-                    "For dictation; your voice is transcribed on your Mac",
-                    "Pour la dictée ; la voix est transcrite sur votre Mac"
-                ),
-                cx,
-            ));
-        }
+        let card = card.child(Self::permission_row(
+            p,
+            false,
+            "settings-allow-microphone",
+            tr!("Microphone", "Micro"),
+            texts::microphone_permission_detail(self.system()),
+            cx,
+        ));
         vec![card.into_any_element()]
     }
 
@@ -1334,13 +1315,7 @@ impl Render for SettingsPage {
                         )
                     )
                 } else {
-                    format!(
-                        " {}",
-                        tr!(
-                            "Reading will switch to the macOS voice.",
-                            "La lecture passera à la voix de macOS."
-                        )
-                    )
+                    format!(" {}", texts::speech_fallback(self.system()))
                 }
             } else {
                 String::new()
@@ -1448,5 +1423,192 @@ impl Render for SettingsWindow {
                 )
             },
         )
+    }
+}
+
+/// Les textes qui changent avec le système : les touches du Mac (⌃⌥,
+/// Option droite, VoiceOver) et « votre Mac » ne se disent que sur le Mac.
+/// Ailleurs, les mêmes raccourcis écrits comme le système les écrit
+/// (`Ctrl+Alt+D`, comme `inputs::command_label` pour ⌘) et l'ordinateur.
+pub(crate) mod texts {
+    use dysflow::tr;
+
+    use super::System;
+
+    /// « Lire la sélection ».
+    pub fn read_shortcut(system: System) -> &'static str {
+        match system {
+            System::Mac => tr!("⌃⌥Space", "⌃⌥Espace"),
+            System::Other => tr!("Ctrl+Alt+Space", "Ctrl+Alt+Espace"),
+        }
+    }
+
+    /// « Afficher / masquer le lecteur ».
+    pub fn reader_shortcut(system: System) -> &'static str {
+        match system {
+            System::Mac => "⌃⌥S",
+            System::Other => "Ctrl+Alt+S",
+        }
+    }
+
+    /// « Dicter » : sur le Mac, la touche Option droite seule aussi.
+    pub fn dictation_shortcut(system: System) -> &'static str {
+        match system {
+            System::Mac => tr!("Right Option or ⌃⌥D", "Option droite ou ⌃⌥D"),
+            System::Other => "Ctrl+Alt+D",
+        }
+    }
+
+    /// L'aide de « Dicter » : la touche seule et l'Accessibilité sont
+    /// celles du Mac.
+    pub fn dictation_shortcut_detail(system: System) -> &'static str {
+        match system {
+            System::Mac => tr!(
+                "Press once to open dictation, again to type the text where you're writing; Esc cancels. A single key (right Option…) requires Accessibility access",
+                "Un appui ouvre la dictée, un second saisit le texte là où vous écrivez ; Échap annule. Une touche seule (Option droite…) demande l'Accessibilité"
+            ),
+            System::Other => tr!(
+                "Press once to open dictation, again to type the text where you're writing; Esc cancels",
+                "Un appui ouvre la dictée, un second saisit le texte là où vous écrivez ; Échap annule"
+            ),
+        }
+    }
+
+    /// L'encadré sous les raccourcis : ⌃⌥ n'est la touche de VoiceOver que
+    /// sur le Mac.
+    pub fn voiceover_callout(system: System) -> Option<&'static str> {
+        match system {
+            System::Mac => Some(tr!(
+                "⌃⌥ is also the VoiceOver key: with VoiceOver on, choose other keys.",
+                "⌃⌥ est aussi la touche de VoiceOver : avec VoiceOver actif, choisissez d'autres touches."
+            )),
+            System::Other => None,
+        }
+    }
+
+    /// La langue de la dictée.
+    pub fn dictation_language_detail(system: System) -> &'static str {
+        match system {
+            System::Mac => tr!(
+                "Recognized on your Mac: nothing leaves it.",
+                "Reconnue sur votre Mac : rien n'en sort."
+            ),
+            System::Other => tr!(
+                "Recognized on your computer: nothing leaves it.",
+                "Reconnue sur votre ordinateur : rien n'en sort."
+            ),
+        }
+    }
+
+    /// Le micro de la dictée : celui de la machine plutôt que celui des
+    /// écouteurs Bluetooth.
+    pub fn microphone_choice(system: System) -> &'static str {
+        match system {
+            System::Mac => tr!(
+                "Mac microphone with Bluetooth headphones",
+                "Micro du Mac avec des écouteurs Bluetooth"
+            ),
+            System::Other => tr!(
+                "Computer microphone with Bluetooth headphones",
+                "Micro de l'ordinateur avec des écouteurs Bluetooth"
+            ),
+        }
+    }
+
+    pub fn microphone_detail(system: System) -> &'static str {
+        match system {
+            System::Mac => tr!(
+                "The microphone of Bluetooth headphones switches them to call mode: music cuts out and comes back muffled. The Mac microphone avoids it",
+                "Le micro d'écouteurs Bluetooth les fait passer en mode appel : la musique se coupe et revient étouffée. Le micro du Mac l'évite"
+            ),
+            System::Other => tr!(
+                "The microphone of Bluetooth headphones switches them to call mode: music cuts out and comes back muffled. The computer's microphone avoids it",
+                "Le micro d'écouteurs Bluetooth les fait passer en mode appel : la musique se coupe et revient étouffée. Le micro de l'ordinateur l'évite"
+            ),
+        }
+    }
+
+    /// La ligne « Micro » des Autorisations.
+    pub fn microphone_permission_detail(system: System) -> &'static str {
+        match system {
+            System::Mac => tr!(
+                "For dictation; your voice is transcribed on your Mac",
+                "Pour la dictée ; la voix est transcrite sur votre Mac"
+            ),
+            System::Other => tr!(
+                "For dictation; your voice is transcribed on your computer",
+                "Pour la dictée ; la voix est transcrite sur votre ordinateur"
+            ),
+        }
+    }
+
+    /// Ce que dit la suppression du modèle de lecture utilisé : la voix du
+    /// système prend le relais (« Voix de macOS » sur le Mac, « Voix du
+    /// système » ailleurs, `system_voice_texts` du lecteur).
+    pub fn speech_fallback(system: System) -> &'static str {
+        match system {
+            System::Mac => tr!(
+                "Reading will switch to the macOS voice.",
+                "La lecture passera à la voix de macOS."
+            ),
+            System::Other => tr!(
+                "Reading will switch to the system voice.",
+                "La lecture passera à la voix du système."
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dysflow::i18n::{with_ui_lang, UiLang};
+
+    use super::texts::*;
+    use super::System;
+
+    /// Hors Mac, aucune touche ni aucun mot du Mac ; sur le Mac, ses textes
+    /// d'origine. La langue est celle du fil (`with_ui_lang`).
+    #[test]
+    fn mac_words_stay_on_the_mac() {
+        for lang in [UiLang::En, UiLang::Fr] {
+            with_ui_lang(lang, || {
+                let other = [
+                    read_shortcut(System::Other),
+                    reader_shortcut(System::Other),
+                    dictation_shortcut(System::Other),
+                    dictation_shortcut_detail(System::Other),
+                    dictation_language_detail(System::Other),
+                    microphone_choice(System::Other),
+                    microphone_detail(System::Other),
+                    microphone_permission_detail(System::Other),
+                    speech_fallback(System::Other),
+                ];
+                for text in other {
+                    for mac in ["⌃", "⌥", "Option", "Mac", "macOS", "VoiceOver", "Accessib"] {
+                        assert!(!text.contains(mac), "« {text} » dit « {mac} » hors Mac");
+                    }
+                }
+                assert_eq!(voiceover_callout(System::Other), None);
+                assert!(voiceover_callout(System::Mac).is_some());
+            });
+        }
+        with_ui_lang(UiLang::Fr, || {
+            assert_eq!(dictation_shortcut(System::Mac), "Option droite ou ⌃⌥D");
+            assert_eq!(dictation_shortcut(System::Other), "Ctrl+Alt+D");
+            assert_eq!(read_shortcut(System::Mac), "⌃⌥Espace");
+            assert_eq!(read_shortcut(System::Other), "Ctrl+Alt+Espace");
+            assert_eq!(
+                microphone_permission_detail(System::Mac),
+                "Pour la dictée ; la voix est transcrite sur votre Mac"
+            );
+            assert_eq!(
+                microphone_permission_detail(System::Other),
+                "Pour la dictée ; la voix est transcrite sur votre ordinateur"
+            );
+        });
+        with_ui_lang(UiLang::En, || {
+            assert_eq!(dictation_shortcut(System::Other), "Ctrl+Alt+D");
+            assert_eq!(read_shortcut(System::Other), "Ctrl+Alt+Space");
+        });
     }
 }

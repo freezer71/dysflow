@@ -25,7 +25,8 @@ use dysflow::tts::TtsEngine;
 use dysflow_app::desktop::{self, Prefs};
 use dysflow_app::fonts;
 use dysflow_app::session::Session;
-use dysflow_app::settings::{Section, SettingsMenu, SettingsPage};
+use dysflow_app::settings::models::Table;
+use dysflow_app::settings::{Section, SettingsMenu, SettingsPage, System};
 use dysflow_app::theme::{self, Appearance};
 use dysflow_app::window::MainWindow;
 use gpui::{
@@ -953,4 +954,66 @@ fn menus_work_from_the_keyboard(cx: &mut TestAppContext) {
     sw.simulate_keystrokes("down down down enter");
     settle(sw);
     assert_eq!(ui_lang(), UiLang::En);
+}
+
+/// Sous Linux et Windows (`System::Other`, montré ici sur le Mac des
+/// essais) : la section Dictée existe, sans « Dictée de macOS », avec les
+/// modèles que le moteur de ces systèmes calculera (Parakeet v3 · int8),
+/// aucun utilisé. Un clic dessus ne télécharge rien : la ligne est grisée.
+#[gpui::test]
+fn dictation_elsewhere_lists_parakeet_int8_and_downloads_nothing(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    assert!(Section::available().contains(&Section::Dictee));
+    // Avant l'ouverture, qui lit le catalogue.
+    let page = main.read_with(cx, |m, _| m.settings().clone());
+    page.update(cx, |p, _| p.set_system(System::Other));
+    let (page, mut sw) = open_settings(&main, cx);
+    page.update(cx, |p, cx| p.select(Section::Dictee, cx));
+    tall(&mut sw);
+    assert_eq!(page.read_with(cx, |p, _| p.section()), Section::Dictee);
+
+    let rows = page.read_with(cx, |p, _| p.table_rows(Table::Dictation));
+    let ids: Vec<_> = rows.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["parakeet_tdt_v3_int8"], "pas de dictée du système");
+    let int8 = &rows[0];
+    assert_eq!(int8.name, "Parakeet v3 · int8");
+    assert!(int8.bytes > 0 && !int8.languages_label.is_empty());
+    assert!(!int8.active && !int8.system, "aucune ligne utilisée");
+    assert!(sw.debug_bounds("settings-model-system-dictation").is_none());
+
+    click_on(&mut sw, "settings-model-parakeet_tdt_v3_int8");
+    assert!(
+        session.snapshot().download.is_none(),
+        "rien ne se télécharge"
+    );
+    assert!(
+        page.read_with(cx, |p, _| p.table_error().is_none()),
+        "aucune demande n'est partie au lecteur"
+    );
+
+    // La lecture garde le catalogue du lecteur.
+    let speech = page.read_with(cx, |p, _| p.table_rows(Table::Speech));
+    assert!(speech.iter().any(|m| m.system), "la voix du système reste");
+
+    // « Dicter » est aussi dans les raccourcis (grisé).
+    page.update(cx, |p, cx| p.select(Section::Raccourcis, cx));
+    settle(&mut sw);
+    assert!(sw.debug_bounds("settings-shortcut-dictation").is_some());
+}
+
+/// Sur le Mac, la dictée garde sa ligne « Dictée de macOS », utilisée.
+#[gpui::test]
+fn dictation_on_the_mac_keeps_macos_dictation(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let page = main.read_with(cx, |m, _| m.settings().clone());
+    page.update(cx, |p, _| p.set_system(System::Mac));
+    let (page, _sw) = open_settings(&main, cx);
+    let rows = page.read_with(cx, |p, _| p.table_rows(Table::Dictation));
+    assert_eq!(rows[0].id, "system-dictation");
+    assert!(rows[0].active);
+    assert!(rows.iter().all(|m| m.id != "parakeet_tdt_v3_int8"));
 }

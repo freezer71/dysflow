@@ -1138,6 +1138,8 @@ impl SettingsPage {
         let download = self.snapshot().download.clone();
         let busy = download.as_ref().is_some_and(|d| d.failed.is_none());
         let all = self.table_rows(models::Table::Dictation);
+        // Hors Mac : rien ne se télécharge ni ne se supprime encore.
+        let frozen = models::dictation_frozen(self.system());
         let mut developers: Vec<String> = all.iter().map(developer).collect();
         developers.sort();
         developers.dedup();
@@ -1186,6 +1188,28 @@ impl SettingsPage {
                         .text_color(p.muted())
                         .child(tr!("On this Mac", "Sur ce Mac"))
                         .into_any_element(),
+                    RowState::Missing if frozen => controls::unavailable(
+                        ("settings-sheet-download-why", i),
+                        kit::button(
+                            ("settings-sheet-download", i),
+                            kit::Kind::Secondary,
+                            false,
+                            p,
+                            cx,
+                        )
+                        .font_weight(controls::MEDIUM)
+                        .label(tr!("Download", "Télécharger")),
+                        super::not_yet_available(),
+                    )
+                    .into_any_element(),
+                    RowState::Installed | RowState::Used if frozen => controls::unavailable(
+                        ("settings-sheet-delete-why", i),
+                        kit::button(("settings-sheet-delete", i), kit::Kind::Plain, false, p, cx)
+                            .font_weight(controls::MEDIUM)
+                            .label(tr!("Delete…", "Supprimer…")),
+                        super::not_yet_available(),
+                    )
+                    .into_any_element(),
                     RowState::Missing => {
                         let button = kit::button(
                             ("settings-sheet-download", i),
