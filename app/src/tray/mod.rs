@@ -132,7 +132,8 @@ pub trait TrayHandle {
     fn set_menu(&self, items: Vec<TrayItem>);
     /// Demande au fil de l'hôte de retirer l'icône ; `Removed` permet
     /// d'attendre qu'elle soit partie (avant de quitter, sans quoi Windows
-    /// garde une icône fantôme jusqu'au survol).
+    /// garde une icône fantôme jusqu'au survol). À n'appeler qu'une fois :
+    /// un second appel rend `Removed(None)`, qui n'attend rien.
     fn remove(&self) -> Removed;
 }
 

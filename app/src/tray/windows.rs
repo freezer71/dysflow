@@ -10,6 +10,7 @@
 //! Windows, dans `tray` et `tray::icon`.
 
 use std::cell::{Cell, RefCell};
+use std::panic::AssertUnwindSafe;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,8 +28,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     TrackPopupMenu, TranslateMessage, HICON, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED, WM_NULL,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW, WS_OVERLAPPED,
+    SM_MENUDROPALIGNMENT, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, WM_APP,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DPICHANGED, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WNDCLASSW, WS_OVERLAPPED,
 };
 
 use super::{
@@ -221,7 +223,7 @@ fn run(
     let _ = ready.send(Some(hwnd as isize));
 
     let status = add_icon(hwnd, &state);
-    events(TrayEvent::Status(status));
+    notify(&events, TrayEvent::Status(status));
 
     let mut msg = MSG::default();
     loop {
@@ -241,7 +243,7 @@ fn run(
     if !shared.closing.swap(true, Ordering::SeqCst) {
         // Fermée par un autre que `remove` (taskkill poste `WM_CLOSE` aux
         // fenêtres de haut niveau) : l'app saura qu'il n'y a plus d'icône.
-        events(TrayEvent::Status(TrayStatus::Gone));
+        notify(&events, TrayEvent::Status(TrayStatus::Gone));
     }
 }
 
@@ -286,8 +288,12 @@ unsafe extern "system" fn window_proc(
         }
         // Un message enregistré n'est pas une constante : hors du `match`.
         _ if state.taskbar_created != 0 && msg == state.taskbar_created => {
+            // Une diffusion sans vrai redémarrage de l'Explorateur (ou une
+            // seconde) trouverait l'icône encore là : `NIM_ADD` échouerait et
+            // dirait `Gone` à tort. Résultat ignoré : souvent, rien à retirer.
+            unsafe { Shell_NotifyIconW(NIM_DELETE, &notify_data(hwnd)) };
             let status = add_icon(hwnd, &state);
-            (state.events)(TrayEvent::Status(status));
+            notify(&state.events, TrayEvent::Status(status));
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -300,10 +306,15 @@ fn on_callback(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) {
     let event = (lparam as usize & 0xFFFF) as u32;
     match event {
         // Clic gauche, ou Entrée et Espace sur l'icône.
-        NIN_SELECT | NIN_KEYSELECT => (state.events)(TrayEvent::Action(TrayAction::ShowReader)),
+        NIN_SELECT | NIN_KEYSELECT => {
+            state.right_click.set(false);
+            notify(&state.events, TrayEvent::Action(TrayAction::ShowReader));
+        }
+        WM_LBUTTONUP => state.right_click.set(false),
         WM_RBUTTONUP => state.right_click.set(true),
         // Clic droit, Maj+F10 ou touche Menu.
         WM_CONTEXTMENU => {
+            // Le drapeau retombe à chaque `WM_CONTEXTMENU`.
             let at = if state.right_click.replace(false) {
                 cursor().unwrap_or_else(|| windows_anchor(wparam))
             } else {
@@ -314,6 +325,15 @@ fn on_callback(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) {
             show_menu(hwnd, state, at);
         }
         _ => {}
+    }
+}
+
+/// Un appel à `events` : une panique de l'app ne traverse pas `window_proc`
+/// (une panique dans une fonction `extern "system"` arrête le processus).
+fn notify(events: &TrayEvents, event: TrayEvent) {
+    let call = std::panic::catch_unwind(AssertUnwindSafe(|| events(event)));
+    if call.is_err() {
+        eprintln!("dysflow: l'événement de l'icône de notification a paniqué");
     }
 }
 
@@ -349,7 +369,15 @@ fn show_menu(hwnd: HWND, state: &State, (x, y): (i32, i32)) {
         // Sans fenêtre au premier plan, le menu ne se fermerait pas sur un
         // clic ailleurs.
         SetForegroundWindow(hwnd);
-        let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, hwnd, null());
+        // Le menu s'ouvre à gauche du point si le système le veut (réglage
+        // « droitier ou gaucher » de la tablette).
+        let align = if GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0 {
+            TPM_RIGHTALIGN
+        } else {
+            TPM_LEFTALIGN
+        };
+        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | align;
+        let chosen = TrackPopupMenu(menu, flags, x, y, 0, hwnd, null());
         // Le conseil de Microsoft : un message pour que le menu se ferme
         // bien la fois suivante.
         PostMessageW(hwnd, WM_NULL, 0, 0);
@@ -360,7 +388,7 @@ fn show_menu(hwnd: HWND, state: &State, (x, y): (i32, i32)) {
     // ne fait rien.
     let action = action_for(&state.shared.items(), chosen);
     if let Some(action) = action {
-        (state.events)(TrayEvent::Action(action));
+        notify(&state.events, TrayEvent::Action(action));
     }
 }
 
