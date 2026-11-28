@@ -221,6 +221,24 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked ${{ runner.os == 'macOS' && '--features dysflow-ffi/mlx' || '' }} -- -D warnings
       - name: Clippy (Kokoro au terminal)
         run: cargo clippy -p dysflow --all-targets --features kokoro-onnx --locked -- -D warnings
+      - name: Tests et Clippy de la dictée de l'app (Linux)
+        # La feature dictation lie sherpa-onnx (Parakeet), par les --config
+        # de scripts/sherpa-onnx.sh : sans eux, le script de build de
+        # sherpa-onnx-sys téléchargerait sa propre archive, avec un autre
+        # ONNX Runtime. Les binaires des essais ne trouvent la bibliothèque
+        # qu'avec LD_LIBRARY_PATH. Le contrôleur de la dictée passe par ses
+        # doublures (FakeEngine, micro factice) : ni modèle ni micro.
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          PYTHON=python3
+          . scripts/paquet-commun.sh
+          . scripts/sherpa-onnx.sh
+          sherpa_fetch
+          LD_LIBRARY_PATH="$SHERPA_LIB_DIR" cargo test -p dysflow-app --features dictation --locked \
+            --config "$SHERPA_CONFIG_SEARCH" --config "$SHERPA_CONFIG_LIB"
+          cargo clippy -p dysflow-app --features dictation --all-targets --locked \
+            --config "$SHERPA_CONFIG_SEARCH" --config "$SHERPA_CONFIG_LIB" -- -D warnings
       - name: MSRV de MLX en Rust (Mac)
         # La feature mlx (mlx-rs, mlx-sys) doit tenir dans les MSRV : 1.88 pour
         # le cœur, 1.91 pour le moteur de l'app (ffi/). Un échec donne la
