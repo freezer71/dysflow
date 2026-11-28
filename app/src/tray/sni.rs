@@ -25,6 +25,14 @@ const ITEM_PATH: &str = "/StatusNotifierItem";
 const MENU_PATH: &str = "/MenuBar";
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 
+/// Une image de StatusNotifierItem (`(iiay)`) : largeur, hauteur, octets
+/// ARGB32.
+type Pixmap = (i32, i32, Vec<u8>);
+
+/// Le `ToolTip` de StatusNotifierItem (`(sa(iiay)ss)`) : nom d'icône,
+/// images, titre, texte.
+type ToolTip = (String, Vec<Pixmap>, String, String);
+
 enum Command {
     SetMenu(Vec<TrayItem>),
     Remove,
@@ -236,7 +244,7 @@ trait Watcher {
 struct Item {
     events: TrayEvents,
     /// Rendues une fois : l'hôte relit la propriété à chaque affichage.
-    pixmaps: Vec<(i32, i32, Vec<u8>)>,
+    pixmaps: Vec<Pixmap>,
 }
 
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
@@ -272,12 +280,12 @@ impl Item {
     }
 
     #[zbus(property)]
-    fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+    fn icon_pixmap(&self) -> Vec<Pixmap> {
         self.pixmaps.clone()
     }
 
     #[zbus(property)]
-    fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
+    fn tool_tip(&self) -> ToolTip {
         (String::new(), Vec::new(), "Dysflow".into(), String::new())
     }
 
