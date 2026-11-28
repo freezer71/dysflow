@@ -8,6 +8,7 @@ pub mod editor;
 pub mod fonts;
 pub mod frame;
 pub mod help;
+pub mod hotkey;
 pub mod inputs;
 pub mod instance;
 pub mod keymap;
