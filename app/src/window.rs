@@ -480,6 +480,14 @@ impl MainWindow {
             // se réécrivent ; le reste se relit au prochain rendu.
             self.search.update(cx, |s, cx| s.relabel(window, cx));
             cx.refresh_windows();
+            // Le menu de l'icône aussi. `defer` : `AppShell` peut être prêté
+            // (un réglage enregistré pendant l'une de ses mises à jour).
+            if let Some(shell) = cx.try_global::<crate::shell::Shell>() {
+                let shell = shell.0.downgrade();
+                cx.defer(move |cx| {
+                    let _ = shell.update(cx, |s, cx| s.refresh_menu(cx));
+                });
+            }
         }
         cx.notify();
     }

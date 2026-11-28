@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use dysflow::i18n::{set_ui_lang, ui_lang, UiLang};
 use dysflow::reader::build::silent_reader;
 use dysflow::reader::handle::{ReaderHandle, Request};
 use dysflow::reader::view::Snapshot;
@@ -572,15 +573,30 @@ fn wired(
     cx: &mut TestAppContext,
     status: TrayStatus,
 ) -> (async_channel::Sender<ShellInput>, Rc<Cell<usize>>) {
+    let (inputs, opened, _) = wired_with_tray(cx, status);
+    (inputs, opened)
+}
+
+/// `wired`, et l'icône factice qu'il a reçue.
+fn wired_with_tray(
+    cx: &mut TestAppContext,
+    status: TrayStatus,
+) -> (
+    async_channel::Sender<ShellInput>,
+    Rc<Cell<usize>>,
+    RecordingTray,
+) {
     cx.update(gpui_component::init);
     let (inputs, received) = async_channel::unbounded();
     let opened = Rc::new(Cell::new(0));
     let counted = Rc::clone(&opened);
     let session = session();
+    let tray = RecordingTray::default();
+    let given = tray.clone();
     cx.update(|cx| {
         wire(
             session,
-            Some(Box::new(RecordingTray::default())),
+            Some(Box::new(given)),
             status,
             None,
             received,
@@ -589,7 +605,7 @@ fn wired(
         )
     });
     cx.run_until_parked();
-    (inputs, opened)
+    (inputs, opened, tray)
 }
 
 /// Passe `order` par le canal, comme le fil de l'instance, et rend la
@@ -634,4 +650,45 @@ fn the_wired_shell_quits_when_the_reader_closes_without_an_icon(cx: &mut TestApp
         quit_requested(&shell, cx),
         "le Mac : fermer le lecteur quitte"
     );
+}
+
+/// Rétablit la langue globale de l'interface à la fin d'un essai, même s'il
+/// échoue. Aucun autre essai de ce fichier ne compare de texte traduit.
+struct LangGuard(UiLang);
+
+impl Drop for LangGuard {
+    fn drop(&mut self) {
+        set_ui_lang(self.0);
+    }
+}
+
+/// Le texte de la première ligne du menu (« Afficher le lecteur »).
+fn first_label(menu: &[TrayItem]) -> &'static str {
+    match menu.first() {
+        Some(TrayItem::Action { label, .. }) => label,
+        other => panic!("la première ligne n'est pas une action : {other:?}"),
+    }
+}
+
+#[gpui::test]
+fn the_icon_menu_follows_the_interface_language(cx: &mut TestAppContext) {
+    let _lang = LangGuard(ui_lang());
+    set_ui_lang(UiLang::Fr);
+    let (inputs, _, tray) = wired_with_tray(cx, TrayStatus::Shown);
+    let sent = |tray: &RecordingTray| tray.menus.borrow().last().cloned().unwrap();
+    assert_eq!(first_label(&sent(&tray)), "Afficher le lecteur");
+    assert_eq!(send_order(cx, &inputs, Order::Show), Some(Answer::Ok));
+    let shell = cx.read(|cx| cx.global::<Shell>().0.clone());
+    let page = shell.read_with(cx, |s, cx| s.reader().unwrap().read(cx).settings().clone());
+
+    page.update(cx, |p, cx| p.set_ui_language("en", cx));
+    cx.run_until_parked();
+    assert_eq!(ui_lang(), UiLang::En, "le réglage est appliqué");
+    let menu = sent(&tray);
+    assert_eq!(first_label(&menu), "Show Reader");
+    assert_eq!(menu, dysflow_app::tray::menu(false, false), "tout le menu");
+
+    page.update(cx, |p, cx| p.set_ui_language("fr", cx));
+    cx.run_until_parked();
+    assert_eq!(first_label(&sent(&tray)), "Afficher le lecteur");
 }

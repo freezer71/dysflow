@@ -372,8 +372,9 @@ impl AppShell {
         self.evaluate(cx);
     }
 
-    /// Le menu suit l'état de la dictée ; il ne part que s'il a changé.
-    fn refresh_menu(&mut self, cx: &mut Context<Self>) {
+    /// Le menu suit l'état de la dictée et la langue de l'interface (le
+    /// lecteur l'appelle quand elle change) ; il ne part que s'il a changé.
+    pub fn refresh_menu(&mut self, cx: &mut Context<Self>) {
         let dictation = self.dictation.read(cx);
         let items = menu(dictation.available(), dictation.last_dictation().is_some());
         if self.menu.as_ref() == Some(&items) {
