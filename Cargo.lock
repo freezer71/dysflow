@@ -2179,6 +2179,7 @@ dependencies = [
  "resvg 0.46.0",
  "sys-locale",
  "windows-sys 0.61.2",
+ "x11rb",
  "zbus",
 ]
 

@@ -1,11 +1,13 @@
 //! Le raccourci global de la dictée : la combinaison de touches et ce qui
 //! la prend auprès du système (`Grabber`). `FakeGrabber` est la doublure
-//! publique des essais ; les vrais moyens (`windows`) ne compilent que sur
-//! leur système.
+//! publique des essais ; les vrais moyens (`windows`, `x11`) ne compilent
+//! que sur leur système.
 
 pub mod combo;
 #[cfg(windows)]
 pub mod windows;
+#[cfg(target_os = "linux")]
+pub mod x11;
 
 pub use combo::{Hotkey, Key};
 

@@ -223,6 +223,51 @@ impl Hotkey {
     }
 }
 
+/// `LockMask` (Verr. Maj) et `Mod2Mask` (Verr. Num) : deux verrous qui
+/// changent le masque d'un appui sans changer la combinaison.
+const LOCK_MASK: u16 = 0x2;
+const MOD2_MASK: u16 = 0x10;
+/// Les huit modificateurs du cœur X11 (`Shift` à `Mod5`) ; au-delà, les
+/// boutons de la souris.
+const MODIFIER_BITS: u16 = 0xFF;
+
+/// Les quatre masques à prendre pour `mask` : sans verrou, avec Verr. Maj,
+/// avec Verr. Num, avec les deux. `XGrabKey` compare le masque exact.
+pub fn lock_variants(mask: u16) -> [u16; 4] {
+    [
+        mask,
+        mask | LOCK_MASK,
+        mask | MOD2_MASK,
+        mask | LOCK_MASK | MOD2_MASK,
+    ]
+}
+
+/// L'état d'un `KeyPress` (`event_state`) est-il la combinaison `mask`,
+/// verrous et boutons de la souris mis à part ?
+pub fn matches(event_state: u16, mask: u16) -> bool {
+    event_state & MODIFIER_BITS & !(LOCK_MASK | MOD2_MASK) == mask
+}
+
+/// Le premier keycode dont un keysym est `keysym`, d'après la réponse de
+/// `GetKeyboardMapping` lue depuis `min_keycode` (`per_keycode` keysyms
+/// par keycode).
+pub fn keycode_for(min_keycode: u8, per_keycode: u8, keysyms: &[u32], keysym: u32) -> Option<u8> {
+    if per_keycode == 0 {
+        return None;
+    }
+    let index = keysyms
+        .chunks(usize::from(per_keycode))
+        .position(|syms| syms.contains(&keysym))?;
+    u8::try_from(usize::from(min_keycode) + index).ok()
+}
+
+/// Un `KeyPress` est-il la répétition du clavier ? Le serveur X la donne
+/// par une paire relâchement + appui au même instant ; `last_release` est
+/// le dernier relâchement vu (keycode, instant).
+pub fn is_auto_repeat(last_release: Option<(u8, u32)>, keycode: u8, time: u32) -> bool {
+    last_release == Some((keycode, time))
+}
+
 impl fmt::Display for Hotkey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (on, name) in [
@@ -282,6 +327,42 @@ mod tests {
         assert_eq!(f.x11(), (0x40 | 0x1, 0xFFC4));
         assert_eq!(Hotkey::escape().virtual_key(), (0x4000, 0x1B));
         assert_eq!(Hotkey::escape().x11(), (0, 0xFF1B));
+    }
+
+    #[test]
+    fn a_grab_covers_caps_and_num_lock() {
+        assert_eq!(lock_variants(0xC), [0xC, 0xE, 0x1C, 0x1E]);
+        assert_eq!(lock_variants(0), [0, 0x2, 0x10, 0x12]);
+    }
+
+    #[test]
+    fn num_lock_does_not_change_the_match() {
+        assert!(matches(0xC, 0xC));
+        assert!(matches(0xC | 0x10, 0xC));
+        assert!(matches(0xC | 0x2 | 0x10, 0xC));
+        assert!(!matches(0xC | 0x1, 0xC));
+        assert!(!matches(0x4, 0xC));
+        // Un bouton de souris tenu (`Button1Mask`) n'est pas un modificateur.
+        assert!(matches(0xC | 0x100, 0xC));
+    }
+
+    #[test]
+    fn the_keycode_is_the_first_that_carries_the_keysym() {
+        // Deux keysyms par keycode, à partir du keycode 8.
+        let keysyms = [0x61, 0x41, 0x64, 0x44, 0x64, 0x44, 0xFF1B, 0];
+        assert_eq!(keycode_for(8, 2, &keysyms, 0x64), Some(9));
+        assert_eq!(keycode_for(8, 2, &keysyms, 0x44), Some(9));
+        assert_eq!(keycode_for(8, 2, &keysyms, 0xFF1B), Some(11));
+        assert_eq!(keycode_for(8, 2, &keysyms, 0x7A), None);
+        assert_eq!(keycode_for(8, 0, &keysyms, 0x64), None);
+    }
+
+    #[test]
+    fn a_repeat_is_a_press_at_the_time_of_the_last_release() {
+        assert!(!is_auto_repeat(None, 40, 1000));
+        assert!(is_auto_repeat(Some((40, 1000)), 40, 1000));
+        assert!(!is_auto_repeat(Some((40, 900)), 40, 1000));
+        assert!(!is_auto_repeat(Some((41, 1000)), 40, 1000));
     }
 
     #[test]

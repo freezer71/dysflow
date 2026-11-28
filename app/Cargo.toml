@@ -74,6 +74,10 @@ futures-lite = "=2.6.1"
 # L'icône de la zone de notification (`tray::sni`) : StatusNotifierItem et
 # `com.canonical.dbusmenu`. Déjà dans Cargo.lock par ashpd.
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io"] }
+# Le raccourci global sous X11 (`hotkey/x11.rs`) : GrabKey sur la racine,
+# par le cœur du protocole seul (aucune feature : xproto est toujours là).
+# Déjà dans Cargo.lock par gpui.
+x11rb = { version = "=0.13.2", default-features = false }
 
 # Le micro de la dictée (`dictation::mic`) : WASAPI sous Windows, ALSA (PulseAudio
 # et PipeWire par son greffon) sous Linux. Déjà dans Cargo.lock par rodio.
