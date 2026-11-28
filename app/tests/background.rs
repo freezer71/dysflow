@@ -417,3 +417,66 @@ fn the_hook_runs_at_each_opening_of_the_reader(cx: &mut TestAppContext) {
     shell.update(cx, |s, cx| s.show_reader(None, cx)).unwrap();
     assert_eq!(opened.get(), 2, "rouvert après sa fermeture");
 }
+
+#[gpui::test]
+fn show_reader_from_the_icon_opens_the_reader(cx: &mut TestAppContext) {
+    let (shell, _) = shell(cx, TrayStatus::Shown);
+    assert!(cx.windows().is_empty());
+    shell.update(cx, |s, cx| s.tray_action(TrayAction::ShowReader, cx));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    assert!(shell.read_with(cx, |s, _| s.reader().is_some()));
+    shell.update(cx, |s, cx| s.tray_action(TrayAction::ShowReader, cx));
+    assert_eq!(cx.windows().len(), 1, "le même lecteur revient devant");
+}
+
+#[gpui::test]
+fn open_on_an_open_reader_uses_it(cx: &mut TestAppContext) {
+    let dir = Scratch::new("open-again");
+    let path = dir.file("suite.md", b"# Suite\n\nUne. Deux. Trois. Quatre.");
+    let session = session();
+    let (shell, _) = shell_with(cx, Arc::clone(&session), TrayStatus::Shown);
+    let main = shell.update(cx, |s, cx| s.show_reader(None, cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        shell.update(cx, |s, cx| s.order(Order::Open(path), cx)),
+        Answer::Ok
+    );
+    cx.run_until_parked();
+    wait_for(&session, "le fichier", |s| s.has_document);
+    assert_eq!(session.document().sentence_count, 5);
+    assert_eq!(cx.windows().len(), 1, "pas de second lecteur");
+    let reader = shell.read_with(cx, |s, _| s.reader().cloned()).unwrap();
+    assert_eq!(reader, main, "le fichier s'ouvre dans ce lecteur");
+}
+
+#[gpui::test]
+fn open_of_a_missing_file_is_said_in_the_reader(cx: &mut TestAppContext) {
+    // `MainWindow::open` lit le fichier en arrière-plan : l'ordre est
+    // accepté (`Ok`), l'erreur s'affiche dans le lecteur.
+    let dir = Scratch::new("missing");
+    let missing = dir.0.join("absent.md");
+    let (shell, _) = shell(cx, TrayStatus::Shown);
+    assert_eq!(
+        shell.update(cx, |s, cx| s.order(Order::Open(missing), cx)),
+        Answer::Ok
+    );
+    cx.run_until_parked();
+    let error = shell.read_with(cx, |s, cx| {
+        s.reader().unwrap().read(cx).error().map(str::to_owned)
+    });
+    assert!(error.is_some(), "le lecteur dit l'erreur");
+}
+
+#[gpui::test]
+fn orders_during_the_quit_are_refused(cx: &mut TestAppContext) {
+    let dir = Scratch::new("quitting");
+    let path = dir.file("tard.md", b"Trop tard.");
+    let (shell, _) = shell(cx, TrayStatus::Shown);
+    shell.update(cx, |s, cx| s.tray_action(TrayAction::Quit, cx));
+    let shown = shell.update(cx, |s, cx| s.order(Order::Show, cx));
+    assert!(matches!(shown, Answer::Error(_)), "{shown:?}");
+    let opened = shell.update(cx, |s, cx| s.order(Order::Open(path), cx));
+    assert!(matches!(opened, Answer::Error(_)), "{opened:?}");
+    assert!(cx.windows().is_empty(), "aucune fenêtre ne se rouvre");
+}

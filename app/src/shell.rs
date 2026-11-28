@@ -22,6 +22,10 @@ use crate::window::MainWindow;
 
 /// L'attente du retrait de l'icône avant de quitter (sans quoi Windows
 /// garde une icône fantôme jusqu'au survol).
+///
+/// Ce blocage du fil de l'interface (500 ms au plus, à la sortie seulement)
+/// est voulu (Rulings 13 et 28) : c'est la seule exception à « l'interface ne
+/// bloque jamais ». L'app s'en va de toute façon.
 const REMOVAL_WAIT: Duration = Duration::from_millis(500);
 
 /// Ouvre la fenêtre du lecteur, sous la racine de gpui-component ; `path`
@@ -102,17 +106,25 @@ impl AppShell {
         let dictation = cx.new(|_| DictationRequests::new());
         let shell = cx.weak_entity();
         let closed = cx.on_window_closed(move |cx, _| {
-            let _ = shell.update(cx, |this, cx| this.window_closed(cx));
+            // La fermeture se constate à la fin de la mise à jour de la
+            // fenêtre, qui peut avoir lieu pendant une mise à jour d'`AppShell`
+            // (une fenêtre fermée depuis l'un de ses appels) : `AppShell`
+            // serait alors déjà prêté. `defer` attend la fin du cycle.
+            let shell = shell.clone();
+            cx.defer(move |cx| {
+                let _ = shell.update(cx, |this, cx| this.window_closed(cx));
+            });
         });
-        let quit = cx.on_app_quit(|this, cx| {
+        let quit = cx.on_app_quit(|this, _| {
             // ⌘Q dans le lecteur, ou une sortie par le système : l'icône
             // part si ce n'est déjà fait.
-            let removed = this.tray.take().map(|tray| tray.remove());
-            cx.background_executor().spawn(async move {
-                if let Some(removed) = removed {
-                    removed.wait(REMOVAL_WAIT);
-                }
-            })
+            // L'attente est synchrone : `App::shutdown` n'attend les futurs
+            // rendus que `SHUTDOWN_TIMEOUT` (200 ms), et son fil est de toute
+            // façon bloqué jusqu'à la fin.
+            if let Some(tray) = this.tray.take() {
+                tray.remove().wait(REMOVAL_WAIT);
+            }
+            async {}
         });
         let observed = cx.observe(&dictation, |this, dictation, cx| {
             let active = dictation.read(cx).active();
@@ -219,6 +231,12 @@ impl AppShell {
         path: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Result<Entity<MainWindow>, String> {
+        // Un ordre arrivé pendant la sortie ne rouvre rien.
+        if self.quit_requested {
+            return Err(
+                dysflow::tr!("Dysflow is quitting", "Dysflow est en train de quitter").into(),
+            );
+        }
         let alive = self.reader.as_ref().and_then(|(handle, main)| {
             handle
                 .update(cx, |_, window, _| window.activate_window())
