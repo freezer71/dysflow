@@ -87,8 +87,12 @@ impl UserKeys for Hkcu {
 
     fn set_string(&self, key: &str, name: &str, value: &str) -> io::Result<()> {
         let (key, name, value) = (wide(key), wide(name), wide(value));
-        let bytes = u32::try_from(value.len() * size_of::<u16>())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "valeur trop longue"))?;
+        let bytes = u32::try_from(value.len() * size_of::<u16>()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                dysflow::tr!("value too long", "valeur trop longue"),
+            )
+        })?;
         // SAFETY : les trois chaînes finissent par un zéro et vivent jusqu'au
         // retour ; `bytes` est la taille de `value` en octets, zéro compris.
         let status = unsafe {

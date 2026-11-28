@@ -123,8 +123,38 @@ impl<K: UserKeys> RunKey<K> {
     }
 }
 
-fn failed(what: &str, key: &str, e: io::Error) -> String {
-    format!(r"{what} de HKCU\{key}\{VALUE} : {e}")
+/// Ce qui a échoué sur une valeur du registre.
+#[derive(Clone, Copy)]
+enum Step {
+    Read,
+    Write,
+    Remove,
+}
+
+/// Le message d'un échec, dans la langue de l'interface : il s'affiche dans
+/// les réglages.
+fn failed(step: Step, key: &str, e: io::Error) -> String {
+    let value = format!(r"HKCU\{key}\{VALUE}");
+    match step {
+        Step::Read => dysflow::tr!(
+            en = "cannot read {}: {}",
+            fr = "lecture de {} : {}",
+            value,
+            e
+        ),
+        Step::Write => dysflow::tr!(
+            en = "cannot write {}: {}",
+            fr = "écriture de {} : {}",
+            value,
+            e
+        ),
+        Step::Remove => dysflow::tr!(
+            en = "cannot remove {}: {}",
+            fr = "suppression de {} : {}",
+            value,
+            e
+        ),
+    }
 }
 
 impl<K: UserKeys> LoginItem for RunKey<K> {
@@ -132,7 +162,7 @@ impl<K: UserKeys> LoginItem for RunKey<K> {
         let command = self
             .keys
             .string(RUN, VALUE)
-            .map_err(|e| failed("lecture", RUN, e))?;
+            .map_err(|e| failed(Step::Read, RUN, e))?;
         // Windows ne distingue pas la casse des chemins.
         let ours = command.is_some_and(|c| c.eq_ignore_ascii_case(&run_command(&self.exe)));
         if !ours {
@@ -141,7 +171,7 @@ impl<K: UserKeys> LoginItem for RunKey<K> {
         let approved = self
             .keys
             .binary(APPROVED, VALUE)
-            .map_err(|e| failed("lecture", APPROVED, e))?;
+            .map_err(|e| failed(Step::Read, APPROVED, e))?;
         Ok(!approved.is_some_and(|bytes| approved_disabled(&bytes)))
     }
 
@@ -149,16 +179,16 @@ impl<K: UserKeys> LoginItem for RunKey<K> {
         if on {
             self.keys
                 .set_string(RUN, VALUE, &run_command(&self.exe))
-                .map_err(|e| failed("écriture", RUN, e))?;
+                .map_err(|e| failed(Step::Write, RUN, e))?;
         } else {
             self.keys
                 .remove(RUN, VALUE)
-                .map_err(|e| failed("suppression", RUN, e))?;
+                .map_err(|e| failed(Step::Remove, RUN, e))?;
         }
         // Sans valeur `StartupApproved`, Windows considère l'entrée activée
         // (et la refait « activée » à la connexion).
         self.keys
             .remove(APPROVED, VALUE)
-            .map_err(|e| failed("suppression", APPROVED, e))
+            .map_err(|e| failed(Step::Remove, APPROVED, e))
     }
 }

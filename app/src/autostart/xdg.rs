@@ -27,11 +27,19 @@ pub fn autostart_dir(
 /// `` ` ``, `$` et `\` prennent une barre oblique inverse ; puis
 /// l'échappement des chaînes double chaque `\` ; puis `%` devient `%%`.
 pub fn exec_value(exe: &Path) -> Result<String, String> {
-    let path = exe
-        .to_str()
-        .ok_or_else(|| format!("chemin qui n'est pas de l'UTF-8 : {}", exe.display()))?;
+    let path = exe.to_str().ok_or_else(|| {
+        dysflow::tr!(
+            en = "path is not UTF-8: {}",
+            fr = "chemin qui n'est pas de l'UTF-8 : {}",
+            exe.display()
+        )
+    })?;
     if path.contains(['\n', '\r']) {
-        return Err(format!("chemin avec un retour à la ligne : {path:?}"));
+        return Err(dysflow::tr!(
+            en = "path with a line break: {:?}",
+            fr = "chemin avec un retour à la ligne : {:?}",
+            path
+        ));
     }
     // Trois passes, dans l'ordre de la spécification.
     let mut quoted = String::with_capacity(path.len() + 2);
@@ -121,7 +129,12 @@ impl LoginItem for XdgAutostart {
         match std::fs::read_to_string(self.file()) {
             Ok(contents) => Ok(entry_is_on(&contents, &self.exe)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(format!("lecture de {} : {e}", self.file().display())),
+            Err(e) => Err(dysflow::tr!(
+                en = "cannot read {}: {}",
+                fr = "lecture de {} : {}",
+                self.file().display(),
+                e
+            )),
         }
     }
 
@@ -129,13 +142,24 @@ impl LoginItem for XdgAutostart {
         let file = self.file();
         if on {
             let text = desktop_entry(&self.exe)?;
-            dysflow::paths::write_atomic(&file, text.as_bytes())
-                .map_err(|e| format!("écriture de {} : {e}", file.display()))
+            dysflow::paths::write_atomic(&file, text.as_bytes()).map_err(|e| {
+                dysflow::tr!(
+                    en = "cannot write {}: {}",
+                    fr = "écriture de {} : {}",
+                    file.display(),
+                    e
+                )
+            })
         } else {
             match std::fs::remove_file(&file) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(format!("suppression de {} : {e}", file.display())),
+                Err(e) => Err(dysflow::tr!(
+                    en = "cannot remove {}: {}",
+                    fr = "suppression de {} : {}",
+                    file.display(),
+                    e
+                )),
             }
         }
     }

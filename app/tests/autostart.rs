@@ -120,3 +120,59 @@ fn another_copy_reads_off() {
     item.set(true).unwrap();
     assert_eq!(item.is_on(), Ok(true));
 }
+
+/// Les erreurs s'affichent dans les réglages : elles suivent la langue de
+/// l'interface (surcharge propre au fil, jamais la langue globale).
+#[test]
+fn errors_follow_the_interface_language() {
+    use dysflow::i18n::{with_ui_lang, UiLang};
+
+    // Linux : un dossier là où le fichier `.desktop` devrait être, que ni
+    // la lecture ni la suppression ne peuvent prendre.
+    let dir = scratch("xdg-errors");
+    let autostart = dir.join("autostart");
+    std::fs::create_dir_all(autostart.join(FILE_NAME)).unwrap();
+    let item = XdgAutostart::new(autostart, PathBuf::from("/opt/dysflow/dysflow-app"));
+    let read = |lang| with_ui_lang(lang, || item.is_on()).unwrap_err();
+    assert!(
+        read(UiLang::En).starts_with("cannot read "),
+        "{}",
+        read(UiLang::En)
+    );
+    assert!(
+        read(UiLang::Fr).starts_with("lecture de "),
+        "{}",
+        read(UiLang::Fr)
+    );
+    let remove = |lang| with_ui_lang(lang, || item.set(false)).unwrap_err();
+    assert!(
+        remove(UiLang::En).starts_with("cannot remove "),
+        "{}",
+        remove(UiLang::En)
+    );
+    assert!(
+        remove(UiLang::Fr).starts_with("suppression de "),
+        "{}",
+        remove(UiLang::Fr)
+    );
+    let line_break = |lang| with_ui_lang(lang, || exec_value(Path::new("/a\nb"))).unwrap_err();
+    assert!(line_break(UiLang::En).starts_with("path with a line break: "));
+    assert!(line_break(UiLang::Fr).starts_with("chemin avec un retour à la ligne : "));
+
+    // Windows : une valeur `Run` du mauvais type ne se lit pas.
+    let keys = MemoryKeys::new();
+    keys.put_binary(RUN, VALUE, &[2]);
+    let item = RunKey::new(keys, PathBuf::from(EXE));
+    let read = |lang| with_ui_lang(lang, || item.is_on()).unwrap_err();
+    let value = format!(r"HKCU\{RUN}\{VALUE}");
+    assert!(
+        read(UiLang::En).starts_with(&format!("cannot read {value}: ")),
+        "{}",
+        read(UiLang::En)
+    );
+    assert!(
+        read(UiLang::Fr).starts_with(&format!("lecture de {value} : ")),
+        "{}",
+        read(UiLang::Fr)
+    );
+}
