@@ -56,11 +56,14 @@ impl Endpoint {
 }
 
 /// `$XDG_RUNTIME_DIR/dysflow` si la variable est un chemin absolu, sinon
-/// `cache`, qui est déjà le dossier de Dysflow.
+/// `<cache>/instance`, où `cache` est déjà le dossier de Dysflow
+/// (`~/.cache/dysflow` sous Linux, `%LOCALAPPDATA%\dysflow` sous Windows).
+/// Ce dossier-là est à l'instance seule : `claim` le rend privé sans toucher
+/// aux droits du cache, qui appartient au cœur.
 pub fn user_dir(env: impl Fn(&str) -> Option<OsString>, cache: Option<PathBuf>) -> Option<PathBuf> {
     match env("XDG_RUNTIME_DIR").map(PathBuf::from) {
         Some(runtime) if runtime.is_absolute() => Some(runtime.join("dysflow")),
-        _ => cache,
+        _ => cache.map(|dir| dir.join("instance")),
     }
 }
 
@@ -150,11 +153,17 @@ impl Secondary {
 #[cfg(unix)]
 fn create_dir(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    // Un dossier déjà là (le cache de Dysflow) devient privé lui aussi.
+    // Les parents (le cache du cœur) gardent les droits ordinaires : seul le
+    // dossier de l'instance est privé.
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    // Un dossier de l'instance déjà là, trop ouvert, redevient privé.
     let mode = std::fs::metadata(dir)?.permissions().mode();
     if mode & 0o077 != 0 {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
@@ -242,8 +251,10 @@ mod tests {
             user_dir(env(Some(RUNTIME)), cache.clone()),
             Some(Path::new(RUNTIME).join("dysflow"))
         );
-        assert_eq!(user_dir(env(Some("relatif")), cache.clone()), cache);
-        assert_eq!(user_dir(env(None), cache.clone()), cache);
+        // Sans dossier d'exécution, un sous-dossier à nous dans le cache.
+        let ours = Some(PathBuf::from("/home/u/.cache/dysflow/instance"));
+        assert_eq!(user_dir(env(Some("relatif")), cache.clone()), ours);
+        assert_eq!(user_dir(env(None), cache.clone()), ours);
         assert_eq!(user_dir(env(None), None), None);
     }
 

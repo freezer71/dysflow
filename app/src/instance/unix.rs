@@ -28,7 +28,11 @@ pub fn check(endpoint: &Endpoint) -> io::Result<()> {
     if path.as_os_str().len() > MAX_SOCKET_PATH {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("socket path too long: {}", path.display()),
+            dysflow::tr!(
+                en = "The socket path is too long: {}",
+                fr = "Le chemin de la socket est trop long : {}",
+                path.display()
+            ),
         ));
     }
     Ok(())
@@ -117,7 +121,10 @@ impl Client {
             Some(bytes) => Ok(protocol::decode_answer(&String::from_utf8_lossy(&bytes))),
             None => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "answer line too long",
+                dysflow::tr!(
+                    "The answer line is too long",
+                    "La ligne de réponse est trop longue"
+                ),
             )),
         }
     }
@@ -177,9 +184,34 @@ struct Deadline<'a> {
 
 impl Read for Deadline<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream
-            .set_read_timeout(Some(remaining(self.deadline)?))?;
+        match self
+            .stream
+            .set_read_timeout(Some(remaining(self.deadline)?))
+        {
+            Ok(()) => {}
+            // macOS refuse de régler le délai quand le pair a déjà fermé : la
+            // lecture ne peut alors plus bloquer, et rend ce qui reste reçu.
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {}
+            Err(e) => return Err(e),
+        }
         let mut stream = self.stream;
         stream.read(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// La principale répond puis ferme avant que le client ne lise : la
+    /// réponse déjà reçue se lit quand même (macOS refuse alors de régler le
+    /// délai de lecture, `EINVAL`).
+    #[test]
+    fn an_answer_sent_before_the_peer_closed_is_still_read() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        server.write_all(b"ok\n").unwrap();
+        drop(server);
+        let line = read_line(&client, Instant::now() + Duration::from_secs(1)).unwrap();
+        assert_eq!(line.as_deref(), Some(&b"ok"[..]));
     }
 }

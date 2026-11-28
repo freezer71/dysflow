@@ -184,6 +184,24 @@ fn the_endpoint_dir_is_private_and_long_paths_are_refused() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }
 
+/// Un dossier qui n'existe pas encore est créé privé (pas seulement remis en
+/// 0o700 après coup), et le dossier parent (le cache du cœur) garde ses droits.
+#[cfg(unix)]
+#[test]
+fn a_new_endpoint_dir_is_created_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("new");
+    std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let dir = scratch.0.join("instance");
+    assert!(!dir.exists());
+    let held = claim(&Endpoint::in_dir(dir.clone())).unwrap();
+    assert!(matches!(held, Claim::Primary(_)));
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let parent = std::fs::metadata(&scratch.0).unwrap().permissions().mode();
+    assert_eq!(parent & 0o777, 0o755, "le parent n'est pas touché");
+}
+
 /// Une connexion muette (qui n'écrit rien) ou une ligne trop longue ne
 /// bloquent pas la principale au-delà de `SEND_TIMEOUT`.
 #[cfg(unix)]
