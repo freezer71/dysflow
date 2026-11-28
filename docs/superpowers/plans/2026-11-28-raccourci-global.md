@@ -268,7 +268,7 @@ Rien à coder. Un paquet de test sur linux.me (`GLIBC_MAX=2.44 DYSFLOW_DESKTOP=1
   - **Alt+Tab pendant l'enregistreur**, puis le raccourci dans une autre app : l'enregistreur s'est fermé, le raccourci marche.
   - **Xfce** : Ctrl+Alt+D est déjà pris par le bureau ; noter ce que montre la ligne « Dicter » au lancement (Ruling 12 : le message n'est dit que dans les réglages).
 - **Windows** : les mêmes gestes qu'X11 (dont Alt+Tab pendant l'enregistreur).
-  - **AZERTY** : un raccourci Ctrl+Alt+E ou Ctrl+Alt+0 volerait € ou @ (AltGr = Ctrl+Alt sous Windows) ; vérifier que la frappe de € et @ dans une autre app avec un tel raccourci, et noter le comportement.
+  - **AZERTY** : un raccourci Ctrl+Alt+E ou Ctrl+Alt+0 volerait € ou @ (AltGr = Ctrl+Alt sous Windows) ; avec un tel raccourci posé, taper € et @ dans une autre app et noter ce qui se passe.
 
 ---
 
