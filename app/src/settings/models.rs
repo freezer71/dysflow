@@ -382,10 +382,10 @@ pub fn dictation_rows(all: &[VoiceModel], system: System) -> Vec<VoiceModel> {
 }
 
 /// La dictée de `system` ne se choisit, ne se télécharge ni ne se supprime
-/// encore : hors Mac, le lecteur de l'app ne connaît pas ses paquets
-/// (`Reader::package`).
+/// encore : hors Mac, sans la feature `dictation` (sherpa-onnx lié), le
+/// lecteur de l'app ne connaît pas ses paquets (`Reader::package`).
 pub fn dictation_frozen(system: System) -> bool {
-    system == System::Other
+    system == System::Other && !cfg!(feature = "dictation")
 }
 
 /// La taille montrée : celle sur le disque, sinon celle à télécharger ; le
@@ -891,7 +891,13 @@ mod tests {
         let ids: Vec<_> = rows.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["parakeet_tdt_v3_int8"]);
         assert!(rows.iter().all(|m| !m.system && !m.active));
-        assert!(dictation_frozen(System::Other));
+    }
+
+    /// La table de la dictée ne se fige que sans le moteur : avec la feature
+    /// `dictation` (sherpa-onnx lié), Linux et Windows la choisissent.
+    #[test]
+    fn the_dictation_table_is_frozen_only_without_the_dictation_engine() {
+        assert_eq!(dictation_frozen(System::Other), !cfg!(feature = "dictation"));
     }
 
     #[test]

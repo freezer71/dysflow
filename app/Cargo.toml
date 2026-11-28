@@ -100,3 +100,7 @@ default = []
 mlx = ["dysflow/mlx"]
 onnx = ["dysflow/kokoro-onnx"]
 ocr = ["dysflow/ocr"]
+# La dictée de Linux et Windows : Parakeet par sherpa-onnx (stt-sherpa du
+# cœur, qui implique kokoro-onnx : une seule copie d'ONNX Runtime). À
+# construire avec les --config de scripts/sherpa-onnx.sh ; jamais sur Mac.
+dictation = ["dysflow/stt-sherpa"]

@@ -100,15 +100,18 @@ DYSFLOW_PACKAGE_BUILD=1 cargo build --release --locked --features "$FEATURES" "$
 # L'app de bureau (GPUI), séparée du terminal : ses features sont les
 # siennes, et `test-paths` (dev-dependency du cœur, pour les essais) n'entre
 # jamais dans un paquet : cargo build ne compile pas les dev-dependencies.
-# Sans "$@" (les --config de sherpa-onnx) : l'app ne lie pas la dictée. Le
+# Avec stt-sherpa, l'app lie la dictée (feature `dictation`) et reçoit "$@" (les
+# --config de sherpa-onnx) : le livrable garde une seule copie d'ONNX Runtime,
+# celle de sherpa, déjà jointe. Sans stt-sherpa (Mac), "$@" est vide. Le
 # dossier de cible est le même que pour dysflow : CARGO_BUILD_TARGET, quand il
 # est posé, vaut pour les deux builds, et la copie plus bas le suit.
 APP_FEATURES=""
 if [ -n "$APP" ]; then
     case ",$FEATURES," in *,kokoro-onnx,*) APP_FEATURES="onnx" ;; esac
     case ",$FEATURES," in *,ocr,*) APP_FEATURES="${APP_FEATURES:+$APP_FEATURES,}ocr" ;; esac
+    case ",$FEATURES," in *,stt-sherpa,*) APP_FEATURES="${APP_FEATURES:+$APP_FEATURES,}dictation" ;; esac
     echo "Compilation de dysflow-app (features : ${APP_FEATURES:-aucune})…"
-    DYSFLOW_PACKAGE_BUILD=1 cargo build --release --locked -p dysflow-app --features "$APP_FEATURES"
+    DYSFLOW_PACKAGE_BUILD=1 cargo build --release --locked -p dysflow-app --features "$APP_FEATURES" "$@"
 fi
 
 rm -rf "$OUT"

@@ -427,7 +427,15 @@ jobs:
         # Son rust-version est une promesse : la CI la tient. Un échec donne
         # la version qu'une dépendance demande ; elle ne se relève pas ici
         # sans décision.
-        run: cargo +1.100 check -p dysflow-app --all-targets --features onnx,ocr --locked
+        # Avec dictation : sherpa-onnx lié, par les --config de
+        # scripts/sherpa-onnx.sh (sherpa_fetch a rangé l'archive plus haut).
+        run: |
+          PYTHON=python3
+          . scripts/paquet-commun.sh
+          . scripts/sherpa-onnx.sh
+          sherpa_fetch
+          cargo +1.100 check -p dysflow-app --all-targets --features onnx,ocr,dictation --locked \
+            --config "$SHERPA_CONFIG_SEARCH" --config "$SHERPA_CONFIG_LIB"
 
   lint:
     name: Licences et scripts

@@ -766,8 +766,8 @@ impl Runtime {
             // Porté (tâche 3) ; l'app le calcule encore aussi (Swift).
             Runtime::KokoroMlx => app_mlx || rust_mlx,
             Runtime::KokoroOnnx => cfg!(feature = "kokoro-onnx"),
-            // Le terminal seulement : l'app n'embarque pas ONNX Runtime, même
-            // dans un binaire de test qui a la feature.
+            // L'app Swift n'embarque pas ONNX Runtime ; l'app GPUI le fait avec
+            // la feature `dictation` (`app_mlx` est alors faux).
             Runtime::ParakeetSherpa => !app_mlx && cfg!(feature = "stt-sherpa"),
             // Pas encore portés : seule l'app les calcule (Swift).
             Runtime::ParakeetMlx

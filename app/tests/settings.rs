@@ -991,9 +991,13 @@ fn dictation_elsewhere_lists_parakeet_int8_and_downloads_nothing(cx: &mut TestAp
         session.snapshot().download.is_none(),
         "rien ne se télécharge"
     );
-    assert!(
+    // Sans le moteur (`dictation`), la ligne est grisée : aucune demande
+    // ne part au lecteur. Avec lui, le clic en envoie une, comme pour une
+    // voix ; le lecteur factice des essais ne connaît pas ce paquet.
+    assert_eq!(
         page.read_with(cx, |p, _| p.table_error().is_none()),
-        "aucune demande n'est partie au lecteur"
+        !cfg!(feature = "dictation"),
+        "une demande part au lecteur seulement si le moteur est lié"
     );
 
     // La lecture garde le catalogue du lecteur.
@@ -1018,7 +1022,11 @@ fn dictation_on_the_mac_keeps_macos_dictation(cx: &mut TestAppContext) {
     let rows = page.read_with(cx, |p, _| p.table_rows(Table::Dictation));
     assert_eq!(rows[0].id, "system-dictation");
     assert!(rows[0].active);
-    assert!(rows.iter().all(|m| m.id != "parakeet_tdt_v3_int8"));
+    // Le lecteur d'un binaire qui charge Parakeet (`dictation`, Linux et
+    // Windows) le liste aussi : sur le vrai Mac, la feature n'est jamais là.
+    assert!(
+        cfg!(feature = "dictation") || rows.iter().all(|m| m.id != "parakeet_tdt_v3_int8")
+    );
 }
 
 /// L'ouverture à la connexion, sans le vrai système : l'état est une
