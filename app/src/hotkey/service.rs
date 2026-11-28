@@ -597,9 +597,16 @@ async fn perform(this: WeakEntity<ShortcutService>, op: Op, cx: &mut AsyncApp) {
                 false
             }
             Err(error) => {
+                let kind = error_kind(&error);
                 s.state = ShortcutState::Grab {
                     combo: old,
-                    error: Some(error_kind(&error)),
+                    // Une reprise refusée : la combinaison de la ligne
+                    // n'est plus tenue.
+                    error: Some(if matches!(op, Op::Resume) {
+                        ShortcutError::Lost
+                    } else {
+                        kind
+                    }),
                 };
                 // Refusée pendant l'enregistreur : l'ancienne revient.
                 setting && suspended && combo != old

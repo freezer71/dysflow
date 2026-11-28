@@ -359,10 +359,14 @@ fn an_old_combo_that_cannot_come_back_is_reported_then_retried(cx: &mut TestAppC
     cx.run_until_parked();
     grabber.take(taken);
     grabber.take(ctrl_alt_d());
-    rig.service.update(cx, |s, cx| s.set_combo(taken, cx));
+    // Comme l'enregistreur : la nouvelle, puis la reprise.
+    rig.service.update(cx, |s, cx| {
+        s.set_combo(taken, cx);
+        s.resume(cx);
+    });
     cx.run_until_parked();
     // Les reprises de l'ancienne (Ruling 6) passent.
-    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.executor().advance_clock(Duration::from_millis(1000));
     cx.run_until_parked();
     assert!(grabber.active().is_empty());
     assert_eq!(
@@ -373,6 +377,18 @@ fn an_old_combo_that_cannot_come_back_is_reported_then_retried(cx: &mut TestAppC
         }
     );
     assert_eq!(rig.settings().dictation_shortcut, "Ctrl+Alt+D");
+    // Une reprise encore refusée le dit de même.
+    rig.service.update(cx, |s, cx| s.resume(cx));
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert!(grabber.active().is_empty());
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Grab {
+            combo: ctrl_alt_d(),
+            error: Some(ShortcutError::Lost)
+        }
+    );
 
     // L'autre app rend l'ancienne : la reprise suivante la reprend.
     grabber.give_back(ctrl_alt_d());
@@ -416,7 +432,7 @@ fn a_combo_still_taken_after_the_retries_is_reported(cx: &mut TestAppContext) {
         rig.state(cx),
         ShortcutState::Grab {
             combo: ctrl_alt_d(),
-            error: Some(ShortcutError::Taken)
+            error: Some(ShortcutError::Lost)
         }
     );
 }
