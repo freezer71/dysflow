@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// Ce qui prend une combinaison auprès du système.
 pub trait Grabber: Send + Sync {
     /// Prend `combo` : chaque appui part sur `pressed`, tant que la boîte
-    /// rendue vit.
+    /// rendue vit. `pressed` vient d'`async_channel::unbounded` : un fil de
+    /// prise ne bloque jamais sur l'envoi.
     fn grab(
         &self,
         combo: Hotkey,
@@ -95,11 +96,15 @@ impl FakeGrabber {
     }
 
     /// Un appui sur `combo` : il part sur le canal de sa prise vivante,
-    /// sinon nulle part.
+    /// sinon nulle part. Un récepteur parti est ignoré ; un canal plein
+    /// (borné, contre le contrat de `Grabber`) fait paniquer l'essai.
     pub fn press(&self, combo: Hotkey) {
         let state = lock(&self.state);
         if let Some((_, _, tx)) = state.live.iter().find(|(_, c, _)| *c == combo) {
-            let _ = tx.try_send(combo);
+            if let Err(async_channel::TrySendError::Full(_)) = tx.try_send(combo) {
+                drop(state);
+                panic!("la doublure a perdu un appui : canal plein");
+            }
         }
     }
 
@@ -180,6 +185,25 @@ mod tests {
         assert!(grabber.active().is_empty());
         grabber.press(ctrl_alt_d());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "la doublure a perdu un appui : canal plein")]
+    fn a_press_on_a_full_channel_panics() {
+        let grabber = FakeGrabber::new();
+        let (tx, _rx) = async_channel::bounded(1);
+        let _grab = grabber.grab(ctrl_alt_d(), tx).unwrap();
+        grabber.press(ctrl_alt_d());
+        grabber.press(ctrl_alt_d());
+    }
+
+    #[test]
+    fn a_press_after_the_listener_left_is_ignored() {
+        let grabber = FakeGrabber::new();
+        let (tx, rx) = async_channel::unbounded();
+        let _grab = grabber.grab(ctrl_alt_d(), tx).unwrap();
+        drop(rx);
+        grabber.press(ctrl_alt_d());
     }
 
     #[test]

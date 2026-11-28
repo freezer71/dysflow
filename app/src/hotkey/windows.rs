@@ -13,6 +13,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_HOTKEY, WM_QUIT,
 };
 
+// Le 1409 écrit à la main dans `mod.rs` (`grab_error`) est bien celui de
+// `windows-sys`.
+const _: () = assert!(
+    windows_sys::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED
+        == super::ERROR_HOTKEY_ALREADY_REGISTERED
+);
+
 /// Le prochain numéro de prise ; `RegisterHotKey` veut, pour une app, un
 /// numéro de `0x0000` à `0xBFFF`, unique dans le processus.
 static NEXT_ID: AtomicU32 = AtomicU32::new(0);
@@ -65,15 +72,37 @@ fn hold(
             let _ = done.send(Err(grab_error(code)));
             return;
         }
-        if done.send(Ok(GetCurrentThreadId())).is_ok() {
-            // 0 : `WM_QUIT` ; -1 : une erreur. L'un comme l'autre finit.
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                if msg.message == WM_HOTKEY
-                    && msg.wParam == id as usize
-                    && pressed.send_blocking(combo).is_err()
-                {
-                    // Plus personne n'écoute : la touche revient aux autres.
-                    break;
+        if done.send(Ok(GetCurrentThreadId())).is_err() {
+            // `grab` n'attend plus (il a paniqué) : aucune `SystemGrab`
+            // n'existe, aucun `WM_QUIT` ne viendra.
+            UnregisterHotKey(std::ptr::null_mut(), id);
+            return;
+        }
+        // Le fil ne finit qu'au `WM_QUIT` du `Drop` : tant que la
+        // `SystemGrab` vit, son numéro de fil reste le nôtre et ne peut être
+        // réattribué à un autre fil (celui de GPUI, de la zone de
+        // notification, d'une autre app).
+        loop {
+            match GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) {
+                0 => break, // `WM_QUIT`.
+                -1 => {
+                    // Impossible ici : -1 ne vient que d'une fenêtre ou d'un
+                    // `MSG` invalides, et la fenêtre est nulle, `msg` à nous.
+                    // Le redemander tournerait à vide : la touche est
+                    // rendue, puis le fil dort pour toujours (il ne coûte
+                    // que sa pile) afin que son numéro reste à lui.
+                    UnregisterHotKey(std::ptr::null_mut(), id);
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                _ => {
+                    if msg.message == WM_HOTKEY && msg.wParam == id as usize {
+                        // Canal non borné : l'envoi ne bloque pas. Un
+                        // récepteur parti est ignoré : finir ici rendrait
+                        // notre numéro de fil à Windows avant le `Drop`.
+                        let _ = pressed.send_blocking(combo);
+                    }
                 }
             }
         }
@@ -90,8 +119,9 @@ impl Grab for SystemGrab {}
 
 impl Drop for SystemGrab {
     fn drop(&mut self) {
-        // SAFETY : un message posté à un fil ; si le fil a déjà fini, l'appel
-        // échoue sans effet.
+        // SAFETY : un message posté à un fil dont le numéro est encore le
+        // sien : le fil de la prise ne finit qu'à ce `WM_QUIT` (voir
+        // `hold`), il ne peut donc pas viser un autre fil.
         unsafe {
             PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
         }
