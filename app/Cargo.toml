@@ -60,8 +60,10 @@ raw-window-handle = "=0.6.2"
 # RegisterClassW et WNDCLASSW), System_LibraryLoader (GetModuleHandleW).
 # La pilule de la dictée qui ne s'active jamais au clic
 # (`dictation::window`, le `HWND` de la fenêtre). Déjà dans Cargo.lock par gpui.
+# Le raccourci global (`hotkey/windows.rs`) : UI_Input_KeyboardAndMouse
+# (RegisterHotKey, UnregisterHotKey).
 raw-window-handle = "=0.6.2"
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Threading", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Threading", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse"] }
 
 # Le portail des réglages (`desktop`) : contraste, animations, police du
 # bureau, par D-Bus. Déjà dans Cargo.lock par gpui.
