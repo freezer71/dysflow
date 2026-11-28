@@ -90,6 +90,9 @@ pub struct Flow {
     closing_timer: u64,
     closed: bool,
     finished: Option<Result<String, String>>,
+    /// La panne du micro qui a fini l'écoute : montrée quand le texte est
+    /// rendu (Ruling 16, I4).
+    mic_failure: Option<String>,
     ready: bool,
     loading: bool,
     kept: bool,
@@ -109,6 +112,7 @@ impl Flow {
             closing_timer: 0,
             closed: false,
             finished: None,
+            mic_failure: None,
             ready: false,
             loading: false,
             kept: false,
@@ -172,19 +176,31 @@ impl Flow {
             },
             Input::DownloadFailed(m) => match self.phase {
                 Phase::Preparing { .. } => {
-                    self.fail(m, vec![Effect::StopMic, Effect::CancelEngine])
+                    let message = dysflow::tr!(
+                        en = "The dictation model could not be installed: {}",
+                        fr = "Le modèle de dictée n'a pas pu s'installer : {}",
+                        m
+                    );
+                    self.fail(message, vec![Effect::StopMic, Effect::CancelEngine])
                 }
                 _ => vec![],
             },
             Input::Engine(e) => self.engine(e),
             Input::MicFailed(m) => match self.phase {
-                // Pendant `Finishing`, le micro est déjà arrêté : seul compte
-                // le texte rendu par `Finished`.
-                Phase::Preparing { .. } | Phase::Listening => {
+                Phase::Preparing { .. } => {
                     let mut out = self.remember();
                     out.push(Effect::CancelEngine);
                     self.fail(m, out)
                 }
+                // Le micro perdu en pleine écoute finit la dictée comme un
+                // second appui : l'énoncé en cours est lu jusqu'au bout,
+                // rendu, puis la panne se montre (Ruling 16, I4).
+                Phase::Listening => {
+                    self.mic_failure = Some(m);
+                    self.stop()
+                }
+                // Pendant `Finishing`, le micro est déjà arrêté : seul compte
+                // le texte rendu par `Finished`.
                 _ => vec![],
             },
             Input::Finished(r) => {
@@ -226,6 +242,7 @@ impl Flow {
                 self.transcript = Transcript::default();
                 self.closed = false;
                 self.finished = None;
+                self.mic_failure = None;
                 self.ready = false;
                 self.loading = false;
                 self.kept = false;
@@ -239,19 +256,23 @@ impl Flow {
                 self.phase = Phase::Hidden;
                 vec![Effect::StopMic, Effect::CancelEngine, Effect::Hide]
             }
-            Phase::Listening => {
-                self.phase = Phase::Finishing;
-                let n = self.next_serial();
-                self.closing_timer = n;
-                vec![
-                    Effect::Hide,
-                    Effect::StopMic,
-                    Effect::Finish,
-                    Effect::After(CLOSING, n),
-                ]
-            }
+            Phase::Listening => self.stop(),
             Phase::Finishing => vec![],
         }
+    }
+
+    /// La fin de l'écoute : la pilule part, le micro s'arrête, le moteur
+    /// lit la fin ; le texte est rendu après `CLOSING`.
+    fn stop(&mut self) -> Vec<Effect> {
+        self.phase = Phase::Finishing;
+        let n = self.next_serial();
+        self.closing_timer = n;
+        vec![
+            Effect::Hide,
+            Effect::StopMic,
+            Effect::Finish,
+            Effect::After(CLOSING, n),
+        ]
     }
 
     fn cancel(&mut self) -> Vec<Effect> {
@@ -261,6 +282,7 @@ impl Flow {
         let mut out = self.remember();
         self.phase = Phase::Hidden;
         self.finished = None;
+        self.mic_failure = None;
         out.extend([Effect::StopMic, Effect::CancelEngine, Effect::Hide]);
         out
     }
@@ -359,29 +381,59 @@ impl Flow {
 
     /// Rend le texte quand la fin de la lecture et la fermeture de la pilule
     /// sont toutes deux arrivées, dans l'ordre qu'on voudra.
+    ///
+    /// Une fin en échec rend le texte déjà écrit comme une fin réussie ;
+    /// sans texte, elle dit que la dictée n'a pas pu se terminer (Ruling 16,
+    /// I1). Après un micro perdu, sa panne se montre à la place du message
+    /// « Texte copié » ou d'une pilule qui part sans rien dire (I4).
     fn hand_over(&mut self) -> Vec<Effect> {
         if !self.closed || self.finished.is_none() {
             return vec![];
         }
-        match self.finished.take() {
-            Some(Ok(text)) => {
-                let text = text.trim().to_string();
-                if text.is_empty() {
+        let failure = self.mic_failure.take();
+        let text = match self.finished.take() {
+            Some(Ok(text)) => text.trim().to_string(),
+            Some(Err(m)) => {
+                let written = self.transcript.text();
+                if written.is_empty() {
+                    let message = failure.unwrap_or_else(|| {
+                        dysflow::tr!(
+                            en = "The dictation could not finish: {}",
+                            fr = "La dictée n'a pas pu se terminer : {}",
+                            m
+                        )
+                    });
+                    return self.fail(message, vec![]);
+                }
+                written
+            }
+            None => return vec![],
+        };
+        if text.is_empty() {
+            return match failure {
+                Some(message) => self.fail(message, vec![]),
+                None => {
                     self.phase = Phase::Hidden;
-                    return vec![Effect::Hide];
+                    vec![Effect::Hide]
                 }
-                self.kept = true;
-                let mut out = vec![Effect::Show, Effect::Remember(text.clone())];
-                if self.clipboard_reachable {
-                    out.push(Effect::WriteClipboard(text));
-                    out.extend(self.notice());
-                } else {
-                    self.phase = Phase::Holding(text);
-                }
+            };
+        }
+        self.kept = true;
+        let mut out = vec![Effect::Remember(text.clone())];
+        if !self.clipboard_reachable {
+            // Le texte attend « Copier » : la panne ne le chasse pas.
+            self.phase = Phase::Holding(text);
+            out.insert(0, Effect::Show);
+            return out;
+        }
+        out.push(Effect::WriteClipboard(text));
+        match failure {
+            Some(message) => self.fail(message, out),
+            None => {
+                out.insert(0, Effect::Show);
+                out.extend(self.notice());
                 out
             }
-            Some(Err(m)) => self.fail(m, vec![]),
-            None => vec![],
         }
     }
 }
@@ -665,18 +717,35 @@ mod tests {
 
     #[test]
     fn a_failed_download_is_shown_like_a_load_failure() {
-        let mut f = Flow::new(true);
-        f.input(Input::Toggle);
-        f.input(Input::ModelMissing);
-        let out = f.input(Input::DownloadFailed("réseau coupé".into()));
-        assert_eq!(
-            &out[..3],
-            &[Effect::Show, Effect::StopMic, Effect::CancelEngine]
-        );
-        assert!(matches!(out[3], Effect::After(d, _) if d == FAILURE));
-        assert_eq!(f.phase(), &Phase::Failed("réseau coupé".into()));
-        assert_eq!(f.input(Input::Timer(timer_of(&out))), vec![Effect::Hide]);
-        assert_eq!(f.phase(), &Phase::Hidden);
+        with_ui_lang(UiLang::Fr, || {
+            let mut f = Flow::new(true);
+            f.input(Input::Toggle);
+            f.input(Input::ModelMissing);
+            let out = f.input(Input::DownloadFailed("réseau coupé".into()));
+            assert_eq!(
+                &out[..3],
+                &[Effect::Show, Effect::StopMic, Effect::CancelEngine]
+            );
+            assert!(matches!(out[3], Effect::After(d, _) if d == FAILURE));
+            assert_eq!(
+                f.phase(),
+                &Phase::Failed("Le modèle de dictée n'a pas pu s'installer : réseau coupé".into())
+            );
+            assert_eq!(f.input(Input::Timer(timer_of(&out))), vec![Effect::Hide]);
+            assert_eq!(f.phase(), &Phase::Hidden);
+            with_ui_lang(UiLang::En, || {
+                let mut f = Flow::new(true);
+                f.input(Input::Toggle);
+                f.input(Input::ModelMissing);
+                f.input(Input::DownloadFailed("network down".into()));
+                assert_eq!(
+                    f.phase(),
+                    &Phase::Failed(
+                        "The dictation model could not be installed: network down".into()
+                    )
+                );
+            });
+        });
     }
 
     #[test]
@@ -708,26 +777,87 @@ mod tests {
         );
     }
 
+    /// Ruling 16 (I4, remplace Ruling 10 à l'écoute) : un micro perdu en
+    /// pleine écoute finit la dictée comme un second appui ; le texte rendu
+    /// est retenu et copié, puis la panne se montre.
     #[test]
-    fn a_lost_microphone_is_shown_and_keeps_what_was_said() {
+    fn a_lost_microphone_while_listening_finishes_and_keeps_the_text() {
         let mut f = listening(true);
         f.input(partial("Bonjour", ""));
-        let out = f.input(Input::MicFailed("micro débranché".into()));
+        let out = f.input(Input::MicFailed("Aucun micro branché".into()));
+        assert_eq!(&out[..3], &[Effect::Hide, Effect::StopMic, Effect::Finish]);
+        assert!(matches!(out[3], Effect::After(d, _) if d == CLOSING));
+        assert_eq!(out.len(), 4);
+        assert_eq!(f.phase(), &Phase::Finishing);
+        let n = timer_of(&out);
+        assert_eq!(f.input(Input::Finished(Ok("Bonjour tout".into()))), vec![]);
+        let end = f.input(Input::Timer(n));
         assert_eq!(
-            &out[..3],
+            &end[..3],
             &[
                 Effect::Show,
-                Effect::Remember("Bonjour".into()),
-                Effect::CancelEngine
+                Effect::Remember("Bonjour tout".into()),
+                Effect::WriteClipboard("Bonjour tout".into())
             ]
         );
-        assert!(matches!(out[3], Effect::After(d, _) if d == FAILURE));
-        assert_eq!(f.phase(), &Phase::Failed("micro débranché".into()));
+        assert!(matches!(end[3], Effect::After(d, _) if d == FAILURE));
+        assert_eq!(f.phase(), &Phase::Failed("Aucun micro branché".into()));
         // Fermer ensuite ne le retient pas une seconde fois.
         assert_eq!(
             f.input(Input::Cancel),
             vec![Effect::StopMic, Effect::CancelEngine, Effect::Hide]
         );
+    }
+
+    #[test]
+    fn a_lost_microphone_with_nothing_said_shows_the_failure() {
+        let mut f = listening(true);
+        let n = timer_of(&f.input(Input::MicFailed("Aucun micro branché".into())));
+        f.input(Input::Finished(Ok(" ".into())));
+        let end = f.input(Input::Timer(n));
+        assert_eq!(end[0], Effect::Show);
+        assert!(matches!(end[1], Effect::After(d, _) if d == FAILURE));
+        assert_eq!(end.len(), 2, "rien de retenu ni de copié");
+        assert_eq!(f.phase(), &Phase::Failed("Aucun micro branché".into()));
+    }
+
+    #[test]
+    fn on_wayland_a_lost_microphone_keeps_the_text_for_copy() {
+        let mut f = listening(false);
+        let n = timer_of(&f.input(Input::MicFailed("Aucun micro branché".into())));
+        f.input(Input::Finished(Ok("Bonjour".into())));
+        let end = f.input(Input::Timer(n));
+        assert_eq!(end, vec![Effect::Show, Effect::Remember("Bonjour".into())]);
+        assert_eq!(f.phase(), &Phase::Holding("Bonjour".into()));
+    }
+
+    #[test]
+    fn a_lost_microphone_while_preparing_cancels() {
+        let mut f = Flow::new(true);
+        f.input(Input::Toggle);
+        let out = f.input(Input::MicFailed("Aucun micro branché".into()));
+        assert_eq!(&out[..2], &[Effect::Show, Effect::CancelEngine]);
+        assert!(matches!(out[2], Effect::After(d, _) if d == FAILURE));
+        assert_eq!(f.phase(), &Phase::Failed("Aucun micro branché".into()));
+    }
+
+    #[test]
+    fn the_next_dictation_does_not_inherit_a_microphone_failure() {
+        with_ui_lang(UiLang::Fr, || {
+            let mut f = listening(true);
+            let n = timer_of(&f.input(Input::MicFailed("Aucun micro branché".into())));
+            f.input(Input::Finished(Ok("a".into())));
+            f.input(Input::Timer(n));
+            f.input(Input::Toggle);
+            f.input(Input::Engine(Event::Ready));
+            let n = timer_of(&f.input(Input::Toggle));
+            f.input(Input::Finished(Ok("b".into())));
+            f.input(Input::Timer(n));
+            assert_eq!(
+                f.phase(),
+                &Phase::Notice("Texte copié : Ctrl+V pour le coller".into())
+            );
+        });
     }
 
     #[test]
@@ -757,16 +887,73 @@ mod tests {
         });
     }
 
+    /// Ruling 16 (I1) : une fin en échec sans texte dit que la dictée n'a
+    /// pas pu se terminer, sans rien retenir ; après la fermeture de la
+    /// pilule, et avant.
     #[test]
-    fn a_failed_reading_is_shown() {
-        let mut f = listening(true);
+    fn a_failed_ending_without_text_is_shown() {
+        with_ui_lang(UiLang::Fr, || {
+            let mut f = listening(true);
+            let n = timer_of(&f.input(Input::Toggle));
+            f.input(Input::Timer(n));
+            let out = f.input(Input::Finished(Err("lecture ratée".into())));
+            assert_eq!(out[0], Effect::Show);
+            assert!(matches!(out[1], Effect::After(d, _) if d == FAILURE));
+            assert_eq!(out.len(), 2, "rien de retenu ni de copié");
+            assert_eq!(
+                f.phase(),
+                &Phase::Failed("La dictée n'a pas pu se terminer : lecture ratée".into())
+            );
+            assert_eq!(f.input(Input::Timer(timer_of(&out))), vec![Effect::Hide]);
+        });
+        with_ui_lang(UiLang::En, || {
+            let mut f = listening(true);
+            let n = timer_of(&f.input(Input::Toggle));
+            assert_eq!(f.input(Input::Finished(Err("bad read".into()))), vec![]);
+            let out = f.input(Input::Timer(n));
+            assert_eq!(out.len(), 2);
+            assert_eq!(
+                f.phase(),
+                &Phase::Failed("The dictation could not finish: bad read".into())
+            );
+        });
+    }
+
+    /// Ruling 16 (I1) : une fin en échec garde le texte déjà écrit, rendu
+    /// comme une fin réussie ; avant et après la fermeture de la pilule.
+    #[test]
+    fn a_failed_ending_keeps_the_text_already_written() {
+        for finished_first in [true, false] {
+            let mut f = listening(true);
+            f.input(partial("Bonjour", "tout le monde"));
+            let n = timer_of(&f.input(Input::Toggle));
+            let end = if finished_first {
+                assert_eq!(f.input(Input::Finished(Err("x".into()))), vec![]);
+                f.input(Input::Timer(n))
+            } else {
+                assert_eq!(f.input(Input::Timer(n)), vec![]);
+                f.input(Input::Finished(Err("x".into())))
+            };
+            assert_eq!(
+                &end[..3],
+                &[
+                    Effect::Show,
+                    Effect::Remember("Bonjour tout le monde".into()),
+                    Effect::WriteClipboard("Bonjour tout le monde".into())
+                ],
+                "Finished avant la minuterie : {finished_first}"
+            );
+            assert!(matches!(end[3], Effect::After(d, _) if d == NOTICE));
+            assert!(matches!(f.phase(), Phase::Notice(_)));
+        }
+        // Sous Wayland, le texte attend dans la pilule.
+        let mut f = listening(false);
+        f.input(partial("Bonjour", ""));
         let n = timer_of(&f.input(Input::Toggle));
-        f.input(Input::Timer(n));
-        let out = f.input(Input::Finished(Err("lecture ratée".into())));
-        assert_eq!(out[0], Effect::Show);
-        assert!(matches!(out[1], Effect::After(d, _) if d == FAILURE));
-        assert_eq!(f.phase(), &Phase::Failed("lecture ratée".into()));
-        assert_eq!(f.input(Input::Timer(timer_of(&out))), vec![Effect::Hide]);
+        f.input(Input::Finished(Err("x".into())));
+        let end = f.input(Input::Timer(n));
+        assert_eq!(end, vec![Effect::Show, Effect::Remember("Bonjour".into())]);
+        assert_eq!(f.phase(), &Phase::Holding("Bonjour".into()));
     }
 
     #[test]

@@ -29,6 +29,11 @@ pub use crate::dictation::system::clipboard_reachable;
 
 /// La sonde du téléchargement du modèle.
 pub const DOWNLOAD_POLL: Duration = Duration::from_millis(200);
+/// Les sondes de suite sans téléchargement ni modèle installé avant
+/// l'échec (8 × 200 ms ≈ 1,6 s) : le temps que l'instantané publie un
+/// téléchargement à peine accepté, sans sonder sans fin un téléchargement
+/// parti sans installer le modèle (Ruling 16, I6).
+pub const DOWNLOAD_GONE_PROBES: u32 = 8;
 /// Les barres reçoivent au plus 60 tranches du spectre par seconde.
 pub const LEVELS_EVERY: Duration = Duration::from_micros(16_667);
 
@@ -85,9 +90,21 @@ impl Started {
 /// sa progression (jamais 1 tant qu'il court), son échec, ou sa fin, quand
 /// il a quitté l'instantané et que le modèle est installé. `None` : rien de
 /// neuf, attendre.
-pub fn download_step(download: Option<&DownloadView>, installed: bool) -> Option<Input> {
-    match download {
-        Some(d) if d.id == MODEL_ID => Some(match &d.failed {
+///
+/// `absent` compte les sondes de suite où le téléchargement manque à
+/// l'instantané sans que le modèle soit installé ; à
+/// `DOWNLOAD_GONE_PROBES`, c'est un échec (Ruling 16, I6).
+pub fn download_step(
+    download: Option<&DownloadView>,
+    installed: bool,
+    absent: &mut u32,
+) -> Option<Input> {
+    let here = download.filter(|d| d.id == MODEL_ID);
+    if here.is_some() || installed {
+        *absent = 0;
+    }
+    match here {
+        Some(d) => Some(match &d.failed {
             Some(message) => Input::DownloadFailed(message.clone()),
             None => {
                 let fraction = if d.total == 0 {
@@ -98,8 +115,19 @@ pub fn download_step(download: Option<&DownloadView>, installed: bool) -> Option
                 Input::Download(fraction.clamp(0.0, 0.99))
             }
         }),
-        _ if installed => Some(Input::Download(1.0)),
-        _ => None,
+        None if installed => Some(Input::Download(1.0)),
+        None => {
+            *absent += 1;
+            (*absent >= DOWNLOAD_GONE_PROBES).then(|| {
+                Input::DownloadFailed(
+                    dysflow::tr!(
+                        "the download ended without installing it",
+                        "le téléchargement s'est arrêté sans l'installer"
+                    )
+                    .to_string(),
+                )
+            })
+        }
     }
 }
 
@@ -130,6 +158,11 @@ pub struct DictationController {
     /// La fin a été demandée avant que le moteur ne soit là.
     finish_wanted: bool,
     show_stats: bool,
+    /// La pilule n'a pas pu s'ouvrir pendant les effets en cours : la
+    /// dictée s'annule après eux, et rien ne démarre d'ici là (I3).
+    unshown: bool,
+    /// Les sondes de suite sans téléchargement ni modèle (`download_step`).
+    download_absent: u32,
     messages: async_channel::Sender<Message>,
     _download: Option<Task<()>>,
     _receive: Task<()>,
@@ -183,6 +216,8 @@ impl DictationController {
             mic_stopped: false,
             finish_wanted: false,
             show_stats: false,
+            unshown: false,
+            download_absent: 0,
             messages,
             _download: None,
             _receive: receive,
@@ -218,6 +253,13 @@ impl DictationController {
         for effect in self.flow.input(input) {
             self.run(effect, cx);
         }
+        // Une dictée sans pilule écouterait sans que rien ne le montre :
+        // elle s'annule (le texte dit est retenu, comme par la croix).
+        if std::mem::take(&mut self.unshown) && *self.flow.phase() != Phase::Hidden {
+            for effect in self.flow.input(Input::Cancel) {
+                self.run(effect, cx);
+            }
+        }
         self.show_phase(cx);
         self.publish_active(cx);
     }
@@ -227,6 +269,8 @@ impl DictationController {
             Effect::Show => self.show(cx),
             Effect::Hide => self.hide(cx),
             Effect::PauseReading => self.session.send(Request::Command(Command::Pause)),
+            // L'annulation suit : ni téléchargement ni micro d'ici là.
+            Effect::Download | Effect::StartEngine if self.unshown => {}
             Effect::Download => self.download(cx),
             Effect::StartEngine => self.start_engine(cx),
             Effect::StopMic => {
@@ -282,15 +326,19 @@ impl DictationController {
                     _events: events,
                 });
             }
-            // La dictée continue sans pilule : l'ordre suivant l'arrête.
-            Err(err) => eprintln!(
-                "{}",
-                dysflow::tr!(
-                    en = "dysflow: the dictation pill cannot open ({})",
-                    fr = "dysflow : la pilule de la dictée ne peut pas s'ouvrir ({})",
-                    err
-                )
-            ),
+            // Sans pilule, la dictée s'annule à la fin des effets en cours
+            // (`input`) : jamais de micro qui écoute sans rien montrer.
+            Err(err) => {
+                eprintln!(
+                    "{}",
+                    dysflow::tr!(
+                        en = "dysflow: the dictation pill cannot open ({})",
+                        fr = "dysflow : la pilule de la dictée ne peut pas s'ouvrir ({})",
+                        err
+                    )
+                );
+                self.unshown = true;
+            }
         }
     }
 
@@ -509,6 +557,7 @@ impl DictationController {
             .snapshot()
             .download
             .is_some_and(|d| d.id == MODEL_ID && d.failed.is_none());
+        self.download_absent = 0;
         let reply = (!following).then(|| {
             self.session
                 .post(|reader| reader.install_voice(MODEL_ID).map_err(|e| e.to_string()))
@@ -547,7 +596,12 @@ impl DictationController {
             return false;
         }
         let installed = self.engine.state() == ModelState::Installed;
-        let Some(step) = download_step(self.session.snapshot().download.as_ref(), installed) else {
+        let snapshot = self.session.snapshot();
+        let Some(step) = download_step(
+            snapshot.download.as_ref(),
+            installed,
+            &mut self.download_absent,
+        ) else {
             return true;
         };
         let more = matches!(step, Input::Download(f) if f < 1.0);
@@ -593,6 +647,7 @@ fn close_window(handle: WindowHandle<PillView>, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dysflow::i18n::{with_ui_lang, UiLang};
 
     fn view(id: &str, received: u64, failed: Option<&str>) -> DownloadView {
         DownloadView {
@@ -605,11 +660,15 @@ mod tests {
 
     #[test]
     fn the_download_says_its_progress_but_never_one_while_it_runs() {
+        let absent = &mut 0;
         let d = view(MODEL_ID, 50, None);
-        assert_eq!(download_step(Some(&d), false), Some(Input::Download(0.25)));
+        assert_eq!(
+            download_step(Some(&d), false, absent),
+            Some(Input::Download(0.25))
+        );
         let full = view(MODEL_ID, 200, None);
         assert_eq!(
-            download_step(Some(&full), true),
+            download_step(Some(&full), true, absent),
             Some(Input::Download(0.99)),
             "100 % reçus, mais pas encore sorti de l'instantané"
         );
@@ -618,29 +677,76 @@ mod tests {
             ..view(MODEL_ID, 0, None)
         };
         assert_eq!(
-            download_step(Some(&unknown), false),
+            download_step(Some(&unknown), false, absent),
             Some(Input::Download(0.0))
         );
+        assert_eq!(*absent, 0);
     }
 
     #[test]
     fn the_download_ends_only_once_gone_and_installed() {
-        assert_eq!(download_step(None, true), Some(Input::Download(1.0)));
-        assert_eq!(download_step(None, false), None, "pas encore publié");
-        // Un autre téléchargement (une voix) ne dit rien du modèle.
-        let other = view("kokoro_82m_int8", 10, None);
-        assert_eq!(download_step(Some(&other), false), None);
+        let absent = &mut 0;
         assert_eq!(
-            download_step(Some(&other), true),
+            download_step(None, true, absent),
             Some(Input::Download(1.0))
         );
+        assert_eq!(
+            download_step(None, false, absent),
+            None,
+            "pas encore publié"
+        );
+        // Un autre téléchargement (une voix) ne dit rien du modèle.
+        let other = view("kokoro_82m_int8", 10, None);
+        assert_eq!(download_step(Some(&other), false, absent), None);
+        assert_eq!(
+            download_step(Some(&other), true, absent),
+            Some(Input::Download(1.0))
+        );
+    }
+
+    /// Ruling 16 (I6) : parti sans échec et sans modèle installé, le
+    /// téléchargement finit en échec après quelques sondes, pas jamais.
+    #[test]
+    fn a_download_gone_without_the_model_fails_after_a_few_probes() {
+        with_ui_lang(UiLang::Fr, || {
+            let absent = &mut 0;
+            for _ in 1..DOWNLOAD_GONE_PROBES {
+                assert_eq!(download_step(None, false, absent), None);
+            }
+            assert_eq!(
+                download_step(None, false, absent),
+                Some(Input::DownloadFailed(
+                    "le téléchargement s'est arrêté sans l'installer".into()
+                ))
+            );
+            assert!(DOWNLOAD_POLL * DOWNLOAD_GONE_PROBES >= Duration::from_millis(1500));
+        });
+        // Le téléchargement revu dans l'instantané, ou le modèle installé,
+        // remet le compte à zéro.
+        let absent = &mut 0;
+        let d = view(MODEL_ID, 50, None);
+        for _ in 1..DOWNLOAD_GONE_PROBES {
+            download_step(None, false, absent);
+        }
+        download_step(Some(&d), false, absent);
+        assert_eq!(*absent, 0);
+        assert_eq!(download_step(None, false, absent), None);
+        // Une autre voix ne compte pas comme le modèle.
+        let other = view("kokoro_82m_int8", 10, None);
+        for _ in 1..DOWNLOAD_GONE_PROBES {
+            download_step(Some(&other), false, absent);
+        }
+        assert!(matches!(
+            download_step(Some(&other), false, absent),
+            Some(Input::DownloadFailed(_))
+        ));
     }
 
     #[test]
     fn a_failed_download_is_said() {
         let failed = view(MODEL_ID, 0, Some("réseau coupé"));
         assert_eq!(
-            download_step(Some(&failed), false),
+            download_step(Some(&failed), false, &mut 0),
             Some(Input::DownloadFailed("réseau coupé".into()))
         );
     }

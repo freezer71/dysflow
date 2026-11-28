@@ -76,15 +76,12 @@ pub fn choose_device(wanted: &str, available: &[String]) -> Option<String> {
         .cloned()
 }
 
-/// Classe la panne d'un flux qui jouait : l'appareil parti est un micro
-/// débranché.
+/// La panne d'un flux qui jouait qui arrête la dictée : seul l'appareil
+/// parti (micro débranché) l'est (Ruling 16, I4). Les autres (un trou du
+/// pilote, un tampon perdu) ne font que passer : `None`, à journaliser.
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
-fn stream_error_of(gone: bool, text: &str) -> MicError {
-    if gone {
-        MicError::NoDevice
-    } else {
-        error_of(text)
-    }
+fn stream_failure(gone: bool) -> Option<MicError> {
+    gone.then_some(MicError::NoDevice)
 }
 
 /// Classe le texte d'une erreur `cpal`. Sous Windows, un refus dans
@@ -122,7 +119,7 @@ impl Microphone for SystemMicrophone {
 #[cfg(any(target_os = "linux", windows))]
 mod system {
     use super::{
-        choose_device, error_of, stream_error_of, Capture, MicError, MicErrorSink, MicSink,
+        choose_device, error_of, stream_failure, Capture, MicError, MicErrorSink, MicSink,
         Microphone, SystemMicrophone,
     };
     use crate::dictation::audio::Downsampler;
@@ -235,12 +232,25 @@ mod system {
         let format = supported.sample_format();
         let config: StreamConfig = supported.into();
         let mut down = Downsampler::new(rate, channels);
-        // La panne d'un flux qui jouait : relayée au contrôleur
-        // (`Input::MicFailed`), sans quoi la dictée resterait muette.
+        // Le micro parti en pleine dictée : relayé au contrôleur
+        // (`Input::MicFailed`), sans quoi la dictée resterait muette. Les
+        // autres pannes du flux ne l'arrêtent pas : elles sont journalisées.
         let on_error = move |e: cpal::StreamError| {
             let gone = matches!(e, cpal::StreamError::DeviceNotAvailable);
-            if let Ok(errors) = errors.lock() {
-                (*errors)(stream_error_of(gone, &e.to_string()));
+            match stream_failure(gone) {
+                Some(failure) => {
+                    if let Ok(errors) = errors.lock() {
+                        (*errors)(failure);
+                    }
+                }
+                None => eprintln!(
+                    "{}",
+                    dysflow::tr!(
+                        en = "dysflow: the microphone stream hiccuped ({})",
+                        fr = "dysflow : le flux du micro a eu un raté ({})",
+                        e
+                    )
+                ),
             }
         };
         let mut deliver = move |interleaved: &[f32]| {
@@ -283,8 +293,10 @@ mod system {
                 None,
             ),
             other => {
-                return Err(MicError::Failed(format!(
-                    "format de son non géré : {other:?}"
+                return Err(MicError::Failed(dysflow::tr!(
+                    en = "unsupported sound format: {:?}",
+                    fr = "format de son non géré : {:?}",
+                    other
                 )))
             }
         };
@@ -334,13 +346,9 @@ mod tests {
     }
 
     #[test]
-    fn a_microphone_gone_while_listening_is_no_device() {
-        assert_eq!(stream_error_of(true, "device gone"), MicError::NoDevice);
-        assert_eq!(
-            stream_error_of(false, "backend"),
-            MicError::Failed("backend".into())
-        );
-        assert_eq!(stream_error_of(false, "(0x80070005)"), MicError::Denied);
+    fn only_a_microphone_gone_while_listening_stops_the_dictation() {
+        assert_eq!(stream_failure(true), Some(MicError::NoDevice));
+        assert_eq!(stream_failure(false), None, "un raté du pilote passe");
     }
 
     #[test]

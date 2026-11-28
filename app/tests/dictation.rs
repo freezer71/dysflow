@@ -114,6 +114,18 @@ fn rig_with(
     engine: Arc<FakeEngine>,
     clipboard: bool,
 ) -> Rig {
+    rig_full(cx, session, engine, clipboard, true)
+}
+
+/// `pill_opens` faux : l'ouverture de la pilule échoue (le compositeur la
+/// refuse).
+fn rig_full(
+    cx: &mut TestAppContext,
+    session: Arc<Session>,
+    engine: Arc<FakeEngine>,
+    clipboard: bool,
+    pill_opens: bool,
+) -> Rig {
     set_ui_lang(UiLang::Fr);
     // Le moteur factice livre ses événements depuis son propre fil, comme le
     // vrai : le canal réveille la tâche du contrôleur hors du fil du test.
@@ -131,7 +143,11 @@ fn rig_with(
         // La vraie ouverture, sur la plateforme de test : aucune fenêtre réelle.
         open: Box::new(move |cx| {
             counted.set(counted.get() + 1);
-            window::open(cx)
+            if pill_opens {
+                window::open(cx)
+            } else {
+                Err("refusée par le compositeur".into())
+            }
         }),
     };
     let requests = cx.new(|_| DictationRequests::new());
@@ -407,6 +423,47 @@ fn a_missing_model_downloads_through_the_reader(cx: &mut TestAppContext) {
     assert!(rig.session.snapshot().download.is_none());
 }
 
+static GONE_INSTALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Ruling 16 (I6) : un téléchargement sorti de l'instantané sans échec, le
+/// modèle toujours absent, finit en échec au lieu d'une sonde sans fin.
+#[gpui::test]
+fn a_download_that_ends_without_the_model_fails(cx: &mut TestAppContext) {
+    if !cfg!(feature = "dictation") {
+        // Sans la feature, le lecteur ne télécharge pas Parakeet.
+        return;
+    }
+    let scratch = Scratch::new("download-gone");
+    let config = scratch.0.join("config.toml");
+    let session = Arc::new(Session::new(ReaderHandle::spawn(move || {
+        let mut reader = silent_reader();
+        reader.set_persistent(true);
+        reader.set_config_path(Some(config));
+        reader.set_download_start(|package| {
+            GONE_INSTALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(Download::fake(package, true))
+        });
+        reader
+    })));
+    let engine = speaking_engine();
+    // Le modèle reste absent malgré le téléchargement fini.
+    engine.set_state(ModelState::Missing);
+    let rig = rig_with(cx, session, engine, true);
+    rig.press(cx);
+    rig.settle(cx, "l'échec de l'installation", |r, cx| {
+        matches!(r.phase(cx), Phase::Failed(_))
+    });
+    let Phase::Failed(message) = rig.phase(cx) else {
+        unreachable!()
+    };
+    assert!(
+        message.starts_with("Le modèle de dictée n'a pas pu s'installer"),
+        "{message}"
+    );
+    assert_eq!(GONE_INSTALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.mic.opened.load(Ordering::SeqCst), 0);
+}
+
 static RUNNING_INSTALLS: AtomicUsize = AtomicUsize::new(0);
 
 /// Ruling 14 : un second appui pendant le téléchargement annule la dictée,
@@ -490,17 +547,49 @@ fn a_second_press_while_loading_leaves_nothing_open(cx: &mut TestAppContext) {
     assert_eq!(clipboard(cx), None);
 }
 
+/// Ruling 16 (I4) : le micro perdu en pleine écoute finit la dictée comme
+/// un second appui ; le texte rendu est copié, puis la panne se montre.
 #[gpui::test]
-fn a_microphone_lost_while_listening_is_shown(cx: &mut TestAppContext) {
+fn a_microphone_lost_while_listening_keeps_the_text_then_is_shown(cx: &mut TestAppContext) {
     let rig = rig(cx, true);
     rig.listening(cx);
     rig.mic.unplug();
+    cx.run_until_parked();
+    assert_eq!(rig.phase(cx), Phase::Finishing);
     rig.settle(cx, "la panne", |r, cx| {
         matches!(r.phase(cx), Phase::Failed(_))
     });
     assert_eq!(rig.phase(cx), Phase::Failed("Aucun micro branché".into()));
-    rig.settle(cx, "le moteur annulé", |r, _| r.engine.cancels() == 1);
+    assert_eq!(clipboard(cx).as_deref(), Some("Bonjour"), "le texte rendu");
+    assert_eq!(
+        rig.requests
+            .read_with(cx, |d, _| d.last_dictation().map(str::to_owned)),
+        Some("Bonjour".into())
+    );
+    assert_eq!(rig.mic.live(), 0, "le micro est fermé");
+    assert_eq!(rig.engine.cancels(), 0, "le moteur a fini, pas annulé");
+}
+
+/// Ruling 16 (I3) : une pilule qui ne peut pas s'ouvrir annule la dictée,
+/// sans micro resté à l'écoute derrière.
+#[gpui::test]
+fn a_pill_that_cannot_open_leaves_nothing_listening(cx: &mut TestAppContext) {
+    let rig = rig_full(cx, silent_session(), speaking_engine(), true, false);
+    rig.press(cx);
+    assert_eq!(rig.opened.get(), 1, "l'ouverture a été tentée");
+    assert_eq!(rig.phase(cx), Phase::Hidden);
+    assert!(!rig.active(cx));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(20));
+    cx.run_until_parked();
+    assert_eq!(rig.mic.opened.load(Ordering::SeqCst), 0, "jamais de micro");
+    assert_eq!(rig.phase(cx), Phase::Hidden);
     assert_eq!(clipboard(cx), None);
+    // L'appui suivant essaie de nouveau.
+    rig.press(cx);
+    assert_eq!(rig.opened.get(), 2);
+    assert_eq!(rig.phase(cx), Phase::Hidden);
 }
 
 #[gpui::test]
