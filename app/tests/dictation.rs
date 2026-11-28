@@ -1,0 +1,549 @@
+//! La dictée de bout en bout, en headless : le contrôleur sur la plateforme
+//! de test de GPUI (aucune fenêtre réelle, aucun focus pris), le moteur
+//! factice (`FakeEngine`), un micro factice qui pousse un tampon fixe de
+//! zéros, le presse-papiers de la plateforme de test, un vrai lecteur muet.
+//! Aucun son, aucun micro, aucun téléchargement.
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use dysflow::i18n::{set_ui_lang, UiLang};
+use dysflow::models::Download;
+use dysflow::reader::build::silent_reader;
+use dysflow::reader::command::Command;
+use dysflow::reader::handle::{ReaderHandle, Request};
+use dysflow::stt::dictation::Event;
+use dysflow_app::dictation::controller::{clipboard_reachable, DictationController, PillPlatform};
+use dysflow_app::dictation::engine::{FakeEngine, ModelState};
+use dysflow_app::dictation::flow::Phase;
+use dysflow_app::dictation::mic::{Capture, MicError, MicErrorSink, MicSink, Microphone};
+use dysflow_app::dictation::pill::PillEvent;
+use dysflow_app::dictation::{window, DictationRequest, DictationRequests};
+use dysflow_app::session::Session;
+use gpui::{AppContext, Entity, TestAppContext};
+
+/// Le micro factice : chaque ouverture pousse un tampon fixe de zéros (un
+/// dixième de seconde à 16 kHz), compte les écoutes ouvertes, et garde le
+/// rappel des pannes pour qu'un essai débranche le micro.
+#[derive(Default)]
+struct ZeroMic {
+    opened: Arc<AtomicUsize>,
+    live: Arc<AtomicUsize>,
+    on_error: Mutex<Option<MicErrorSink>>,
+}
+
+struct ZeroCapture(Arc<AtomicUsize>);
+
+impl Capture for ZeroCapture {}
+
+impl Drop for ZeroCapture {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Microphone for ZeroMic {
+    fn open(
+        &self,
+        _device: &str,
+        mut sink: MicSink,
+        on_error: MicErrorSink,
+    ) -> Result<Box<dyn Capture>, MicError> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        self.live.fetch_add(1, Ordering::SeqCst);
+        sink(&[0.0; 1600]);
+        *self.on_error.lock().unwrap() = Some(on_error);
+        Ok(Box::new(ZeroCapture(self.live.clone())))
+    }
+
+    fn devices(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+impl ZeroMic {
+    fn live(&self) -> usize {
+        self.live.load(Ordering::SeqCst)
+    }
+
+    /// Le micro tombe en pleine dictée.
+    fn unplug(&self) {
+        if let Some(on_error) = self.on_error.lock().unwrap().as_ref() {
+            on_error(MicError::NoDevice);
+        }
+    }
+}
+
+struct Rig {
+    controller: Entity<DictationController>,
+    requests: Entity<DictationRequests>,
+    engine: Arc<FakeEngine>,
+    mic: Arc<ZeroMic>,
+    session: Arc<Session>,
+    /// Les ouvertures de la pilule.
+    opened: Rc<Cell<usize>>,
+}
+
+fn silent_session() -> Arc<Session> {
+    Arc::new(Session::new(ReaderHandle::spawn(silent_reader)))
+}
+
+/// Un moteur qui dit « prêt », puis « Bonjour », et rend « Bonjour ».
+fn speaking_engine() -> Arc<FakeEngine> {
+    let engine = FakeEngine::new(ModelState::Installed);
+    engine.script(
+        vec![
+            Event::Ready,
+            Event::Partial {
+                committed: "Bonjour".into(),
+                pending: String::new(),
+            },
+        ],
+        "Bonjour",
+    );
+    Arc::new(engine)
+}
+
+fn rig_with(
+    cx: &mut TestAppContext,
+    session: Arc<Session>,
+    engine: Arc<FakeEngine>,
+    clipboard: bool,
+) -> Rig {
+    set_ui_lang(UiLang::Fr);
+    // Le moteur factice livre ses événements depuis son propre fil, comme le
+    // vrai : le canal réveille la tâche du contrôleur hors du fil du test.
+    // L'ordonnanceur de test le refuse par défaut (« not deterministic ») ;
+    // `allow_parking` l'accepte, pour ces seuls essais où un fil réel
+    // participe (la doc de GPUI : un mélange d'asynchrone déterministe et
+    // non déterministe, comme des E/S).
+    cx.executor().allow_parking();
+    cx.update(gpui_component::init);
+    let mic = Arc::new(ZeroMic::default());
+    let opened = Rc::new(Cell::new(0));
+    let counted = Rc::clone(&opened);
+    let platform = PillPlatform {
+        clipboard_reachable: clipboard,
+        // La vraie ouverture, sur la plateforme de test : aucune fenêtre réelle.
+        open: Box::new(move |cx| {
+            counted.set(counted.get() + 1);
+            window::open(cx)
+        }),
+    };
+    let requests = cx.new(|_| DictationRequests::new());
+    let (given_requests, given_session) = (requests.clone(), Arc::clone(&session));
+    let (given_engine, given_mic) = (Arc::clone(&engine), Arc::clone(&mic));
+    let controller = cx.new(|cx| {
+        DictationController::new(
+            given_requests,
+            given_session,
+            given_engine,
+            given_mic,
+            platform,
+            cx,
+        )
+    });
+    Rig {
+        controller,
+        requests,
+        engine,
+        mic,
+        session,
+        opened,
+    }
+}
+
+fn rig(cx: &mut TestAppContext, clipboard: bool) -> Rig {
+    rig_with(cx, silent_session(), speaking_engine(), clipboard)
+}
+
+impl Rig {
+    fn press(&self, cx: &mut TestAppContext) {
+        self.request(DictationRequest::Toggle, cx);
+    }
+
+    fn request(&self, r: DictationRequest, cx: &mut TestAppContext) {
+        self.requests.update(cx, |d, cx| {
+            d.request(r, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn phase(&self, cx: &mut TestAppContext) -> Phase {
+        self.controller.read_with(cx, |c, _| c.phase().clone())
+    }
+
+    fn active(&self, cx: &mut TestAppContext) -> bool {
+        self.requests.read_with(cx, |d, _| d.active())
+    }
+
+    /// Le temps de l'exécuteur avance par pas de 50 ms (minuteries, sonde
+    /// du téléchargement), et les fils du moteur factice ont le temps réel
+    /// de livrer, jusqu'à `ok` ; cinq secondes réelles au plus.
+    fn settle(
+        &self,
+        cx: &mut TestAppContext,
+        what: &str,
+        ok: impl Fn(&Rig, &mut TestAppContext) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if ok(self, cx) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what} : jamais arrivé ({:?})",
+                self.phase(cx)
+            );
+            std::thread::sleep(Duration::from_millis(1));
+            cx.executor().advance_clock(Duration::from_millis(50));
+        }
+    }
+
+    fn listening(&self, cx: &mut TestAppContext) {
+        self.press(cx);
+        self.settle(cx, "l'écoute", |r, cx| {
+            r.phase(cx) == Phase::Listening && r.mic.live() == 1
+        });
+    }
+}
+
+fn clipboard(cx: &mut TestAppContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|item| item.text())
+}
+
+#[gpui::test]
+fn a_dictate_order_opens_the_pill_and_listens(cx: &mut TestAppContext) {
+    let rig = rig(cx, true);
+    assert!(
+        rig.requests.read_with(cx, |d, _| d.available()),
+        "le moteur sait dicter : la dictée est disponible"
+    );
+    assert!(cx.windows().is_empty());
+    rig.listening(cx);
+    assert_eq!(rig.opened.get(), 1, "une pilule");
+    assert_eq!(cx.windows().len(), 1);
+    assert_eq!(rig.mic.opened.load(Ordering::SeqCst), 1, "le micro écoute");
+    assert_eq!(rig.engine.pushed(), 1600, "son tampon va au moteur");
+    let pill = rig
+        .controller
+        .read_with(cx, |c, _| c.pill())
+        .expect("la pilule");
+    // Le texte s'écrit lettre à lettre, image après image.
+    let shown = cx.windows()[0];
+    rig.settle(cx, "le texte dans la pilule", |_, cx| {
+        let _ = cx.update_window(shown, |_, window, cx| window.draw(cx).clear(cx));
+        pill.read_with(cx, |p, _| p.line().text == "Bonjour")
+    });
+    assert_eq!(clipboard(cx), None, "rien n'est copié pendant la dictée");
+}
+
+#[gpui::test]
+fn the_second_press_copies_the_text_where_the_clipboard_is_reachable(cx: &mut TestAppContext) {
+    let rig = rig(cx, true);
+    rig.listening(cx);
+    rig.press(cx);
+    assert_eq!(rig.phase(cx), Phase::Finishing);
+    assert_eq!(rig.mic.live(), 0, "le micro se ferme au second appui");
+    assert_eq!(clipboard(cx), None, "pas avant que la pilule soit partie");
+    rig.settle(cx, "le message", |r, cx| {
+        matches!(r.phase(cx), Phase::Notice(_))
+    });
+    assert_eq!(clipboard(cx).as_deref(), Some("Bonjour"));
+    assert_eq!(
+        rig.phase(cx),
+        Phase::Notice("Texte copié : Ctrl+V pour le coller".into())
+    );
+    assert_eq!(
+        rig.requests
+            .read_with(cx, |d, _| d.last_dictation().map(str::to_owned)),
+        Some("Bonjour".into())
+    );
+    assert_eq!(
+        rig.engine.cancels(),
+        0,
+        "une dictée finie n'est pas annulée"
+    );
+}
+
+#[gpui::test]
+fn on_wayland_the_text_waits_and_copy_writes_it(cx: &mut TestAppContext) {
+    let rig = rig(cx, false);
+    rig.listening(cx);
+    rig.press(cx);
+    rig.settle(cx, "le texte gardé", |r, cx| {
+        r.phase(cx) == Phase::Holding("Bonjour".into())
+    });
+    assert_eq!(
+        clipboard(cx),
+        None,
+        "Wayland : rien sans clic dans la pilule"
+    );
+    let pill = rig
+        .controller
+        .read_with(cx, |c, _| c.pill())
+        .expect("la pilule ouverte");
+    pill.update(cx, |_, cx| cx.emit(PillEvent::Copy));
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx).as_deref(), Some("Bonjour"));
+    assert!(matches!(rig.phase(cx), Phase::Notice(_)));
+}
+
+#[gpui::test]
+fn on_wayland_copy_last_opens_the_pill_with_the_text(cx: &mut TestAppContext) {
+    let rig = rig(cx, false);
+    rig.requests.update(cx, |d, cx| {
+        d.set_last_dictation(Some("Déjà dit.".into()), cx)
+    });
+    rig.controller.update(cx, |c, cx| c.copy_last(cx));
+    cx.run_until_parked();
+    assert_eq!(rig.phase(cx), Phase::Holding("Déjà dit.".into()));
+    assert_eq!(cx.windows().len(), 1, "la pilule s'ouvre avec « Copier »");
+    assert_eq!(clipboard(cx), None);
+    let pill = rig.controller.read_with(cx, |c, _| c.pill()).unwrap();
+    pill.update(cx, |_, cx| cx.emit(PillEvent::Copy));
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx).as_deref(), Some("Déjà dit."));
+}
+
+#[gpui::test]
+fn elsewhere_copy_last_writes_the_clipboard_at_once(cx: &mut TestAppContext) {
+    let rig = rig(cx, true);
+    rig.requests.update(cx, |d, cx| {
+        d.set_last_dictation(Some("Déjà dit.".into()), cx)
+    });
+    rig.controller.update(cx, |c, cx| c.copy_last(cx));
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx).as_deref(), Some("Déjà dit."));
+    assert!(cx.windows().is_empty(), "copier n'ouvre rien");
+    assert_eq!(rig.phase(cx), Phase::Hidden);
+}
+
+/// Un dossier temporaire propre au test, retiré à la fin.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "dysflow-app-dictation-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dossier temporaire");
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+static INSTALLS: AtomicUsize = AtomicUsize::new(0);
+
+#[gpui::test]
+fn a_missing_model_downloads_through_the_reader(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("download");
+    let config = scratch.0.join("config.toml");
+    // Un lecteur qui écrit sur disque (sinon il ne télécharge rien), dans
+    // le dossier du test ; le téléchargement est factice et déjà fini :
+    // jamais le réseau.
+    let session = Arc::new(Session::new(ReaderHandle::spawn(move || {
+        let mut reader = silent_reader();
+        reader.set_persistent(true);
+        reader.set_config_path(Some(config));
+        reader.set_download_start(|package| {
+            INSTALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(Download::fake(package, true))
+        });
+        reader
+    })));
+    let engine = speaking_engine();
+    engine.set_state(ModelState::Missing);
+    let rig = rig_with(cx, session, engine, true);
+    rig.press(cx);
+    if cfg!(feature = "dictation") {
+        rig.settle(cx, "la demande au lecteur", |_, _| {
+            INSTALLS.load(Ordering::SeqCst) == 1
+        });
+        assert!(matches!(
+            rig.phase(cx),
+            Phase::Preparing { download: Some(_) }
+        ));
+        assert_eq!(
+            rig.mic.opened.load(Ordering::SeqCst),
+            0,
+            "pas de micro avant le modèle"
+        );
+        // Le téléchargement fini a quitté l'instantané ; le modèle est là.
+        rig.engine.set_state(ModelState::Installed);
+        rig.settle(cx, "l'écoute après l'installation", |r, cx| {
+            r.phase(cx) == Phase::Listening
+        });
+        assert_eq!(
+            INSTALLS.load(Ordering::SeqCst),
+            1,
+            "install_voice demandé une fois"
+        );
+    } else {
+        // Sans la feature, le lecteur ne connaît pas Parakeet : sa réponse
+        // (le refus) vient bien de lui, et se montre dans la pilule.
+        rig.settle(cx, "le refus du lecteur", |r, cx| {
+            matches!(r.phase(cx), Phase::Failed(_))
+        });
+        let Phase::Failed(message) = rig.phase(cx) else {
+            unreachable!()
+        };
+        assert!(message.contains("parakeet_tdt_v3_int8"), "{message}");
+        assert_eq!(INSTALLS.load(Ordering::SeqCst), 0);
+    }
+    assert!(rig.session.snapshot().download.is_none());
+}
+
+static RUNNING_INSTALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Ruling 14 : un second appui pendant le téléchargement annule la dictée,
+/// pas le téléchargement ; la dictée suivante le suit sans le relancer.
+#[gpui::test]
+fn a_cancelled_dictation_leaves_the_download_running_for_the_next(cx: &mut TestAppContext) {
+    if !cfg!(feature = "dictation") {
+        // Sans la feature, le lecteur ne télécharge pas Parakeet.
+        return;
+    }
+    let scratch = Scratch::new("download-follow");
+    let config = scratch.0.join("config.toml");
+    // Un téléchargement factice qui ne finit jamais : jamais le réseau.
+    let session = Arc::new(Session::new(ReaderHandle::spawn(move || {
+        let mut reader = silent_reader();
+        reader.set_persistent(true);
+        reader.set_config_path(Some(config));
+        reader.set_download_start(|package| {
+            RUNNING_INSTALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(Download::fake(package, false))
+        });
+        reader
+    })));
+    let engine = speaking_engine();
+    engine.set_state(ModelState::Missing);
+    let rig = rig_with(cx, session, engine, true);
+    rig.press(cx);
+    rig.settle(cx, "le téléchargement", |r, _| {
+        r.session
+            .snapshot()
+            .download
+            .is_some_and(|d| d.id == "parakeet_tdt_v3_int8")
+    });
+    rig.press(cx);
+    assert_eq!(rig.phase(cx), Phase::Hidden);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(
+        rig.session.snapshot().download.is_some(),
+        "le téléchargement continue"
+    );
+    rig.press(cx);
+    rig.settle(cx, "la progression suivie", |r, cx| {
+        matches!(r.phase(cx), Phase::Preparing { download: Some(_) })
+    });
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(RUNNING_INSTALLS.load(Ordering::SeqCst), 1, "pas relancé");
+    assert_eq!(rig.mic.opened.load(Ordering::SeqCst), 0);
+}
+
+#[gpui::test]
+fn cancel_closes_the_microphone_and_the_engine(cx: &mut TestAppContext) {
+    let rig = rig(cx, true);
+    rig.listening(cx);
+    rig.request(DictationRequest::Cancel, cx);
+    assert_eq!(rig.phase(cx), Phase::Hidden);
+    rig.settle(cx, "le micro et le moteur arrêtés", |r, _| {
+        r.mic.live() == 0 && r.engine.cancels() == 1
+    });
+    // Rien n'arrive plus tard : ni texte, ni presse-papiers.
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    assert_eq!(clipboard(cx), None);
+    assert_eq!(rig.phase(cx), Phase::Hidden);
+}
+
+#[gpui::test]
+fn a_second_press_while_loading_leaves_nothing_open(cx: &mut TestAppContext) {
+    // Un moteur qui ne dit jamais « prêt » : la dictée reste en préparation.
+    let engine = Arc::new(FakeEngine::new(ModelState::Installed));
+    let rig = rig_with(cx, silent_session(), engine, true);
+    rig.press(cx);
+    rig.settle(cx, "le micro ouvert", |r, _| r.mic.live() == 1);
+    assert_eq!(rig.phase(cx), Phase::Preparing { download: None });
+    rig.press(cx);
+    assert_eq!(rig.phase(cx), Phase::Hidden);
+    rig.settle(cx, "tout fermé", |r, cx| {
+        r.mic.live() == 0 && r.engine.cancels() == 1 && cx.windows().is_empty()
+    });
+    assert_eq!(clipboard(cx), None);
+}
+
+#[gpui::test]
+fn a_microphone_lost_while_listening_is_shown(cx: &mut TestAppContext) {
+    let rig = rig(cx, true);
+    rig.listening(cx);
+    rig.mic.unplug();
+    rig.settle(cx, "la panne", |r, cx| {
+        matches!(r.phase(cx), Phase::Failed(_))
+    });
+    assert_eq!(rig.phase(cx), Phase::Failed("Aucun micro branché".into()));
+    rig.settle(cx, "le moteur annulé", |r, _| r.engine.cancels() == 1);
+    assert_eq!(clipboard(cx), None);
+}
+
+#[gpui::test]
+fn dictation_marks_the_app_active_until_the_pill_leaves(cx: &mut TestAppContext) {
+    let rig = rig(cx, true);
+    assert!(!rig.active(cx));
+    rig.listening(cx);
+    assert!(rig.active(cx));
+    rig.request(DictationRequest::Cancel, cx);
+    assert_eq!(rig.phase(cx), Phase::Hidden);
+    assert!(rig.active(cx), "la pilule part encore");
+    assert_eq!(cx.windows().len(), 1);
+    rig.settle(cx, "la pilule partie", |_, cx| cx.windows().is_empty());
+    assert!(!rig.active(cx));
+}
+
+#[gpui::test]
+fn reading_pauses_when_dictation_starts(cx: &mut TestAppContext) {
+    let rig = rig(cx, true);
+    rig.session.send(Request::OpenText {
+        markdown: "Un deux trois. Quatre cinq six. Sept huit neuf.".into(),
+        source: "test".into(),
+    });
+    rig.session.send(Request::Command(Command::TogglePlay));
+    wait_for(&rig.session, "la lecture", |s| s.playing);
+    rig.press(cx);
+    wait_for(&rig.session, "la pause", |s| !s.playing && !s.finished);
+}
+
+/// Attend, sans dormir, que le fil du lecteur ait publié l'état voulu.
+fn wait_for(session: &Session, what: &str, ok: impl Fn(&dysflow::reader::view::Snapshot) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ok(&session.snapshot()) {
+        assert!(Instant::now() < deadline, "{what} : jamais publié");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn the_clipboard_is_reachable_on_windows_and_x11_only() {
+    assert!(clipboard_reachable("windows", None));
+    assert!(clipboard_reachable("linux", None));
+    assert!(clipboard_reachable("linux", Some("")));
+    assert!(!clipboard_reachable("linux", Some("wayland-0")));
+    assert!(!clipboard_reachable("macos", None));
+}

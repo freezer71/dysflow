@@ -315,6 +315,7 @@ pub fn run(launch: Launch) {
     // Le thème se lit avant la fenêtre : elle s'ouvre directement dans le
     // bon, sans changer sous les yeux. Le lecteur reçoit la même lecture.
     let theme = loaded.0.app.theme;
+    let keep_voice_minutes = loaded.0.app.keep_voice_minutes;
     // `AppCompute::default()` : Kokoro MLX en Rust avec la feature `mlx`
     // (Mac), Kokoro ONNX avec `onnx`, sinon la voix du système seule.
     let session = Arc::new(Session::new(ReaderHandle::spawn(move || {
@@ -388,6 +389,18 @@ pub fn run(launch: Launch) {
             );
             let shell = cx.global::<shell::Shell>().0.clone();
             shell.update(cx, |shell, cx| {
+                // La vraie dictée (Parakeet par le cœur, le micro de cpal, la
+                // pilule de ce système) : ici seulement, sous Linux et
+                // Windows ; les essais passent des doublures. Avant tout
+                // ordre : un `--dicter` au lancement trouve la dictée prête.
+                if cfg!(any(target_os = "linux", windows)) {
+                    shell.start_dictation(
+                        Arc::new(dictation::engine::CoreEngine::new(keep_voice_minutes)),
+                        Arc::new(dictation::mic::SystemMicrophone),
+                        dictation::controller::for_this_system(),
+                        cx,
+                    );
+                }
                 match launch.mode {
                     Mode::Window => {
                         // Ici, l'échec de la fenêtre est une erreur rendue :

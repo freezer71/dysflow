@@ -56,6 +56,10 @@ pub enum Input {
     Finished(Result<String, String>),
     Copied,
     Timer(u64),
+    /// « Copier la dernière dictée » là où le presse-papiers attend un clic
+    /// dans l'app (Wayland) : le texte s'ouvre dans la pilule, avec
+    /// « Copier ». Sans effet pendant une dictée.
+    Hold(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -200,6 +204,18 @@ impl Flow {
                 _ => vec![],
             },
             Input::Timer(n) => self.timer(n),
+            Input::Hold(text) => match self.phase {
+                Phase::Hidden | Phase::Notice(_) | Phase::Failed(_) | Phase::Holding(_) => {
+                    // Une ancienne minuterie ne ferme pas le texte gardé.
+                    self.serial += 1;
+                    self.transcript = Transcript::default();
+                    // Déjà retenu : une annulation ne le retient pas de nouveau.
+                    self.kept = true;
+                    self.phase = Phase::Holding(text);
+                    vec![Effect::Show]
+                }
+                _ => vec![],
+            },
         }
     }
 
@@ -528,6 +544,28 @@ mod tests {
         );
         assert_eq!(f.phase(), &Phase::Preparing { download: None });
         assert_eq!(f.transcript().text(), "");
+    }
+
+    #[test]
+    fn the_last_dictation_can_be_held_for_copy_outside_a_dictation() {
+        with_ui_lang(UiLang::Fr, || {
+            let mut f = Flow::new(false);
+            assert_eq!(f.input(Input::Hold("avant".into())), vec![Effect::Show]);
+            assert_eq!(f.phase(), &Phase::Holding("avant".into()));
+            let copied = f.input(Input::Copied);
+            assert_eq!(copied[1], Effect::WriteClipboard("avant".into()));
+            // La croix le ferme sans le retenir une seconde fois.
+            let mut f = Flow::new(false);
+            f.input(Input::Hold("avant".into()));
+            assert_eq!(
+                f.input(Input::Cancel),
+                vec![Effect::StopMic, Effect::CancelEngine, Effect::Hide]
+            );
+            // Pendant une dictée, rien.
+            let mut f = listening(false);
+            assert_eq!(f.input(Input::Hold("avant".into())), vec![]);
+            assert_eq!(f.phase(), &Phase::Listening);
+        });
     }
 
     #[test]

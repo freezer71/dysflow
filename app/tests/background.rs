@@ -347,6 +347,64 @@ fn copy_last_dictation_from_the_icon(cx: &mut TestAppContext) {
     assert!(cx.windows().is_empty(), "copier n'ouvre rien");
 }
 
+/// Un micro qui n'ouvre rien : la copie n'en a pas besoin.
+struct NoMic;
+
+impl dysflow_app::dictation::mic::Microphone for NoMic {
+    fn open(
+        &self,
+        _: &str,
+        _: dysflow_app::dictation::mic::MicSink,
+        _: dysflow_app::dictation::mic::MicErrorSink,
+    ) -> Result<Box<dyn dysflow_app::dictation::mic::Capture>, dysflow_app::dictation::mic::MicError>
+    {
+        Err(dysflow_app::dictation::mic::MicError::NoDevice)
+    }
+
+    fn devices(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Sous Wayland, la copie du menu de l'icône passe par la dictée : la
+/// pilule s'ouvre avec le texte et « Copier », le presse-papiers attend.
+#[gpui::test]
+fn on_wayland_copy_last_dictation_opens_the_pill(cx: &mut TestAppContext) {
+    use dysflow_app::dictation::controller::PillPlatform;
+    use dysflow_app::dictation::engine::{FakeEngine, ModelState};
+    use dysflow_app::dictation::flow::Phase;
+    let (shell, _) = shell(cx, TrayStatus::Shown);
+    shell.update(cx, |s, cx| {
+        s.start_dictation(
+            Arc::new(FakeEngine::new(ModelState::Installed)),
+            Arc::new(NoMic),
+            PillPlatform {
+                clipboard_reachable: false,
+                open: Box::new(dysflow_app::dictation::window::open),
+            },
+            cx,
+        )
+    });
+    let dictation = shell.read_with(cx, |s, _| s.dictation().clone());
+    assert!(dictation.read_with(cx, |d, _| d.available()));
+    dictation.update(cx, |d, cx| {
+        d.set_last_dictation(Some("Bonjour à tous.".into()), cx)
+    });
+    shell.update(cx, |s, cx| s.tray_action(TrayAction::CopyLastDictation, cx));
+    cx.run_until_parked();
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), None);
+    assert_eq!(cx.windows().len(), 1, "la pilule, pas le lecteur");
+    let controller = shell.read_with(cx, |s, _| s.dictation_controller().cloned().unwrap());
+    assert_eq!(
+        controller.read_with(cx, |c, _| c.phase().clone()),
+        Phase::Holding("Bonjour à tous.".into())
+    );
+    assert!(
+        dictation.read_with(cx, |d, _| d.active()),
+        "la pilule ouverte garde l'app"
+    );
+}
+
 #[gpui::test]
 fn dictation_orders_reach_dictation_requests(cx: &mut TestAppContext) {
     let (shell, tray) = shell(cx, TrayStatus::Shown);

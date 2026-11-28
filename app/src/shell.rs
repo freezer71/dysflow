@@ -14,6 +14,9 @@ use gpui::{
 };
 
 use crate::autostart::{self, LoginItem};
+use crate::dictation::controller::{DictationController, PillPlatform};
+use crate::dictation::engine::DictationEngine;
+use crate::dictation::mic::Microphone;
 use crate::dictation::{DictationRequest, DictationRequests};
 use crate::instance::protocol::{Answer, Order};
 use crate::presence::{Presence, Verdict};
@@ -140,6 +143,9 @@ pub struct AppShell {
     presence: Presence,
     reader: Option<(AnyWindowHandle, Entity<MainWindow>)>,
     dictation: Entity<DictationRequests>,
+    /// La dictée elle-même (`start_dictation`) ; `None` : les demandes ne
+    /// vont nulle part (les essais, le Mac).
+    controller: Option<Entity<DictationController>>,
     on_reader_opened: Option<ReaderHook>,
     /// Le dernier menu envoyé à l'icône.
     menu: Option<Vec<TrayItem>>,
@@ -197,6 +203,7 @@ impl AppShell {
             presence: Presence::new(status, now),
             reader: None,
             dictation,
+            controller: None,
             on_reader_opened: None,
             menu: None,
             quit_requested: false,
@@ -206,6 +213,28 @@ impl AppShell {
         };
         this.refresh_menu(cx);
         this
+    }
+
+    /// Branche la dictée sur ses demandes : le moteur, le micro et la pilule
+    /// de ce système (`run`), ou leurs doublures (les essais). Elle dit
+    /// aussitôt si elle est disponible : un ordre `Dictate` qui suit a sa
+    /// réponse.
+    pub fn start_dictation(
+        &mut self,
+        engine: Arc<dyn DictationEngine>,
+        mic: Arc<dyn Microphone>,
+        platform: PillPlatform,
+        cx: &mut Context<Self>,
+    ) {
+        let requests = self.dictation.clone();
+        let session = Arc::clone(&self.session);
+        self.controller = Some(
+            cx.new(|cx| DictationController::new(requests, session, engine, mic, platform, cx)),
+        );
+    }
+
+    pub fn dictation_controller(&self) -> Option<&Entity<DictationController>> {
+        self.controller.as_ref()
     }
 
     /// Appelé à chaque ouverture du lecteur (pas à son simple retour devant).
@@ -255,11 +284,16 @@ impl AppShell {
             TrayAction::Dictate => {
                 self.request(DictationRequest::Toggle, cx);
             }
-            TrayAction::CopyLastDictation => {
-                if let Some(text) = self.dictation.read(cx).last_dictation() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+            TrayAction::CopyLastDictation => match &self.controller {
+                // Sous Wayland, la pilule s'ouvre avec « Copier » : le
+                // presse-papiers n'y est écrit qu'après un clic dans l'app.
+                Some(controller) => controller.update(cx, |c, cx| c.copy_last(cx)),
+                None => {
+                    if let Some(text) = self.dictation.read(cx).last_dictation() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                    }
                 }
-            }
+            },
             TrayAction::Settings => {
                 // Les réglages appartiennent au lecteur.
                 if let Ok(main) = self.show_reader(None, cx) {
