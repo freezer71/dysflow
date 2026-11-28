@@ -6,6 +6,8 @@
 //! par un canal. La forme du menu vient de `tray::dbusmenu`, testée hors Linux.
 
 use std::collections::HashMap;
+use std::sync::mpsc;
+use std::sync::{Mutex, PoisonError};
 
 use futures_lite::future;
 use futures_lite::StreamExt;
@@ -16,7 +18,7 @@ use zbus::Connection;
 
 use super::dbusmenu::{self, Node, Prop};
 use super::{
-    action_for, icon, TrayAction, TrayEvent, TrayEvents, TrayHandle, TrayItem, TrayStatus,
+    action_for, icon, Removed, TrayAction, TrayEvent, TrayEvents, TrayHandle, TrayItem, TrayStatus,
 };
 
 const ITEM_PATH: &str = "/StatusNotifierItem";
@@ -28,16 +30,27 @@ enum Command {
     Remove,
 }
 
-struct Handle(async_channel::Sender<Command>);
+struct Handle {
+    commands: async_channel::Sender<Command>,
+    /// Fermé quand le fil a fermé la connexion : l'objet n'est plus sur le bus.
+    removed: Mutex<Option<mpsc::Receiver<()>>>,
+}
 
 impl TrayHandle for Handle {
     fn set_menu(&self, items: Vec<TrayItem>) {
         // Le canal n'est fermé que si le fil est fini : plus d'icône à changer.
-        let _ = self.0.try_send(Command::SetMenu(items));
+        let _ = self.commands.try_send(Command::SetMenu(items));
     }
 
-    fn remove(&self) {
-        let _ = self.0.try_send(Command::Remove);
+    fn remove(&self) -> Removed {
+        // Fil déjà fini : l'émetteur est lâché, rien n'attend.
+        let _ = self.commands.try_send(Command::Remove);
+        Removed(
+            self.removed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        )
     }
 }
 
@@ -46,12 +59,19 @@ pub(super) fn start(
     events: TrayEvents,
 ) -> (Option<Box<dyn TrayHandle>>, TrayStatus) {
     let (commands, received) = async_channel::unbounded();
+    let (gone, removed) = mpsc::channel();
     let thread_events = events.clone();
     let spawned = std::thread::Builder::new()
         .name("dysflow-tray".into())
-        .spawn(move || future::block_on(run(items, thread_events, received)));
+        .spawn(move || future::block_on(run(items, thread_events, received, gone)));
     match spawned {
-        Ok(_) => (Some(Box::new(Handle(commands))), TrayStatus::Starting),
+        Ok(_) => {
+            let handle = Handle {
+                commands,
+                removed: Mutex::new(Some(removed)),
+            };
+            (Some(Box::new(handle)), TrayStatus::Starting)
+        }
         Err(err) => {
             eprintln!("dysflow: pas d'icône de notification ({err})");
             (None, TrayStatus::Gone)
@@ -59,7 +79,14 @@ pub(super) fn start(
     }
 }
 
-async fn run(items: Vec<TrayItem>, events: TrayEvents, commands: async_channel::Receiver<Command>) {
+/// `gone` est lâché en sortant : après la fermeture de la connexion, ou tout
+/// de suite si elle n'a pu s'ouvrir.
+async fn run(
+    items: Vec<TrayItem>,
+    events: TrayEvents,
+    commands: async_channel::Receiver<Command>,
+    gone: mpsc::Sender<()>,
+) {
     let name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
     let conn = match connect(&name, items, events.clone()).await {
         Ok(conn) => conn,
@@ -75,6 +102,7 @@ async fn run(items: Vec<TrayItem>, events: TrayEvents, commands: async_channel::
     }
     // Fermer la connexion retire l'objet du bus : l'hôte retire l'icône.
     let _ = conn.close().await;
+    drop(gone);
 }
 
 async fn connect(name: &str, items: Vec<TrayItem>, events: TrayEvents) -> zbus::Result<Connection> {

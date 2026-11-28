@@ -76,6 +76,33 @@ pub fn bgra(img: &IconImage) -> Vec<u8> {
         .collect()
 }
 
+/// Le plus grand côté demandé à Windows : au-delà, une mesure aberrante.
+const WINDOWS_MAX_SIDE: i32 = 256;
+
+/// Les deux images d'un `CreateIcon(…, side, side, 1, 32, and_mask, bgra)`.
+pub struct WindowsIcon {
+    pub side: i32,
+    /// Le masque ET, tout à zéro : l'alpha de `bgra` fait la transparence.
+    /// Une ligne de 1 bit par pixel, alignée sur 16 bits.
+    pub and_mask: Vec<u8>,
+    /// B, G, R, A, ligne par ligne depuis le haut.
+    pub bgra: Vec<u8>,
+}
+
+/// L'icône de Windows au côté que mesure `GetSystemMetrics(SM_CXSMICON)`,
+/// qui rend 0 en cas d'échec : le côté reste entre 1 et 256 (`render(0)`
+/// panique).
+pub fn windows_icon(metric: i32) -> WindowsIcon {
+    let side = metric.clamp(1, WINDOWS_MAX_SIDE);
+    let img = render(side as u32);
+    let row = (side as usize).div_ceil(16) * 2;
+    WindowsIcon {
+        side,
+        and_mask: vec![0; row * side as usize],
+        bgra: bgra(&img),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +137,24 @@ mod tests {
         }
         let (_, _, sixteen) = &pixmaps[0];
         assert_eq!(sixteen, &argb32(&render(16)));
+    }
+
+    #[test]
+    fn the_windows_icon_has_a_side_of_at_least_one() {
+        for (metric, side, mask) in [
+            (0, 1, 2),
+            (-4, 1, 2),
+            (16, 16, 32),
+            (17, 17, 68),
+            (9999, 256, 8192),
+        ] {
+            let win = windows_icon(metric);
+            assert_eq!(win.side, side, "mesure {metric}");
+            assert_eq!(win.and_mask.len(), mask, "masque ({metric})");
+            assert!(win.and_mask.iter().all(|&b| b == 0));
+            assert_eq!(win.bgra.len(), (side * side * 4) as usize);
+        }
+        assert_eq!(windows_icon(16).bgra, bgra(&render(16)));
     }
 
     #[test]

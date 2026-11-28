@@ -7,8 +7,12 @@ pub mod dbusmenu;
 pub mod icon;
 #[cfg(target_os = "linux")]
 mod sni;
+#[cfg(windows)]
+mod windows;
 
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Ce qu'une ligne du menu demande à l'app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +98,15 @@ pub fn windows_label(text: &str) -> String {
     text.replace('&', "&&")
 }
 
+/// Le point que porte le `wParam` du rappel de l'icône Windows en version 4
+/// (`GET_X_LPARAM`, `GET_Y_LPARAM`) : x dans le mot bas, y dans le mot haut,
+/// signés (un écran à gauche ou au-dessus du principal est en négatif).
+pub fn windows_anchor(wparam: usize) -> (i32, i32) {
+    let x = (wparam & 0xFFFF) as u16 as i16;
+    let y = ((wparam >> 16) & 0xFFFF) as u16 as i16;
+    (i32::from(x), i32::from(y))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayStatus {
     /// L'hôte démarre, l'icône n'est pas encore là.
@@ -117,7 +130,26 @@ pub type TrayEvents = Arc<dyn Fn(TrayEvent) + Send + Sync>;
 
 pub trait TrayHandle {
     fn set_menu(&self, items: Vec<TrayItem>);
-    fn remove(&self);
+    /// Demande au fil de l'hôte de retirer l'icône ; `Removed` permet
+    /// d'attendre qu'elle soit partie (avant de quitter, sans quoi Windows
+    /// garde une icône fantôme jusqu'au survol).
+    fn remove(&self) -> Removed;
+}
+
+/// L'accusé de `TrayHandle::remove` : le fil de l'hôte lâche l'émetteur une
+/// fois l'icône retirée (après `NIM_DELETE` sous Windows, après la fermeture
+/// de la connexion D-Bus sous Linux). `None` : rien à attendre.
+pub struct Removed(Option<Receiver<()>>);
+
+impl Removed {
+    /// Vrai si l'icône est partie, ou s'il n'y a rien à attendre ; faux si
+    /// `limit` passe avant.
+    pub fn wait(self, limit: Duration) -> bool {
+        match self.0 {
+            None => true,
+            Some(gone) => !matches!(gone.recv_timeout(limit), Err(RecvTimeoutError::Timeout)),
+        }
+    }
 }
 
 /// Démarre l'icône. Sous Linux, un StatusNotifierItem sur le bus de session :
@@ -130,8 +162,19 @@ pub fn start(
     sni::start(items, events)
 }
 
-/// Démarre l'icône. Aucun hôte n'est encore branché ici : `Unsupported`.
-#[cfg(not(target_os = "linux"))]
+/// Démarre l'icône. Sous Windows, `Shell_NotifyIconW` sur le fil
+/// `dysflow-tray`, qui a sa propre fenêtre cachée : `Starting`, puis
+/// l'état de l'icône arrive par `events`.
+#[cfg(windows)]
+pub fn start(
+    items: Vec<TrayItem>,
+    events: TrayEvents,
+) -> (Option<Box<dyn TrayHandle>>, TrayStatus) {
+    windows::start(items, events)
+}
+
+/// Démarre l'icône. Aucun hôte n'est branché ici : `Unsupported`.
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn start(
     _items: Vec<TrayItem>,
     _events: TrayEvents,
@@ -195,8 +238,46 @@ mod tests {
         assert_eq!(windows_label("Copier & coller"), "Copier && coller");
     }
 
-    // Sous Linux, `start` se connecte au bus de session : aucun test ne le fait.
-    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn the_windows_anchor_is_signed_in_each_word() {
+        assert_eq!(windows_anchor(0), (0, 0));
+        assert_eq!(windows_anchor(0x0258_0320), (800, 600));
+        // x = -10, y = -1 : un écran à gauche et au-dessus du principal.
+        assert_eq!(windows_anchor(0xFFFF_FFF6), (-10, -1));
+        // Le haut d'un `WPARAM` de 64 bits ne compte pas.
+        assert_eq!(windows_anchor(0x1234_0000_0001_0002), (2, 1));
+    }
+
+    #[test]
+    fn removed_waits_for_the_host_to_let_go() {
+        assert!(Removed(None).wait(Duration::ZERO), "rien à attendre");
+
+        let (gone, waited) = std::sync::mpsc::channel::<()>();
+        drop(gone);
+        assert!(Removed(Some(waited)).wait(Duration::ZERO), "émetteur lâché");
+
+        let (kept, waited) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        assert!(
+            !Removed(Some(waited)).wait(Duration::from_millis(20)),
+            "émetteur gardé : l'échéance passe"
+        );
+        assert!(start.elapsed() >= Duration::from_millis(20));
+        drop(kept);
+
+        // Lâché pendant l'attente : l'attente finit avant l'échéance.
+        let (late, waited) = std::sync::mpsc::channel::<()>();
+        let host = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            drop(late);
+        });
+        assert!(Removed(Some(waited)).wait(Duration::from_secs(5)));
+        host.join().unwrap();
+    }
+
+    // Sous Linux, `start` se connecte au bus de session ; sous Windows, il
+    // ajoute une icône à l'Explorateur : aucun test ne le fait.
+    #[cfg(not(any(target_os = "linux", windows)))]
     #[test]
     fn nothing_is_hosted_yet() {
         let (handle, status) = start(menu(true, true), Arc::new(|_| {}));
