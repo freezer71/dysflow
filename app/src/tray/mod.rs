@@ -5,6 +5,8 @@
 
 pub mod dbusmenu;
 pub mod icon;
+#[cfg(target_os = "linux")]
+mod sni;
 
 use std::sync::Arc;
 
@@ -118,7 +120,18 @@ pub trait TrayHandle {
     fn remove(&self);
 }
 
-/// Démarre l'icône. Aucun hôte n'est encore branché : `Unsupported` partout.
+/// Démarre l'icône. Sous Linux, un StatusNotifierItem sur le bus de session :
+/// `Starting`, puis l'état de l'hôte arrive par `events`.
+#[cfg(target_os = "linux")]
+pub fn start(
+    items: Vec<TrayItem>,
+    events: TrayEvents,
+) -> (Option<Box<dyn TrayHandle>>, TrayStatus) {
+    sni::start(items, events)
+}
+
+/// Démarre l'icône. Aucun hôte n'est encore branché ici : `Unsupported`.
+#[cfg(not(target_os = "linux"))]
 pub fn start(
     _items: Vec<TrayItem>,
     _events: TrayEvents,
@@ -182,6 +195,8 @@ mod tests {
         assert_eq!(windows_label("Copier & coller"), "Copier && coller");
     }
 
+    // Sous Linux, `start` se connecte au bus de session : aucun test ne le fait.
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn nothing_is_hosted_yet() {
         let (handle, status) = start(menu(true, true), Arc::new(|_| {}));

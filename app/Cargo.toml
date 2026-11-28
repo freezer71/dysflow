@@ -33,6 +33,9 @@ sys-locale = "=0.3.2"
 # (`tray::icon`), sans texte ni image : pas de fonctionnalité par défaut.
 # Déjà dans Cargo.lock par gpui.
 resvg = { version = "=0.46.0", default-features = false }
+# Les commandes envoyées aux fils des hôtes de l'icône (`tray::sni`), puis le
+# canal des fils vers GPUI. Déjà dans Cargo.lock par gpui.
+async-channel = "=2.5.0"
 
 # « Augmenter le contraste » et « Réduire les animations » (`desktop`) :
 # NSWorkspace. Déjà dans Cargo.lock par gpui.
@@ -60,6 +63,9 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_W
 ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings"] }
 # La fusion des flux de changements du portail. Déjà dans Cargo.lock par gpui.
 futures-lite = "=2.6.1"
+# L'icône de la zone de notification (`tray::sni`) : StatusNotifierItem et
+# `com.canonical.dbusmenu`. Déjà dans Cargo.lock par ashpd.
+zbus = { version = "=5.19.0", default-features = false, features = ["async-io"] }
 
 [dev-dependencies]
 # Les erreurs des téléchargements factices des essais (`set_download_start`).

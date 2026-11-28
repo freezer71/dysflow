@@ -2163,6 +2163,7 @@ version = "0.6.1"
 dependencies = [
  "anyhow",
  "ashpd",
+ "async-channel",
  "dysflow",
  "futures-lite",
  "gpui-base",
@@ -2177,6 +2178,7 @@ dependencies = [
  "resvg 0.46.0",
  "sys-locale",
  "windows-sys 0.61.2",
+ "zbus",
 ]
 
 [[package]]

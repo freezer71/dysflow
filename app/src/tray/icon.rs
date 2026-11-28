@@ -49,6 +49,23 @@ pub fn argb32(img: &IconImage) -> Vec<u8> {
         .collect()
 }
 
+/// Les tailles de l'`IconPixmap` de StatusNotifierItem : l'hôte choisit.
+pub const SNI_SIZES: [u32; 6] = [16, 22, 24, 32, 48, 64];
+
+/// L'`IconPixmap` de StatusNotifierItem (`a(iiay)`) : largeur, hauteur et
+/// octets ARGB32 de chaque taille de `SNI_SIZES`.
+pub fn sni_pixmaps() -> Vec<(i32, i32, Vec<u8>)> {
+    SNI_SIZES
+        .iter()
+        .map(|&size| {
+            // `render(0)` panique : la taille reste au moins 1.
+            let img = render(size.max(1));
+            let side = img.size as i32;
+            (side, side, argb32(&img))
+        })
+        .collect()
+}
+
 /// Octets B, G, R, A : le `CreateIcon` de Windows.
 pub fn bgra(img: &IconImage) -> Vec<u8> {
     img.rgba
@@ -78,6 +95,21 @@ mod tests {
         };
         assert_eq!(argb32(&one), [4, 1, 2, 3]);
         assert_eq!(bgra(&one), [3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn the_sni_pixmaps_come_in_every_size_as_argb() {
+        let pixmaps = sni_pixmaps();
+        assert_eq!(
+            pixmaps.iter().map(|(w, h, _)| (*w, *h)).collect::<Vec<_>>(),
+            [(16, 16), (22, 22), (24, 24), (32, 32), (48, 48), (64, 64)]
+        );
+        for (side, _, bytes) in &pixmaps {
+            assert_eq!(bytes.len(), (side * side * 4) as usize);
+            assert_eq!(bytes[0], 0, "coin transparent, alpha en tête ({side})");
+        }
+        let (_, _, sixteen) = &pixmaps[0];
+        assert_eq!(sixteen, &argb32(&render(16)));
     }
 
     #[test]
