@@ -81,6 +81,10 @@ impl Grabber for SystemGrabber {
             .map_err(failed)?
             .reply()
             .map_err(failed)?;
+        // Le keycode est figé ici, à la prise : `MappingNotify` n'est pas
+        // suivi, et un changement de disposition garde l'ancienne touche
+        // physique jusqu'à la prise suivante (nouveau raccourci, reprise
+        // après l'enregistreur, relance de l'app).
         let keycode = keycode_for(min, mapping.keysyms_per_keycode, &mapping.keysyms, keysym)
             .ok_or_else(|| failed(format!("no key for keysym {keysym:#x}")))?;
         let wake = conn.generate_id().map_err(failed)?;

@@ -408,13 +408,18 @@ pub fn run(launch: Launch) {
                 }
                 // Le raccourci global (le portail du bureau, la prise
                 // directe de Windows et de X11) : ici seulement, les essais
-                // passent des doublures ; le Mac ne change pas.
+                // passent des doublures ; le Mac ne change pas. Sans la
+                // feature `dictation` (un build sans moteur), rien n'est
+                // pris ni écrit dans la config : pas de Ctrl+Alt+D volé,
+                // pas de fenêtre du bureau consommée pour rien.
                 #[cfg(any(target_os = "linux", windows))]
-                shell.start_shortcut(
-                    hotkey::service::system_grabber(),
-                    hotkey::service::system_portal(),
-                    cx,
-                );
+                if cfg!(feature = "dictation") {
+                    shell.start_shortcut(
+                        hotkey::service::system_grabber(),
+                        hotkey::service::system_portal(),
+                        cx,
+                    );
+                }
                 match launch.mode {
                     Mode::Window => {
                         // Ici, l'échec de la fenêtre est une erreur rendue :
