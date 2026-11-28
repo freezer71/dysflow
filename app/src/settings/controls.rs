@@ -713,15 +713,14 @@ pub fn shortcut_field(
 /// prise directe) : l'allure de `shortcut_field`, sans la croix (un
 /// raccourci de la dictée est toujours posé). Au survol `hover` ; ouvert,
 /// sur `selected`, l'encre gardée ; l'anneau de focus au clavier. Rôle
-/// bouton, un arrêt de Tab (`focus`) ; l'appelant donne le clic et les
-/// touches.
+/// bouton, un arrêt de Tab (`focus`) ; l'aide est celle de la ligne, déjà
+/// lue à côté. L'appelant donne le clic et les touches.
 #[allow(clippy::too_many_arguments)]
 pub fn shortcut_recorder(
     id: &'static str,
     text: SharedString,
     recording: bool,
     label: &'static str,
-    detail: &'static str,
     focus: &FocusHandle,
     p: &Palette,
     window: &Window,
@@ -737,7 +736,6 @@ pub fn shortcut_recorder(
         .role(Role::Button)
         .aria_label(label)
         .aria_value(text)
-        .aria_description(detail)
         .when(focused, |this| this.child(focus_ring(p, 10.0)))
 }
 

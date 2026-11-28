@@ -311,7 +311,8 @@ pub struct SettingsPage {
     /// Le banc de captures montre la dictée active sans le moteur.
     dictation_live_fixture: bool,
     _shortcut: Option<Subscription>,
-    /// La perte du focus du champ, qui ferme l'enregistreur.
+    /// La perte du focus du champ, qui ferme l'enregistreur (dans la
+    /// fenêtre de sa dernière ouverture).
     _shortcut_blur: Option<Subscription>,
     _sliders: [Subscription; 2],
     _load: gpui::Task<()>,
@@ -601,14 +602,14 @@ impl SettingsPage {
         self.combo_error = None;
         service.update(cx, |s, cx| s.suspend(cx));
         self.shortcut_focus.focus(window, cx);
-        // La perte du focus annule ; posée une fois pour toutes.
-        if self._shortcut_blur.is_none() {
-            self._shortcut_blur = Some(cx.on_focus_out(
-                &self.shortcut_focus,
-                window,
-                |page, _, _, cx| page.stop_recording(cx),
-            ));
-        }
+        // La perte du focus annule. Posée à chaque ouverture, dans la
+        // fenêtre du moment : la page survit à sa fenêtre des réglages, et
+        // l'écoute d'une fenêtre fermée ne verrait plus rien.
+        self._shortcut_blur = Some(cx.on_focus_out(
+            &self.shortcut_focus,
+            window,
+            |page, _, _, cx| page.stop_recording(cx),
+        ));
         cx.notify();
     }
 

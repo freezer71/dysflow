@@ -894,7 +894,6 @@ impl SettingsPage {
             text,
             recording,
             tr!("Dictation shortcut", "Raccourci de la dictée"),
-            texts::dictation_recorder_detail(),
             self.shortcut_focus(),
             p,
             window,
@@ -927,7 +926,12 @@ impl SettingsPage {
             .child(row)
             .children(self.shortcut_error_text(cx).map(|e| {
                 div()
+                    .id("settings-shortcut-dictation-error")
                     .debug_selector(|| "settings-shortcut-dictation-error".to_string())
+                    // Une alerte : le lecteur d'écran la dit dès qu'elle
+                    // paraît, sans que le focus quitte le champ.
+                    .role(Role::Alert)
+                    .aria_label(e)
                     .px(px(kit::INSET))
                     .pb(px(14.0))
                     .text_size(px(12.0))

@@ -1721,6 +1721,60 @@ fn escape_cancels_the_recording(cx: &mut TestAppContext) {
     assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
 }
 
+/// L'enregistreur se ferme et la prise revient quoi qui prenne le focus :
+/// Tab, la fenêtre fermée, et la perte du focus dans une fenêtre des
+/// réglages rouverte (la page survit à sa fenêtre).
+#[cfg(feature = "dictation")]
+#[gpui::test]
+fn leaving_the_field_ends_the_recording_even_after_reopening(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let grabber = FakeGrabber::new();
+    let service = shortcut_service(&session, Some(&grabber), &FakePortal::absent(), cx);
+    let (page, mut sw) = open_dictation_with(&main, &service, cx);
+    sw.update(|window, _| window.activate_window());
+    settle(&mut sw);
+
+    // Tab pendant l'enregistrement : le focus part, la prise revient.
+    click_on(&mut sw, "settings-shortcut-dictation");
+    assert!(recording(&page, &mut sw));
+    assert!(grabber.active().is_empty());
+    sw.simulate_keystrokes("tab");
+    settle(&mut sw);
+    assert!(!recording(&page, &mut sw), "Tab annule");
+    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+
+    // La fenêtre fermée pendant l'enregistrement : la prise revient.
+    click_on(&mut sw, "settings-shortcut-dictation");
+    assert!(recording(&page, &mut sw));
+    assert!(sw.simulate_close(), "la fenêtre se ferme");
+    settle(cx);
+    assert!(!settings_open(&main, cx));
+    assert!(!recording(&page, &mut sw), "la fermeture annule");
+    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+
+    // Rouverte : la perte du focus annule encore, dans la nouvelle fenêtre.
+    let (page, mut sw) = open_settings(&main, cx);
+    tall(&mut sw);
+    sw.update(|window, _| window.activate_window());
+    settle(&mut sw);
+    assert_eq!(page.read_with(&sw, |p, _| p.section()), Section::Dictee);
+    click_on(&mut sw, "settings-shortcut-dictation");
+    assert!(recording(&page, &mut sw));
+    assert!(grabber.active().is_empty());
+    let sidebar = page.read_with(&sw, |p, _| p.sidebar_focus().clone());
+    sw.update(|window, cx| sidebar.focus(window, cx));
+    settle(&mut sw);
+    assert!(
+        !recording(&page, &mut sw),
+        "la perte du focus annule après réouverture"
+    );
+    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+}
+
 #[cfg(feature = "dictation")]
 #[gpui::test]
 fn the_portal_row_opens_the_desktop_window(cx: &mut TestAppContext) {
