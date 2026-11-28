@@ -202,14 +202,41 @@ fn a_new_endpoint_dir_is_created_private() {
     assert_eq!(parent & 0o777, 0o755, "le parent n'est pas touché");
 }
 
+/// Une connexion brute au transport, sans passer par `Secondary` : la
+/// principale peut être occupée par le client précédent (tube Windows à une
+/// seule instance), d'où les essais jusqu'à `SEND_TIMEOUT`.
+#[cfg(unix)]
+fn raw_connect(ep: &Endpoint) -> std::os::unix::net::UnixStream {
+    retry(|| std::os::unix::net::UnixStream::connect(ep.socket_path()))
+}
+
+#[cfg(windows)]
+fn raw_connect(ep: &Endpoint) -> std::fs::File {
+    retry(|| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(ep.pipe_name())
+    })
+}
+
+fn retry<T>(mut connect: impl FnMut() -> std::io::Result<T>) -> T {
+    let deadline = Instant::now() + SEND_TIMEOUT;
+    loop {
+        match connect() {
+            Ok(conn) => return conn,
+            Err(e) if Instant::now() >= deadline => panic!("connexion : {e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
 /// Une connexion muette (qui n'écrit rien) ou une ligne trop longue ne
 /// bloquent pas la principale au-delà de `SEND_TIMEOUT`.
-#[cfg(unix)]
 #[test]
 fn a_mute_or_oversized_client_does_not_block_the_primary() {
     use dysflow_app::instance::protocol::MAX_LINE;
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
 
     let scratch = Scratch::new("slow");
     let ep = scratch.endpoint();
@@ -219,7 +246,8 @@ fn a_mute_or_oversized_client_does_not_block_the_primary() {
     primary.serve(|_| Answer::Ok).unwrap();
 
     // Une ligne trop longue : une réponse d'erreur, sans passer par le puits.
-    let mut big = UnixStream::connect(ep.socket_path()).unwrap();
+    let mut big = raw_connect(&ep);
+    #[cfg(unix)]
     big.set_read_timeout(Some(SEND_TIMEOUT)).unwrap();
     let line = format!("dysflow-app 1 ouvrir /{}\n", "a".repeat(MAX_LINE + 10));
     // La principale peut fermer avant d'avoir tout lu : l'écriture peut échouer.
@@ -230,7 +258,7 @@ fn a_mute_or_oversized_client_does_not_block_the_primary() {
     drop(big);
 
     // Une connexion muette, gardée ouverte pendant l'ordre suivant.
-    let mute = UnixStream::connect(ep.socket_path()).unwrap();
+    let mute = raw_connect(&ep);
     let Claim::Secondary(second) = claim(&ep).unwrap() else {
         panic!("seconde : secondaire")
     };

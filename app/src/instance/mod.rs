@@ -11,12 +11,18 @@ pub mod protocol;
 
 #[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
 use std::io;
+#[cfg(any(unix, windows))]
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+#[cfg(any(unix, windows))]
+use std::time::Instant;
 
 use protocol::{Answer, Order};
 
@@ -102,16 +108,21 @@ pub struct Secondary(Client);
 #[cfg(unix)]
 use unix::{Client, Server};
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+use windows::{Client, Server};
+
+#[cfg(not(any(unix, windows)))]
 use unsupported::{Client, Server};
 
 /// L'élection : le dossier, puis le verrou de `app.lock`. Sous Unix,
 /// `ErrorKind::InvalidInput` si le chemin de la socket ne tient pas dans
-/// `sun_path` ; sans transport pour ce système, `ErrorKind::Unsupported`.
+/// `sun_path` ; sous Windows, `ErrorKind::AddrInUse` si un autre processus
+/// tient déjà le tube ; sans transport pour ce système,
+/// `ErrorKind::Unsupported`.
 pub fn claim(endpoint: &Endpoint) -> io::Result<Claim> {
     #[cfg(unix)]
     unix::check(endpoint)?;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     unsupported::check(endpoint)?;
 
     create_dir(&endpoint.dir)?;
@@ -184,9 +195,75 @@ fn open_lock(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+/// Le temps restant avant `deadline` ; `TimedOut` s'il n'en reste plus.
+#[cfg(any(unix, windows))]
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        Err(io::Error::from(io::ErrorKind::TimedOut))
+    } else {
+        Ok(left)
+    }
+}
+
+/// Lit une ligne de `reader` (que le transport borne à son échéance), sans
+/// jamais garder plus de `MAX_LINE + 1` octets en mémoire. `Ok(None)` si la
+/// ligne dépasse `MAX_LINE` ; une ligne vide (connexion fermée sans rien
+/// envoyer) est `UnexpectedEof`.
+#[cfg(any(unix, windows))]
+fn read_line(reader: impl Read) -> io::Result<Option<Vec<u8>>> {
+    let reader = reader.take(protocol::MAX_LINE as u64 + 1);
+    let mut line = Vec::new();
+    BufReader::new(reader).read_until(b'\n', &mut line)?;
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+    } else if line.len() > protocol::MAX_LINE {
+        return Ok(None);
+    } else if line.is_empty() {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    Ok(Some(line))
+}
+
+/// La réponse de la principale à une ligne lue par `read_line`, encodée et
+/// sans `\n` : `sink` n'est appelé que pour un ordre valide.
+#[cfg(any(unix, windows))]
+fn reply_to(line: Option<Vec<u8>>, sink: impl FnOnce(Order) -> Answer) -> String {
+    match line {
+        Some(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => protocol::respond(&text, sink),
+            Err(_) => protocol::encode_answer(&Answer::Error(
+                dysflow::tr!("Unreadable order", "Ordre illisible").into(),
+            )),
+        },
+        None => protocol::encode_answer(&Answer::Error(
+            dysflow::tr!("Line too long", "Ligne trop longue").into(),
+        )),
+    }
+}
+
+/// La réponse lue par la seconde instance ; `InvalidData` si elle dépasse
+/// `MAX_LINE`.
+#[cfg(any(unix, windows))]
+fn answer_of(line: Option<Vec<u8>>) -> io::Result<Answer> {
+    match line {
+        Some(bytes) => Ok(protocol::decode_answer(&String::from_utf8_lossy(&bytes))),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            dysflow::tr!(
+                "The answer line is too long",
+                "La ligne de réponse est trop longue"
+            ),
+        )),
+    }
+}
+
 /// Un système sans transport : `check` refuse avant toute élection, et les
 /// types n'ont aucune valeur.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod unsupported {
     use std::io;
     use std::time::Duration;

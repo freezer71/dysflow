@@ -1,13 +1,13 @@
 //! Le transport Unix de l'instance unique : une socket `app.sock` dans le
 //! dossier privé du point de rendez-vous, une ligne par ordre et par réponse.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::protocol::{self, Answer, Order, MAX_LINE};
-use super::Endpoint;
+use super::protocol::{Answer, Order};
+use super::{answer_of, read_line, remaining, reply_to, Endpoint};
 
 /// La plus longue socket acceptée, en octets (`sun_path` : 104 sur macOS,
 /// 108 sous Linux, avec le zéro final).
@@ -76,19 +76,11 @@ impl Server {
 }
 
 fn serve_one(stream: &UnixStream, sink: &impl Fn(Order) -> Answer) -> io::Result<()> {
-    let line = read_line(stream, Instant::now() + SERVER_IO);
-    let reply = match line {
-        Ok(Some(bytes)) => match String::from_utf8(bytes) {
-            Ok(text) => protocol::respond(&text, sink),
-            Err(_) => protocol::encode_answer(&Answer::Error(
-                dysflow::tr!("Unreadable order", "Ordre illisible").into(),
-            )),
-        },
-        Ok(None) => protocol::encode_answer(&Answer::Error(
-            dysflow::tr!("Line too long", "Ligne trop longue").into(),
-        )),
-        Err(e) => return Err(e),
-    };
+    let line = read_line(Deadline {
+        stream,
+        deadline: Instant::now() + SERVER_IO,
+    })?;
+    let reply = reply_to(line, sink);
     stream.set_write_timeout(Some(SERVER_IO))?;
     let mut writer = stream;
     writer.write_all(format!("{reply}\n").as_bytes())?;
@@ -117,16 +109,10 @@ impl Client {
         let mut writer = &stream;
         writer.write_all(format!("{line}\n").as_bytes())?;
         writer.flush()?;
-        match read_line(&stream, deadline)? {
-            Some(bytes) => Ok(protocol::decode_answer(&String::from_utf8_lossy(&bytes))),
-            None => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                dysflow::tr!(
-                    "The answer line is too long",
-                    "La ligne de réponse est trop longue"
-                ),
-            )),
-        }
+        answer_of(read_line(Deadline {
+            stream: &stream,
+            deadline,
+        })?)
     }
 }
 
@@ -143,36 +129,6 @@ fn connect(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
             }
         }
     }
-}
-
-/// Le temps restant avant `deadline` ; `TimedOut` s'il n'en reste plus.
-fn remaining(deadline: Instant) -> io::Result<Duration> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        Err(io::Error::from(io::ErrorKind::TimedOut))
-    } else {
-        Ok(left)
-    }
-}
-
-/// Lit une ligne avant `deadline`, sans jamais garder plus de `MAX_LINE + 1`
-/// octets en mémoire. `Ok(None)` si la ligne dépasse `MAX_LINE` ; une ligne
-/// vide (connexion fermée sans rien envoyer) est `UnexpectedEof`.
-fn read_line(stream: &UnixStream, deadline: Instant) -> io::Result<Option<Vec<u8>>> {
-    let reader = Deadline { stream, deadline }.take(MAX_LINE as u64 + 1);
-    let mut line = Vec::new();
-    BufReader::new(reader).read_until(b'\n', &mut line)?;
-    if line.last() == Some(&b'\n') {
-        line.pop();
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-    } else if line.len() > MAX_LINE {
-        return Ok(None);
-    } else if line.is_empty() {
-        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-    }
-    Ok(Some(line))
 }
 
 /// Un flux dont chaque lecture s'arrête à `deadline` : un envoi goutte à
@@ -211,7 +167,11 @@ mod tests {
         let (mut server, client) = UnixStream::pair().unwrap();
         server.write_all(b"ok\n").unwrap();
         drop(server);
-        let line = read_line(&client, Instant::now() + Duration::from_secs(1)).unwrap();
+        let line = read_line(Deadline {
+            stream: &client,
+            deadline: Instant::now() + Duration::from_secs(1),
+        })
+        .unwrap();
         assert_eq!(line.as_deref(), Some(&b"ok"[..]));
     }
 }

@@ -43,7 +43,10 @@ raw-window-handle = "=0.6.2"
 # (`desktop`, `SystemParametersInfoW`). Déjà dans Cargo.lock par gpui, clap,
 # arboard…
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility"] }
+# Le tube nommé de l'instance unique (`instance/windows.rs`) : Pipes, IO
+# (`OVERLAPPED`), Storage_FileSystem (ReadFile, WriteFile), Threading
+# (événements), Security (exigée par CreateNamedPipeW et CreateEventW).
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem"] }
 
 # Le portail des réglages (`desktop`) : contraste, animations, police du
 # bureau, par D-Bus. Déjà dans Cargo.lock par gpui.
