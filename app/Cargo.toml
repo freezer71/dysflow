@@ -29,6 +29,10 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features =
 # La langue du système quand l'environnement n'en donne pas (app lancée du
 # Finder, Windows) : déjà dans Cargo.lock par gpui.
 sys-locale = "=0.3.2"
+# L'icône de la zone de notification, dessinée depuis le SVG du dépôt
+# (`tray::icon`), sans texte ni image : pas de fonctionnalité par défaut.
+# Déjà dans Cargo.lock par gpui.
+resvg = { version = "=0.46.0", default-features = false }
 
 # « Augmenter le contraste » et « Réduire les animations » (`desktop`) :
 # NSWorkspace. Déjà dans Cargo.lock par gpui.

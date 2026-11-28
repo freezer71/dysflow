@@ -20,6 +20,7 @@ pub mod settings;
 pub mod startup;
 pub mod theme;
 pub mod timeline;
+pub mod tray;
 pub mod transport;
 pub mod window;
 
