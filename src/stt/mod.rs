@@ -181,7 +181,7 @@ pub fn streaming_recognizer_for(
 
 /// Le détecteur de parole d'un paquet : Silero ou l'énergie pour sherpa
 /// (`sherpa_detector`, R46), l'énergie pour MLX (D5).
-fn detector_for(package: &ModelPackage) -> Result<Box<dyn detector::SpeechDetector>> {
+pub fn detector_for(package: &ModelPackage) -> Result<Box<dyn detector::SpeechDetector>> {
     match package.runtime {
         #[cfg(feature = "stt-sherpa")]
         crate::models::Runtime::ParakeetSherpa => {
