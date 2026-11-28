@@ -264,6 +264,8 @@ Rien à coder. Un paquet de test sur linux.me (`GLIBC_MAX=2.44 DYSFLOW_DESKTOP=1
 - **Chaque bureau à portail (GNOME 48+, KDE, Hyprland)**, après avoir accepté le raccourci une fois :
   - relancer l'app, puis Ctrl+Alt+D depuis une autre app **sans ouvrir les réglages** : la pilule s'ouvre (l'app relie le raccourci à chaque lancement ; KDE ≥ 6.7.4 n'active que les raccourcis liés dans la session en cours) ;
   - **aucune fenêtre du bureau au second lancement** (le lien silencieux d'un raccourci déjà connu). Limite connue : KDE < 6.4 peut rouvrir sa fenêtre à chaque lancement ; le noter avec la version de KDE (`plasmashell --version`) et de `xdg-desktop-portal-kde`.
+  - **un raccourci retiré dans les réglages du bureau est reproposé une fois au lancement suivant** (la fenêtre du bureau s'ouvre au lien) ;
+  - retirer le raccourci dans les réglages du bureau, relancer, **refuser la fenêtre**, relancer : **aucune fenêtre** ; la ligne dit « Aucun » et « Choisir le raccourci… » rouvre la fenêtre.
 - **X11** (session GNOME ou KDE sur Xorg) : Ctrl+Alt+D marche sans fenêtre, aussi avec Verr. Num ; Échap annule pendant la dictée et seulement pendant ; changer de raccourci dans les réglages ; une combinaison déjà prise (par exemple celle d'une autre app) affiche le message.
   - **Alt+Tab pendant l'enregistreur**, puis le raccourci dans une autre app : l'enregistreur s'est fermé, le raccourci marche.
   - **Xfce** : Ctrl+Alt+D est déjà pris par le bureau ; noter ce que montre la ligne « Dicter » au lancement (Ruling 12 : le message n'est dit que dans les réglages).
