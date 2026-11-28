@@ -1,8 +1,13 @@
-//! Le lancement à la connexion sous Linux (`autostart::xdg`), dans des
-//! dossiers temporaires à chaque essai : jamais le vrai `~/.config/autostart`.
+//! Le lancement à la connexion : sous Linux (`autostart::xdg`), dans des
+//! dossiers temporaires à chaque essai, jamais le vrai `~/.config/autostart` ;
+//! sous Windows (`autostart::run_key`), dans un registre en mémoire, jamais le
+//! vrai `HKCU`.
 
 use std::path::{Path, PathBuf};
 
+use dysflow_app::autostart::run_key::{
+    approved_disabled, run_command, MemoryKeys, RunKey, UserKeys, APPROVED, RUN, VALUE,
+};
 use dysflow_app::autostart::xdg::{desktop_entry, exec_value, XdgAutostart, FILE_NAME};
 use dysflow_app::autostart::LoginItem;
 
@@ -62,4 +67,56 @@ fn turning_on_repairs_a_foreign_entry() {
     let expected = format!("Exec={}\n", exec_value(&exe).unwrap());
     assert!(written.contains(&expected), "{written}");
     assert!(!written.contains("/autre/copie"), "{written}");
+}
+
+const EXE: &str = r"C:\Program Files\Dysflow\dysflow-app.exe";
+
+#[test]
+fn the_run_value_is_written_and_removed() {
+    let item = RunKey::new(MemoryKeys::new(), PathBuf::from(EXE));
+    assert_eq!(item.is_on(), Ok(false));
+    item.set(true).unwrap();
+    assert_eq!(run_command(Path::new(EXE)), format!("\"{EXE}\" --en-fond"));
+    assert_eq!(item.is_on(), Ok(true));
+    item.set(false).unwrap();
+    assert_eq!(item.is_on(), Ok(false));
+}
+
+#[test]
+fn disabled_in_task_manager_reads_off_and_on_repairs() {
+    let keys = MemoryKeys::new();
+    keys.set_string(RUN, VALUE, &run_command(Path::new(EXE)))
+        .unwrap();
+    keys.put_binary(APPROVED, VALUE, &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let item = RunKey::new(keys, PathBuf::from(EXE));
+    assert_eq!(item.is_on(), Ok(false), "désactivé par Windows");
+    item.set(true).unwrap();
+    assert_eq!(item.is_on(), Ok(true));
+    assert!(approved_disabled(&[7]) && !approved_disabled(&[2]) && !approved_disabled(&[6]));
+}
+
+#[test]
+fn another_copy_reads_off() {
+    let other = run_command(Path::new(r"D:\vieux\dysflow-app.exe"));
+    let keys = MemoryKeys::new();
+    keys.set_string(RUN, VALUE, &other).unwrap();
+    let item = RunKey::new(keys, PathBuf::from(EXE));
+    assert_eq!(item.is_on(), Ok(false), "la valeur vise une autre copie");
+
+    let keys = MemoryKeys::new();
+    let upper = run_command(Path::new(EXE)).to_ascii_uppercase();
+    keys.set_string(RUN, VALUE, &upper).unwrap();
+    let item = RunKey::new(keys, PathBuf::from(EXE));
+    assert_eq!(
+        item.is_on(),
+        Ok(true),
+        "la casse ASCII ne compte pas : {upper}"
+    );
+
+    // Rallumer réécrit la valeur pour cette copie, et l'autre disparaît.
+    let keys = MemoryKeys::new();
+    keys.set_string(RUN, VALUE, &other).unwrap();
+    let item = RunKey::new(keys, PathBuf::from(EXE));
+    item.set(true).unwrap();
+    assert_eq!(item.is_on(), Ok(true));
 }

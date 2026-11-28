@@ -3,6 +3,9 @@
 
 use std::sync::Arc;
 
+#[cfg(windows)]
+pub mod registry;
+pub mod run_key;
 pub mod xdg;
 
 /// Le lancement à la connexion de l'utilisateur, tel que le système le tient.
@@ -51,7 +54,12 @@ pub fn for_this_system() -> Option<Arc<dyn LoginItem>> {
     {
         xdg::XdgAutostart::for_user().map(|item| Arc::new(item) as Arc<dyn LoginItem>)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().ok()?;
+        Some(Arc::new(run_key::RunKey::new(registry::Hkcu, exe)) as Arc<dyn LoginItem>)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         None
     }
