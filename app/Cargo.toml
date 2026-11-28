@@ -78,6 +78,10 @@ ashpd = { version = "=0.13.13", default-features = false, features = ["async-io"
 # L'icône de la zone de notification (`tray::sni`) : StatusNotifierItem et
 # `com.canonical.dbusmenu`. Déjà dans Cargo.lock par ashpd.
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io"] }
+# Le minuteur des reprises de l'enregistrement auprès du portail
+# (`hotkey::portal`), sans sommeil du fil de l'exécuteur. Déjà dans
+# Cargo.lock par zbus et gpui.
+async-io = "=2.6.0"
 # Le raccourci global sous X11 (`hotkey/x11.rs`) : GrabKey sur la racine,
 # par le cœur du protocole seul (aucune feature : xproto est toujours là).
 # Déjà dans Cargo.lock par gpui.

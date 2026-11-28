@@ -31,7 +31,10 @@ pub fn exec_value(exe: &Path) -> Result<String, String> {
 /// Le programme `exe` entre guillemets, pour `Exec`. Les règles de la
 /// spécification Desktop Entry : dans les guillemets, `"`, `` ` ``, `$` et
 /// `\` prennent une barre oblique inverse ; puis l'échappement des chaînes
-/// double chaque `\` ; puis `%` devient `%%`.
+/// double chaque `\` ; puis `%` devient `%%`. Juste selon la
+/// spécification, mais GLib vérifie le programme avant de défaire les `%%` :
+/// un `%` dans le chemin lui fait rejeter l'entrée (`hotkey::entry` n'écrit
+/// alors rien).
 pub fn quoted_program(exe: &Path) -> Result<String, String> {
     let path = exe.to_str().ok_or_else(|| {
         dysflow::tr!(

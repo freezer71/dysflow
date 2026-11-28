@@ -361,6 +361,42 @@ impl ShortcutPortal for NoPortal {
     }
 }
 
+/// Les reprises de l'enregistrement de l'app quand son entrée vient d'être
+/// écrite : xdg-desktop-portal la cherche par GIO, dont l'index d'un dossier
+/// `applications` n'est vidé que par une surveillance de fichiers, qui peut
+/// tarder d'une centaine de millisecondes. Bornées, comme le Ruling 6.
+pub const REGISTER_RETRIES: usize = 3;
+pub const REGISTER_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Une tentative : une connexion neuve, et ce qu'a dit son enregistrement
+/// (le premier appel de la connexion).
+pub type Attempt<C, R> = (C, Result<(), R>);
+
+/// L'enregistrement, repris sur une connexion neuve à chaque fois si
+/// `retry` (l'entrée de l'app vient d'être écrite) : au plus
+/// `REGISTER_RETRIES` reprises, `wait` entre deux (un minuteur asynchrone,
+/// jamais un sommeil du fil). Une connexion impossible (`Err`) s'arrête là.
+/// Rend la dernière tentative.
+pub async fn register_retrying<C, R, E>(
+    retry: bool,
+    attempt: impl FnMut() -> BoxFuture<Result<Attempt<C, R>, E>>,
+    wait: impl FnMut() -> BoxFuture<()>,
+) -> Result<Attempt<C, R>, E> {
+    let (mut attempt, mut wait) = (attempt, wait);
+    let mut left = if retry { REGISTER_RETRIES } else { 0 };
+    loop {
+        let (connection, registered) = attempt().await?;
+        if registered.is_ok() || left == 0 {
+            return Ok((connection, registered));
+        }
+        left -= 1;
+        // L'enregistrement doit être le premier appel d'une connexion :
+        // celle-ci part, la suivante sera neuve.
+        drop(connection);
+        wait().await;
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::Ashpd;
 
@@ -380,8 +416,8 @@ mod linux {
     use futures_lite::stream::{self, StreamExt};
 
     use super::{
-        gone_message, trigger_of, BoxFuture, Hotkey, HyprSyntax, PortalCommand, PortalEvent,
-        ShortcutPortal, APP_ID, SHORTCUT_ID,
+        gone_message, register_retrying, trigger_of, Attempt, BoxFuture, Hotkey, HyprSyntax,
+        PortalCommand, PortalEvent, ShortcutPortal, APP_ID, REGISTER_DELAY, SHORTCUT_ID,
     };
 
     const DESKTOP_DESTINATION: &str = "org.freedesktop.portal.Desktop";
@@ -409,27 +445,39 @@ mod linux {
     /// refuse ensuite toute app sans identifiant (« An app id is
     /// required ») : l'entrée est donc écrite avant la première connexion,
     /// une fois par lancement, sur l'exécuteur d'arrière-plan (`available`
-    /// est appelé hors du fil de l'interface). Un enregistrement refusé
-    /// n'arrête rien ici : une ligne sur la sortie d'erreur, une seule fois
-    /// par lancement (`available` puis `run` enregistrent chacun) ; la
-    /// session le dira par son `Failed`.
-    async fn open() -> Result<zbus::Connection, Error> {
+    /// est appelé hors du fil de l'interface). Tout juste écrite, GIO peut
+    /// ne pas la voir encore : l'enregistrement est alors repris sur des
+    /// connexions neuves (`register_retrying`).
+    ///
+    /// Un enregistrement refusé n'arrête rien ici (la session le dira par
+    /// son `Failed`). Seule la connexion de la session (`report`, celle de
+    /// `run`) le dit sur la sortie d'erreur, après sa dernière tentative :
+    /// `available` ne lit qu'une propriété, sans besoin d'enregistrement, et
+    /// son refus ne dirait rien de la session. `run` n'ouvre qu'une session
+    /// par lancement ; `REPORTED` garde la ligne unique quand même.
+    async fn open(report: bool) -> Result<zbus::Connection, Error> {
         static REPORTED: AtomicBool = AtomicBool::new(false);
         static ENTRY: Once = Once::new();
+        static WRITTEN: AtomicBool = AtomicBool::new(false);
         // La même garde que `start_shortcut` : sans le moteur, rien n'est
         // écrit.
         if cfg!(feature = "dictation") {
-            ENTRY.call_once(crate::hotkey::entry::install_for_user);
+            ENTRY.call_once(|| {
+                WRITTEN.store(crate::hotkey::entry::install_for_user(), Ordering::Relaxed)
+            });
         }
-        let connection = zbus::Connection::session().await?;
-        let registered = match AppID::try_from(APP_ID) {
-            Ok(app_id) => {
-                ashpd::register_host_app_with_connection(connection.clone(), app_id).await
-            }
-            Err(err) => Err(err),
-        };
+        let (connection, registered) = register_retrying(
+            WRITTEN.load(Ordering::Relaxed),
+            || Box::pin(register_on_new_connection()),
+            || {
+                Box::pin(async {
+                    async_io::Timer::after(REGISTER_DELAY).await;
+                })
+            },
+        )
+        .await?;
         if let Err(err) = registered {
-            if !REPORTED.swap(true, Ordering::Relaxed) {
+            if report && !REPORTED.swap(true, Ordering::Relaxed) {
                 eprintln!(
                     "{}",
                     dysflow::tr!(
@@ -441,6 +489,19 @@ mod linux {
             }
         }
         Ok(connection)
+    }
+
+    /// Une tentative : une connexion de session neuve, et son
+    /// enregistrement comme premier appel.
+    async fn register_on_new_connection() -> Result<Attempt<zbus::Connection, Error>, Error> {
+        let connection = zbus::Connection::session().await?;
+        let registered = match AppID::try_from(APP_ID) {
+            Ok(app_id) => {
+                ashpd::register_host_app_with_connection(connection.clone(), app_id).await
+            }
+            Err(err) => Err(err),
+        };
+        Ok((connection, registered))
     }
 
     /// La version de l'interface, lue sans cache ni repli : ashpd rend 1
@@ -477,7 +538,7 @@ mod linux {
     impl ShortcutPortal for Ashpd {
         fn available(&self) -> BoxFuture<bool> {
             Box::pin(async {
-                match open().await {
+                match open(false).await {
                     Ok(connection) => version_says_available(read_version(&connection).await),
                     Err(err) => {
                         eprintln!(
@@ -520,7 +581,7 @@ mod linux {
         commands: async_channel::Receiver<PortalCommand>,
     ) -> Result<(), String> {
         let failed = |err: Error| err.to_string();
-        let connection = open().await.map_err(failed)?;
+        let connection = open(true).await.map_err(failed)?;
         let portal = GlobalShortcuts::with_connection(connection)
             .await
             .map_err(failed)?;
@@ -720,6 +781,83 @@ mod linux {
 mod tests {
     use super::*;
     use futures_lite::future::block_on;
+
+    /// Une suite de réponses de l'enregistrement : chaque tentative compte,
+    /// chaque attente aussi.
+    fn register_with(
+        answers: Vec<Result<(), &'static str>>,
+        retry: bool,
+    ) -> (
+        Result<Attempt<usize, &'static str>, &'static str>,
+        usize,
+        usize,
+    ) {
+        let answers = Arc::new(Mutex::new(answers.into_iter()));
+        let tried = Arc::new(Mutex::new(0));
+        let waited = Arc::new(Mutex::new(0));
+        let (t, w) = (tried.clone(), waited.clone());
+        let result = block_on(register_retrying(
+            retry,
+            move || {
+                let answers = answers.clone();
+                let t = t.clone();
+                Box::pin(async move {
+                    let mut n = t.lock().unwrap();
+                    *n += 1;
+                    let answer = answers.lock().unwrap().next().expect("une réponse prévue");
+                    // La connexion est le numéro de la tentative : chacune
+                    // est neuve.
+                    Ok((*n, answer))
+                })
+            },
+            move || {
+                let w = w.clone();
+                Box::pin(async move { *w.lock().unwrap() += 1 })
+            },
+        ));
+        let (tried, waited) = (*tried.lock().unwrap(), *waited.lock().unwrap());
+        (result, tried, waited)
+    }
+
+    #[test]
+    fn a_refused_register_is_retried_on_new_connections_when_the_entry_is_new() {
+        // Refusé deux fois (l'index de GIO en retard), puis accepté.
+        let (result, tried, waited) =
+            register_with(vec![Err("not found"), Err("not found"), Ok(())], true);
+        assert_eq!(result, Ok((3, Ok(()))));
+        assert_eq!((tried, waited), (3, 2));
+        // Toujours refusé : au plus trois reprises, la dernière rendue.
+        let (result, tried, waited) = register_with(vec![Err("not found"); 4], true);
+        assert_eq!(result, Ok((4, Err("not found"))));
+        assert_eq!((tried, waited), (1 + REGISTER_RETRIES, REGISTER_RETRIES));
+    }
+
+    #[test]
+    fn without_a_new_entry_a_refusal_is_not_retried() {
+        let (result, tried, waited) = register_with(vec![Err("not found")], false);
+        assert_eq!(result, Ok((1, Err("not found"))));
+        assert_eq!((tried, waited), (1, 0));
+        // Accepté du premier coup : aucune attente.
+        let (result, tried, waited) = register_with(vec![Ok(())], true);
+        assert_eq!(result, Ok((1, Ok(()))));
+        assert_eq!((tried, waited), (1, 0));
+    }
+
+    #[test]
+    fn no_bus_stops_the_retries() {
+        let tried = Arc::new(Mutex::new(0));
+        let t = tried.clone();
+        let result: Result<Attempt<(), ()>, &str> = block_on(register_retrying(
+            true,
+            move || {
+                *t.lock().unwrap() += 1;
+                Box::pin(async { Err("no bus") })
+            },
+            || Box::pin(async {}),
+        ));
+        assert_eq!(result, Err("no bus"));
+        assert_eq!(*tried.lock().unwrap(), 1);
+    }
 
     fn ctrl_alt_d() -> Hotkey {
         Hotkey::parse("Ctrl+Alt+D").unwrap()

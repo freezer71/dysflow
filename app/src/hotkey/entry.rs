@@ -94,6 +94,15 @@ pub fn install(dir: &Path, exe: &Path) -> Result<bool, String> {
     if !needs_writing(existing.as_deref(), exe) {
         return Ok(false);
     }
+    // GLib vérifie le programme d'`Exec` avant de défaire les `%%` : avec
+    // un `%` dans le chemin, il rejetterait l'entrée.
+    if exe.to_string_lossy().contains('%') {
+        return Err(dysflow::tr!(
+            en = "the app's path contains a % that GLib refuses in Exec: {}",
+            fr = "le chemin de l'app contient un % que GLib refuse dans Exec : {}",
+            exe.display()
+        ));
+    }
     let text = app_entry(exe)?;
     dysflow::paths::write_atomic(&file, text.as_bytes())
         .map(|()| true)
@@ -109,24 +118,29 @@ pub fn install(dir: &Path, exe: &Path) -> Result<bool, String> {
 
 /// L'entrée de l'exécutable en cours dans le dossier de l'utilisateur. Une
 /// erreur : une ligne sur la sortie d'erreur, rien d'autre ne s'arrête.
-/// Seul le vrai portail l'appelle, hors du fil de l'interface : jamais un
-/// essai.
-pub fn install_for_user() {
+/// Rend vrai si le fichier vient d'être écrit (le portail reprend alors
+/// l'enregistrement, le temps que GIO le voie). Seul le vrai portail
+/// l'appelle, hors du fil de l'interface : jamais un essai.
+pub fn install_for_user() -> bool {
     let outcome = applications_dir(|k| std::env::var_os(k), std::env::home_dir())
         .ok_or_else(|| dysflow::tr!("no home folder", "aucun dossier personnel").to_string())
         .and_then(|dir| {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             install(&dir, &exe)
         });
-    if let Err(err) = outcome {
-        eprintln!(
-            "{}",
-            dysflow::tr!(
-                en = "dysflow: the app entry for the desktop portal wasn't installed ({})",
-                fr = "dysflow : l'entrée de l'app pour le portail du bureau n'a pas été installée ({})",
-                err
-            )
-        );
+    match outcome {
+        Ok(written) => written,
+        Err(err) => {
+            eprintln!(
+                "{}",
+                dysflow::tr!(
+                    en = "dysflow: the app entry for the desktop portal wasn't installed ({})",
+                    fr = "dysflow : l'entrée de l'app pour le portail du bureau n'a pas été installée ({})",
+                    err
+                )
+            );
+            false
+        }
     }
 }
 
@@ -136,10 +150,24 @@ mod tests {
 
     const EXE: &str = "/opt/dysflow/dysflow-app";
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("dysflow-entry-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
+    /// Un dossier temporaire propre à l'essai, retiré à la fin, même si
+    /// l'essai échoue.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("dysflow-entry-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -210,7 +238,8 @@ mod tests {
 
     #[test]
     fn install_writes_once_then_follows_the_exe() {
-        let dir = scratch("install").join("applications");
+        let scratch = Scratch::new("install");
+        let dir = scratch.0.join("applications");
         let exe = Path::new(EXE);
         let file = dir.join(file_name());
         // Le dossier manque : créé, le fichier écrit.
@@ -237,19 +266,29 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, vec![OsString::from(file_name())]);
-        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]
     fn install_reports_an_unwritable_dir() {
-        let root = scratch("unwritable");
-        std::fs::create_dir_all(&root).unwrap();
+        let scratch = Scratch::new("unwritable");
+        let root = &scratch.0;
         // Un fichier à la place du dossier : l'écriture échoue, le texte le
         // dit.
         let dir = root.join("applications");
         std::fs::write(&dir, "").unwrap();
         let err = install(&dir, Path::new(EXE)).unwrap_err();
         assert!(err.contains("applications"), "{err}");
-        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// GLib vérifie le programme d'`Exec` avant de défaire les `%%` : un
+    /// `%` dans le chemin lui fait rejeter l'entrée. Rien n'est écrit, et
+    /// le texte dit pourquoi.
+    #[test]
+    fn a_percent_in_the_path_writes_nothing() {
+        let scratch = Scratch::new("percent");
+        let dir = scratch.0.join("applications");
+        let err = install(&dir, Path::new("/opt/100%/dysflow-app")).unwrap_err();
+        assert!(err.contains('%'), "{err}");
+        assert!(!dir.join(file_name()).exists());
     }
 }
