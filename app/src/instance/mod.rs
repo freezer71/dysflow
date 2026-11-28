@@ -56,8 +56,11 @@ impl Endpoint {
         self.dir.join("app.sock")
     }
 
-    pub fn pipe_name(&self) -> String {
-        pipe_name(&self.dir)
+    /// Le nom du tube nommé de l'utilisateur courant (son SID, tiré du jeton
+    /// du processus).
+    #[cfg(windows)]
+    pub fn pipe_name(&self) -> io::Result<String> {
+        Ok(pipe_name(&self.dir, &windows::current_sid()?))
     }
 }
 
@@ -73,16 +76,20 @@ pub fn user_dir(env: impl Fn(&str) -> Option<OsString>, cache: Option<PathBuf>) 
     }
 }
 
-/// Le nom du tube nommé Windows : `\\.\pipe\dysflow-app-` puis le FNV-1a
-/// 64 bits, en 16 chiffres hexadécimaux, du dossier en minuscules. Propre à
-/// chaque utilisateur (le dossier contient son nom) et à chaque dossier.
-pub fn pipe_name(dir: &Path) -> String {
+/// Le nom du tube nommé Windows : `\\.\pipe\dysflow-app-`, le SID de
+/// l'utilisateur en texte (`S-1-5-21-…`), `-`, puis le FNV-1a 64 bits, en 16
+/// chiffres hexadécimaux, du dossier en minuscules. Le SID le rend propre à
+/// chaque compte, sans dépendre du nom d'utilisateur contenu dans le dossier,
+/// l'empreinte à chaque dossier. Le SID n'est pas un secret (un autre compte
+/// du poste peut le retrouver) : la protection vient de la DACL du tube et de
+/// la vérification du SID de chaque pair (`windows.rs`).
+pub fn pipe_name(dir: &Path, sid: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in dir.to_string_lossy().to_lowercase().bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!(r"\\.\pipe\dysflow-app-{hash:016x}")
+    format!(r"\\.\pipe\dysflow-app-{sid}-{hash:016x}")
 }
 
 /// Le résultat de l'élection.
@@ -337,18 +344,25 @@ mod tests {
 
     #[test]
     fn pipe_names_are_stable_and_distinct() {
-        let a = pipe_name(Path::new(r"C:\Users\Ana\AppData\Local\dysflow"));
+        const ANA: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";
+        const BEA: &str = "S-1-5-21-1004336348-1177238915-682003330-1002";
+        let dir = Path::new(r"C:\Users\Ana\AppData\Local\dysflow");
+        let a = pipe_name(dir, ANA);
+        let prefix = format!(r"\\.\pipe\dysflow-app-{ANA}-");
         assert!(
-            a.starts_with(r"\\.\pipe\dysflow-app-")
-                && a.len() == r"\\.\pipe\dysflow-app-".len() + 16
+            a.starts_with(&prefix) && a.len() == prefix.len() + 16,
+            "{a}"
         );
+        assert!(a[prefix.len()..].bytes().all(|b| b.is_ascii_hexdigit()));
         assert_eq!(
             a,
-            pipe_name(Path::new(r"c:\users\ana\appdata\local\dysflow"))
+            pipe_name(Path::new(r"c:\users\ana\appdata\local\dysflow"), ANA)
         );
+        // Un autre dossier, ou le même dossier pour un autre compte.
         assert_ne!(
             a,
-            pipe_name(Path::new(r"C:\Users\Bea\AppData\Local\dysflow"))
+            pipe_name(Path::new(r"C:\Users\Bea\AppData\Local\dysflow"), ANA)
         );
+        assert_ne!(a, pipe_name(dir, BEA));
     }
 }

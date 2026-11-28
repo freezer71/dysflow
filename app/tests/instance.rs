@@ -216,7 +216,7 @@ fn raw_connect(ep: &Endpoint) -> std::fs::File {
         std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(ep.pipe_name())
+            .open(ep.pipe_name().unwrap())
     })
 }
 
@@ -246,16 +246,26 @@ fn a_mute_or_oversized_client_does_not_block_the_primary() {
     primary.serve(|_| Answer::Ok).unwrap();
 
     // Une ligne trop longue : une réponse d'erreur, sans passer par le puits.
-    let mut big = raw_connect(&ep);
-    #[cfg(unix)]
-    big.set_read_timeout(Some(SEND_TIMEOUT)).unwrap();
-    let line = format!("dysflow-app 1 ouvrir /{}\n", "a".repeat(MAX_LINE + 10));
-    // La principale peut fermer avant d'avoir tout lu : l'écriture peut échouer.
-    let _ = big.write_all(line.as_bytes());
-    let mut reply = String::new();
-    BufReader::new(&big).read_line(&mut reply).unwrap();
+    // L'échange tourne dans un fil borné dans le temps : les lectures et
+    // écritures brutes d'un tube Windows n'ont pas de délai, le test échoue au
+    // lieu de bloquer.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let big_ep = ep.clone();
+    std::thread::spawn(move || {
+        let mut big = raw_connect(&big_ep);
+        let line = format!("dysflow-app 1 ouvrir /{}\n", "a".repeat(MAX_LINE + 10));
+        // La principale peut fermer avant d'avoir tout lu : l'écriture peut
+        // échouer.
+        let _ = big.write_all(line.as_bytes());
+        let mut reply = String::new();
+        let read = BufReader::new(&big).read_line(&mut reply).map(|_| reply);
+        let _ = tx.send(read.map_err(|e| e.to_string()));
+    });
+    let reply = rx
+        .recv_timeout(SEND_TIMEOUT * 2)
+        .expect("la ligne trop longue reçoit une réponse à temps")
+        .unwrap();
     assert!(reply.starts_with("erreur"), "{reply:?}");
-    drop(big);
 
     // Une connexion muette, gardée ouverte pendant l'ordre suivant.
     let mute = raw_connect(&ep);
