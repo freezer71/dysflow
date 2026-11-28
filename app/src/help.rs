@@ -3,7 +3,8 @@
 //!
 //! Chaque ligne porte les touches qu'elle décrit (`presses`) : l'essai
 //! vérifie qu'elles mènent bien à une action de `keymap`, et que chaque
-//! action du clavier a sa ligne.
+//! action du clavier a sa ligne (sauf ⌘Q sur le Mac, dont l'aide ne change
+//! pas).
 
 use gpui::{div, point, prelude::*, px, BoxShadow, FontWeight, IntoElement, SharedString};
 
@@ -54,7 +55,7 @@ pub fn rows(modifier: Modifier) -> Vec<HelpRow> {
         presses,
     };
     use dysflow::tr;
-    vec![
+    let mut rows = vec![
         row(
             tr!("Space", "Espace").into(),
             tr!("Play / pause", "Lecture / pause"),
@@ -129,11 +130,17 @@ pub fn rows(modifier: Modifier) -> Vec<HelpRow> {
             tr!("Close (reading stops)", "Fermer (la lecture s'arrête)"),
             vec![c("w")],
         ),
-        row(
+    ];
+    // Sur le Mac (⌘), l'aide reste celle d'aujourd'hui, sans la ligne
+    // « Quitter » (Ruling 34) ; ⌘Q quitte quand même.
+    if modifier == Modifier::Control {
+        rows.push(row(
             cmd("q"),
             tr!("Quit Dysflow", "Quitter Dysflow"),
             vec![c("q")],
-        ),
+        ));
+    }
+    rows.extend([
         row(
             tr!("Esc", "Échap").into(),
             tr!(
@@ -144,7 +151,8 @@ pub fn rows(modifier: Modifier) -> Vec<HelpRow> {
         ),
         row("?".into(), tr!("This help", "Cette aide"), vec![press("?")]),
         row(cmd(","), tr!("Settings", "Réglages"), vec![c(",")]),
-    ]
+    ]);
+    rows
 }
 
 /// Les touches de l'éditeur du texte (`e`), à part : elles ne passent pas

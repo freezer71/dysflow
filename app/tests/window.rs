@@ -293,8 +293,22 @@ fn help_lists_every_key(cx: &mut TestAppContext) {
                 listed.push(found);
             }
         }
-        // Et chaque action que le clavier peut produire a sa ligne.
-        for (press, found) in every_binding(modifier) {
+        // Et chaque action que le clavier peut produire a sa ligne, sauf
+        // ⌘Q sur le Mac (Ruling 34 : l'aide du Mac ne change pas), qui
+        // quitte sans ligne ; Ctrl+Q a la sienne.
+        let bindings = every_binding(modifier);
+        assert!(
+            bindings.iter().any(|(_, found)| *found == Action::Quit),
+            "{modifier:?} : la touche Quitter existe"
+        );
+        for (press, found) in bindings {
+            if modifier == Modifier::Command && found == Action::Quit {
+                assert!(
+                    !listed.contains(&found),
+                    "⌘Q ({press:?}) n'a pas de ligne d'aide sur le Mac"
+                );
+                continue;
+            }
             assert!(
                 listed.contains(&found),
                 "{found:?} ({press:?}) n'a pas de ligne d'aide"
