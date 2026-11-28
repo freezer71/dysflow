@@ -48,6 +48,10 @@ pub struct SettingsView {
     pub input_device: String,
     /// La pilule de la dictée montre le délai et la mémoire.
     pub dictation_stats: bool,
+    /// Le raccourci global de la dictée.
+    pub dictation_shortcut: String,
+    /// Le portail a déjà proposé sa fenêtre de raccourci.
+    pub dictation_shortcut_offered: bool,
     /// `[voice.per_language]` : la voix de chaque langue (Kokoro).
     pub voices_by_language: BTreeMap<String, String>,
     // [reading], pour l'app seule
@@ -85,6 +89,8 @@ impl SettingsView {
             output_device: c.app.output_device.clone(),
             input_device: c.app.input_device.clone(),
             dictation_stats: c.app.dictation_stats,
+            dictation_shortcut: c.app.dictation_shortcut.clone(),
+            dictation_shortcut_offered: c.app.dictation_shortcut_offered,
             voices_by_language: c.voice.per_language.clone(),
             reading_font: c.reading.font.clone(),
             reading_size: c.reading.size,
@@ -119,6 +125,8 @@ pub struct SettingsPatch {
     pub output_device: Option<String>,
     pub input_device: Option<String>,
     pub dictation_stats: Option<bool>,
+    pub dictation_shortcut: Option<String>,
+    pub dictation_shortcut_offered: Option<bool>,
     /// La voix d'une langue : `("en", "am_fenrir")`.
     pub voice_for_language: Option<(String, String)>,
     /// Une voix pour toutes les langues du modèle (Kokoro).
@@ -157,6 +165,8 @@ impl SettingsPatch {
         set(&mut c.app.output_device, &self.output_device);
         set(&mut c.app.input_device, &self.input_device);
         set(&mut c.app.dictation_stats, &self.dictation_stats);
+        set(&mut c.app.dictation_shortcut, &self.dictation_shortcut);
+        set(&mut c.app.dictation_shortcut_offered, &self.dictation_shortcut_offered);
         set(&mut c.reading.font, &self.reading_font);
         set(&mut c.reading.size, &self.reading_size);
         set(&mut c.app.theme, &self.theme);
@@ -1004,6 +1014,8 @@ mod tests {
             output_device: Some("Casque".into()),
             input_device: Some("Micro USB".into()),
             dictation_stats: Some(true),
+            dictation_shortcut: None,
+            dictation_shortcut_offered: None,
             voice_for_language: Some(("en".into(), "am_fenrir".into())),
             family_voice: None,
             reading_font: Some("atkinson".into()),
@@ -1033,6 +1045,8 @@ mod tests {
             output_device: "Casque".into(),
             input_device: "Micro USB".into(),
             dictation_stats: true,
+            dictation_shortcut: "Ctrl+Alt+D".into(),
+            dictation_shortcut_offered: false,
             voices_by_language: BTreeMap::from([("en".to_string(), "am_fenrir".to_string())]),
             reading_font: "atkinson".into(),
             reading_size: 30.0,
@@ -1066,6 +1080,35 @@ mod tests {
             effect_of(|c| {
                 c.app.input_device = "Micro USB".into();
                 c.app.dictation_stats = true;
+            }),
+            SettingsEffect::Display
+        );
+    }
+
+    #[test]
+    fn the_dictation_shortcut_patches_like_the_input_device() {
+        let mut r = reader();
+        let v = r.settings();
+        assert_eq!((v.dictation_shortcut.as_str(), v.dictation_shortcut_offered), ("Ctrl+Alt+D", false));
+        let patch = SettingsPatch {
+            dictation_shortcut: Some("Ctrl+Shift+Space".into()),
+            dictation_shortcut_offered: Some(true),
+            ..Default::default()
+        };
+        let applied = r.apply_patch(&patch, Instant::now());
+        assert_eq!(applied.dictation_shortcut, "Ctrl+Shift+Space");
+        assert!(applied.dictation_shortcut_offered);
+        assert_eq!(r.config().app.dictation_shortcut, "Ctrl+Shift+Space");
+        assert!(r.config().app.dictation_shortcut_offered);
+        // Un patch qui ne les nomme pas les laisse.
+        let other = SettingsPatch { output_device: Some("Casque".into()), ..Default::default() };
+        let kept = r.apply_patch(&other, Instant::now());
+        assert_eq!((kept.dictation_shortcut.as_str(), kept.dictation_shortcut_offered), ("Ctrl+Shift+Space", true));
+        // Ni l'un ni l'autre ne recharge la voix ni ne relit le texte.
+        assert_eq!(
+            effect_of(|c| {
+                c.app.dictation_shortcut = "Ctrl+Shift+Space".into();
+                c.app.dictation_shortcut_offered = true;
             }),
             SettingsEffect::Display
         );

@@ -42,6 +42,12 @@ pub struct AppConfig {
     pub input_device: String,
     /// La pilule de la dictée montre le délai et la mémoire du modèle.
     pub dictation_stats: bool,
+    /// Le raccourci global de la dictée (app de bureau, Linux et Windows),
+    /// écrit `Ctrl+Alt+D`.
+    pub dictation_shortcut: String,
+    /// Le portail du bureau (Linux) a déjà proposé sa fenêtre de raccourci :
+    /// refusée ou fermée, elle ne revient pas à chaque lancement.
+    pub dictation_shortcut_offered: bool,
     /// L'apparence de l'app GPUI ; l'app Mac suit le système et l'ignore.
     pub theme: Theme,
     /// La langue de l'interface : vide, celle du système ; sinon `fr` ou `en`.
@@ -57,6 +63,8 @@ impl Default for AppConfig {
             output_device: String::new(),
             input_device: String::new(),
             dictation_stats: false,
+            dictation_shortcut: "Ctrl+Alt+D".to_string(),
+            dictation_shortcut_offered: false,
             theme: Theme::System,
             ui_language: String::new(),
         }
@@ -378,6 +386,19 @@ mod tests {
         let mut config = Config::default();
         config.app.input_device = "USB".into();
         config.app.dictation_stats = true;
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn an_old_config_without_a_dictation_shortcut_reads_with_ctrl_alt_d() {
+        // Un fichier écrit avant ce lot, sans les deux clés.
+        let parsed: Config = toml::from_str("[app]\noutput_device = \"Casque\"\ninput_device = \"USB\"\n").unwrap();
+        assert_eq!(parsed.app.dictation_shortcut, "Ctrl+Alt+D");
+        assert!(!parsed.app.dictation_shortcut_offered);
+        let mut config = Config::default();
+        config.app.dictation_shortcut = "Ctrl+Shift+Space".into();
+        config.app.dictation_shortcut_offered = true;
         let text = toml::to_string_pretty(&config).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
     }
