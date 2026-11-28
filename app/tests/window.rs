@@ -704,6 +704,25 @@ fn close_key_pauses_and_closes_the_window(cx: &mut TestAppContext) {
     assert!(cx.windows().is_empty(), "⌘W ferme la fenêtre");
 }
 
+/// ⌘W avec les réglages ouverts : les deux fenêtres se ferment, aucune ne
+/// reste orpheline.
+#[gpui::test]
+fn close_key_also_closes_the_settings(cx: &mut TestAppContext) {
+    let session = session();
+    let (main, cx) = window(cx, &session, None);
+    cx.simulate_keystrokes(&command(","));
+    tick(cx);
+    assert!(
+        main.read_with(cx, |m, _| m.settings_window()).is_some(),
+        "les réglages sont ouverts"
+    );
+    assert_eq!(cx.windows().len(), 2, "le lecteur et ses réglages");
+    cx.simulate_keystrokes(&command("w"));
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty(), "aucune fenêtre ne reste");
+    assert!(main.read_with(cx, |m, _| m.settings_window()).is_none());
+}
+
 /// Décision de l'utilisateur : Échap en dernier recours ne fait rien. Rien
 /// d'ouvert (ni aide, ni recherche, ni sommaire, ni réglages, ni éditeur) :
 /// la fenêtre reste ouverte, la lecture continue ; seul ⌘W ferme.

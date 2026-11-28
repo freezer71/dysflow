@@ -884,8 +884,12 @@ impl MainWindow {
 
     /// ⌘W : la lecture s'arrête, la position s'écrit (la requête part ;
     /// la sortie de l'app l'attend, voir `remember_position_on_quit`), la
-    /// fenêtre se ferme.
-    fn close(&mut self, window: &mut Window) {
+    /// fenêtre se ferme, et celle des réglages avec elle (comme dans
+    /// `on_window_should_close`, que `remove_window` ne passe pas).
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.settings_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
         self.session.send(Request::Command(Command::Pause));
         let _ = self.session.remember_position();
         window.remove_window();
@@ -904,7 +908,7 @@ impl MainWindow {
             Action::Line(delta) => self.reading.update(cx, |r, cx| r.line(delta, cx)),
             Action::Follow => self.reading.update(cx, |r, cx| r.follow(cx)),
             Action::Escape => self.escape(window, cx),
-            Action::Close => self.close(window),
+            Action::Close => self.close(window, cx),
             Action::Copy => self.copy(cx),
             Action::Paste => self.paste(cx),
             Action::OpenFile => self.prompt_open(cx),
@@ -1170,7 +1174,7 @@ impl MainWindow {
                     dysflow::tr!("Close, reading stops", "Fermer, la lecture s'arrête"),
                     inputs::command_label("w")
                 ))
-                .on_click(cx.listener(|this, _, window, _| this.close(window)));
+                .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)));
             [selector("minimize", minimize), selector("close", close)]
         });
         let row_gap = if tight { 0.0 } else { 4.0 };
