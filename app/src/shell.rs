@@ -13,6 +13,7 @@ use gpui::{
     Subscription, Task,
 };
 
+use crate::autostart::{self, LoginItem};
 use crate::dictation::{DictationRequest, DictationRequests};
 use crate::instance::protocol::{Answer, Order};
 use crate::presence::{Presence, Verdict};
@@ -88,6 +89,9 @@ pub struct AppShell {
     /// Le dernier menu envoyé à l'icône.
     menu: Option<Vec<TrayItem>>,
     quit_requested: bool,
+    /// L'ouverture à la connexion de ce système (`None` : aucune, ou le
+    /// Mac). Les réglages du lecteur la proposent selon l'icône.
+    login: Option<Arc<dyn LoginItem>>,
     /// L'attente de l'hôte de l'icône (`Verdict::WaitUntil`).
     _waiting: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -98,6 +102,7 @@ impl AppShell {
         session: Arc<Session>,
         tray: Option<Box<dyn TrayHandle>>,
         status: TrayStatus,
+        login: Option<Arc<dyn LoginItem>>,
         cx: &mut Context<Self>,
     ) -> Self {
         // Hors du Mac, GPUI quitte de lui-même à la dernière fenêtre fermée
@@ -142,6 +147,7 @@ impl AppShell {
             on_reader_opened: None,
             menu: None,
             quit_requested: false,
+            login,
             _waiting: None,
             _subscriptions: vec![closed, quit, observed],
         };
@@ -222,6 +228,7 @@ impl AppShell {
     pub fn tray_status(&mut self, status: TrayStatus, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         self.presence.set_tray(status, now);
+        self.give_login_support(cx);
         self.evaluate(cx);
     }
 
@@ -248,6 +255,7 @@ impl AppShell {
             None => {
                 let (handle, main) = open_reader(Arc::clone(&self.session), None, cx)?;
                 self.reader = Some((handle, main.clone()));
+                self.give_login_support(cx);
                 if let Some(hook) = &self.on_reader_opened {
                     hook(&main, cx);
                 }
@@ -301,6 +309,17 @@ impl AppShell {
 
     fn request(&mut self, request: DictationRequest, cx: &mut Context<Self>) -> bool {
         self.dictation.update(cx, |d, cx| d.request(request, cx))
+    }
+
+    /// Les réglages du lecteur ouvert proposent l'ouverture à la connexion
+    /// selon l'icône (`autostart::login_support`).
+    fn give_login_support(&mut self, cx: &mut Context<Self>) {
+        let Some(main) = self.reader() else {
+            return;
+        };
+        let support = autostart::login_support(self.login.as_ref(), self.presence.tray());
+        let page = main.read(cx).settings().clone();
+        page.update(cx, |p, cx| p.set_login_support(support, cx));
     }
 
     /// Une fenêtre s'est fermée : si c'est le lecteur, il est oublié.

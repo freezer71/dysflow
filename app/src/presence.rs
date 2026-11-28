@@ -56,6 +56,11 @@ impl Presence {
         self.dictating = on;
     }
 
+    /// L'état de l'icône, tel que la présence le tient.
+    pub fn tray(&self) -> TrayStatus {
+        self.tray
+    }
+
     /// Vrai seulement quand l'icône est affichée : l'app peut vivre sans fenêtre.
     pub fn resident(&self) -> bool {
         self.tray == TrayStatus::Shown

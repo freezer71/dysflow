@@ -22,6 +22,7 @@ use dysflow::reader::handle::{ReaderHandle, Request};
 use dysflow::reader::Reader;
 use dysflow::tts::silent::SilentEngine;
 use dysflow::tts::TtsEngine;
+use dysflow_app::autostart::{LoginItem, LoginSupport};
 use dysflow_app::desktop::{self, Prefs};
 use dysflow_app::fonts;
 use dysflow_app::session::Session;
@@ -1016,4 +1017,212 @@ fn dictation_on_the_mac_keeps_macos_dictation(cx: &mut TestAppContext) {
     assert_eq!(rows[0].id, "system-dictation");
     assert!(rows[0].active);
     assert!(rows.iter().all(|m| m.id != "parakeet_tdt_v3_int8"));
+}
+
+/// L'ouverture à la connexion, sans le vrai système : l'état est une
+/// variable, chaque demande est notée ; `fail` fait échouer chaque `set`.
+struct FakeLogin {
+    on: Mutex<bool>,
+    fail: Option<&'static str>,
+    calls: Mutex<Vec<bool>>,
+}
+
+impl FakeLogin {
+    fn new(on: bool, fail: Option<&'static str>) -> Self {
+        FakeLogin {
+            on: Mutex::new(on),
+            fail,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<bool> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl LoginItem for FakeLogin {
+    fn is_on(&self) -> Result<bool, String> {
+        Ok(*self.on.lock().unwrap())
+    }
+
+    fn set(&self, on: bool) -> Result<(), String> {
+        self.calls.lock().unwrap().push(on);
+        match self.fail {
+            Some(why) => Err(why.to_owned()),
+            None => {
+                *self.on.lock().unwrap() = on;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// La section Démarrage d'une page qui parle de Linux ou de Windows, avec
+/// `support` donné avant l'ouverture.
+fn open_startup(
+    main: &Entity<MainWindow>,
+    support: Option<LoginSupport>,
+    cx: &mut VisualTestContext,
+) -> (Entity<SettingsPage>, VisualTestContext) {
+    let page = main.read_with(cx, |m, _| m.settings().clone());
+    page.update(cx, |p, cx| {
+        p.set_system(System::Other);
+        if let Some(support) = support {
+            p.set_login_support(support, cx);
+        }
+    });
+    let (page, mut sw) = open_settings(main, cx);
+    page.update(cx, |p, cx| p.select(Section::Demarrage, cx));
+    settle(&mut sw);
+    (page, sw)
+}
+
+#[gpui::test]
+fn login_switch_reads_and_changes_the_system_state(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let fake = Arc::new(FakeLogin::new(true, None));
+    let (page, mut sw) = open_startup(&main, Some(LoginSupport::Ready(fake.clone())), cx);
+    assert_eq!(
+        page.read_with(cx, |p, _| p.login_state()),
+        Some(true),
+        "l'état réel"
+    );
+    assert!(matches!(
+        page.read_with(cx, |p, _| p.login_support().clone()),
+        LoginSupport::Ready(_)
+    ));
+    assert!(sw.debug_bounds("settings-login").is_some());
+    assert!(sw.debug_bounds("settings-login-why").is_none(), "pas grisé");
+    assert!(sw.debug_bounds("settings-login-error").is_none());
+
+    click_on(&mut sw, "settings-login");
+    settle(&mut sw);
+    assert_eq!(fake.calls(), [false]);
+    assert_eq!(page.read_with(cx, |p, _| p.login_state()), Some(false));
+    assert!(!*fake.on.lock().unwrap());
+
+    click_on(&mut sw, "settings-login");
+    settle(&mut sw);
+    assert_eq!(fake.calls(), [false, true], "le clic suit l'état relu");
+    assert_eq!(page.read_with(cx, |p, _| p.login_state()), Some(true));
+    assert!(sw.debug_bounds("settings-login-error").is_none());
+}
+
+#[gpui::test]
+fn a_login_failure_is_said_and_the_switch_keeps_the_real_state(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let fake = Arc::new(FakeLogin::new(false, Some("disque plein")));
+    let (page, mut sw) = open_startup(&main, Some(LoginSupport::Ready(fake.clone())), cx);
+    assert_eq!(page.read_with(cx, |p, _| p.login_state()), Some(false));
+
+    click_on(&mut sw, "settings-login");
+    settle(&mut sw);
+    assert_eq!(fake.calls(), [true], "la demande est partie");
+    assert_eq!(
+        page.read_with(cx, |p, _| p.login_state()),
+        Some(false),
+        "l'interrupteur montre l'état relu, pas celui demandé"
+    );
+    assert_eq!(
+        page.read_with(cx, |p, _| p.login_error().map(str::to_owned)),
+        Some("Impossible de changer l'ouverture à la connexion : disque plein".to_owned())
+    );
+    assert!(
+        sw.debug_bounds("settings-login-error").is_some(),
+        "l'erreur se voit"
+    );
+}
+
+#[gpui::test]
+fn login_without_an_icon_is_greyed_with_its_reason(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let (page, mut sw) = open_startup(&main, Some(LoginSupport::NoTray), cx);
+    assert!(matches!(
+        page.read_with(cx, |p, _| p.login_support().clone()),
+        LoginSupport::NoTray
+    ));
+    assert!(
+        sw.debug_bounds("settings-login-why").is_some(),
+        "grisé, avec sa raison"
+    );
+    assert_eq!(
+        page.read_with(cx, |p, _| p.login_state()),
+        None,
+        "rien n'est lu"
+    );
+    // Aucun mécanisme donné à la page : un clic ne lit ni ne change rien.
+    click_on(&mut sw, "settings-login");
+    settle(&mut sw);
+    assert_eq!(page.read_with(cx, |p, _| p.login_state()), None);
+    assert!(sw.debug_bounds("settings-login-error").is_none());
+}
+
+/// Pendant que l'icône démarre (`Pending`) : grisé, sans raison affichée
+/// (Ruling 23) ; un clic ne demande rien. L'icône affichée, il s'active.
+#[gpui::test]
+fn login_while_the_icon_starts_is_greyed_without_reason(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let fake = Arc::new(FakeLogin::new(false, None));
+    let (page, mut sw) = open_startup(&main, Some(LoginSupport::Pending), cx);
+    assert!(
+        sw.debug_bounds("settings-login").is_some(),
+        "l'interrupteur est là"
+    );
+    assert!(
+        sw.debug_bounds("settings-login-why").is_none(),
+        "aucune raison"
+    );
+    click_on(&mut sw, "settings-login");
+    settle(&mut sw);
+    assert!(fake.calls().is_empty(), "aucun appel");
+    assert_eq!(page.read_with(cx, |p, _| p.login_state()), None);
+
+    page.update(cx, |p, cx| {
+        p.set_login_support(LoginSupport::Ready(fake.clone()), cx)
+    });
+    settle(&mut sw);
+    assert_eq!(
+        page.read_with(cx, |p, _| p.login_state()),
+        Some(false),
+        "relu"
+    );
+    click_on(&mut sw, "settings-login");
+    settle(&mut sw);
+    assert_eq!(fake.calls(), [true]);
+    assert_eq!(page.read_with(cx, |p, _| p.login_state()), Some(true));
+}
+
+#[gpui::test]
+fn login_on_the_mac_stays_unavailable(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let page = main.read_with(cx, |m, _| m.settings().clone());
+    page.update(cx, |p, _| p.set_system(System::Mac));
+    let (page, mut sw) = open_settings(&main, cx);
+    page.update(cx, |p, cx| p.select(Section::Demarrage, cx));
+    settle(&mut sw);
+    assert!(matches!(
+        page.read_with(cx, |p, _| p.login_support().clone()),
+        LoginSupport::Unavailable
+    ));
+    assert!(
+        sw.debug_bounds("settings-login-why").is_some(),
+        "grisé, comme avant"
+    );
+    click_on(&mut sw, "settings-login");
+    settle(&mut sw);
+    assert_eq!(page.read_with(cx, |p, _| p.login_state()), None);
+    assert!(sw.debug_bounds("settings-login-error").is_none());
 }

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use dysflow::reader::build::silent_reader;
 use dysflow::reader::handle::{ReaderHandle, Request};
 use dysflow::reader::view::Snapshot;
+use dysflow_app::autostart::{LoginItem, LoginSupport};
 use dysflow_app::dictation::DictationRequest;
 use dysflow_app::instance::protocol::{Answer, Order};
 use dysflow_app::presence::HOST_GRACE;
@@ -88,8 +89,50 @@ fn shell_with(
     cx.update(gpui_component::init);
     let tray = RecordingTray::default();
     let given = tray.clone();
-    let shell = cx.new(|cx| AppShell::new(session, Some(Box::new(given)), status, cx));
+    let shell = cx.new(|cx| AppShell::new(session, Some(Box::new(given)), status, None, cx));
     (shell, tray)
+}
+
+/// L'ouverture à la connexion, sans le vrai système : toujours éteinte.
+struct OffLogin;
+
+impl LoginItem for OffLogin {
+    fn is_on(&self) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn set(&self, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Un `AppShell` qui a un mécanisme d'ouverture à la connexion (`OffLogin`).
+fn shell_with_login(cx: &mut TestAppContext, status: TrayStatus) -> Entity<AppShell> {
+    cx.update(gpui_component::init);
+    let login: Arc<dyn LoginItem> = Arc::new(OffLogin);
+    let session = session();
+    cx.new(|cx| {
+        AppShell::new(
+            session,
+            Some(Box::new(RecordingTray::default())),
+            status,
+            Some(login),
+            cx,
+        )
+    })
+}
+
+/// Ce que la page des réglages du lecteur ouvert propose.
+fn reader_login(shell: &Entity<AppShell>, cx: &mut TestAppContext) -> LoginSupport {
+    shell.read_with(cx, |s, cx| {
+        s.reader()
+            .expect("un lecteur ouvert")
+            .read(cx)
+            .settings()
+            .read(cx)
+            .login_support()
+            .clone()
+    })
 }
 
 fn shell(cx: &mut TestAppContext, status: TrayStatus) -> (Entity<AppShell>, RecordingTray) {
@@ -479,4 +522,45 @@ fn orders_during_the_quit_are_refused(cx: &mut TestAppContext) {
     let opened = shell.update(cx, |s, cx| s.order(Order::Open(path), cx));
     assert!(matches!(opened, Answer::Error(_)), "{opened:?}");
     assert!(cx.windows().is_empty(), "aucune fenêtre ne se rouvre");
+}
+
+#[gpui::test]
+fn the_reader_settings_follow_the_icon_for_login(cx: &mut TestAppContext) {
+    let shell = shell_with_login(cx, TrayStatus::Gone);
+    shell.update(cx, |s, cx| s.show_reader(None, cx)).unwrap();
+    assert!(
+        matches!(reader_login(&shell, cx), LoginSupport::NoTray),
+        "sans icône"
+    );
+    shell.update(cx, |s, cx| s.tray_status(TrayStatus::Shown, cx));
+    assert!(
+        matches!(reader_login(&shell, cx), LoginSupport::Ready(_)),
+        "icône affichée"
+    );
+    shell.update(cx, |s, cx| s.tray_status(TrayStatus::Gone, cx));
+    assert!(
+        matches!(reader_login(&shell, cx), LoginSupport::NoTray),
+        "icône partie"
+    );
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn the_reader_settings_wait_while_the_icon_starts(cx: &mut TestAppContext) {
+    let shell = shell_with_login(cx, TrayStatus::Starting);
+    shell.update(cx, |s, cx| s.show_reader(None, cx)).unwrap();
+    assert!(matches!(reader_login(&shell, cx), LoginSupport::Pending));
+    shell.update(cx, |s, cx| s.tray_status(TrayStatus::Shown, cx));
+    assert!(matches!(reader_login(&shell, cx), LoginSupport::Ready(_)));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn without_a_login_mechanism_the_reader_settings_stay_unavailable(cx: &mut TestAppContext) {
+    let (shell, _) = shell(cx, TrayStatus::Shown);
+    shell.update(cx, |s, cx| s.show_reader(None, cx)).unwrap();
+    assert!(matches!(
+        reader_login(&shell, cx),
+        LoginSupport::Unavailable
+    ));
 }

@@ -22,9 +22,16 @@
 //! sinon la fenêtre.
 //!
 //! Ce que l'app GPUI ne sait pas faire (la dictée, les raccourcis globaux,
-//! les autorisations du système, l'ouverture à la connexion) garde sa place
-//! et son dessin, désactivé, avec une infobulle qui le dit
-//! (`NOT_YET_AVAILABLE`).
+//! les autorisations du système) garde sa place et son dessin, désactivé,
+//! avec une infobulle qui le dit (`NOT_YET_AVAILABLE`).
+//!
+//! L'ouverture à la connexion suit `LoginSupport`, que donne `AppShell` :
+//! active sous Linux et Windows quand l'icône de la zone de notification
+//! est là (`Ready`), grisée avec sa raison sans icône (`NoTray`), grisée sans
+//! raison pendant que l'icône démarre (`Pending`), et « pas encore
+//! disponible » sur le Mac (`Unavailable`). Le système se lit et s'écrit
+//! sur l'exécuteur d'arrière-plan (fichiers, registre), jamais sur le fil
+//! de l'interface.
 
 pub mod controls;
 pub mod models;
@@ -44,6 +51,7 @@ use gpui::{
 };
 use gpui_component::slider::{SliderEvent, SliderState};
 
+use crate::autostart::LoginSupport;
 use crate::session::Session;
 use crate::theme::{self, Palette};
 use crate::transport::ReaderBar;
@@ -270,8 +278,18 @@ pub struct SettingsPage {
     /// a été prise : une réponse plus ancienne n'écrase pas l'affichage.
     sent: u64,
     applied: u64,
+    /// L'ouverture à la connexion, telle que l'app peut la proposer.
+    login_support: LoginSupport,
+    /// L'état lu sur le système ; `None` tant que la lecture n'est pas
+    /// revenue (ou si elle a échoué).
+    login: Option<bool>,
+    /// La dernière erreur de lecture ou de changement, à afficher.
+    login_error: Option<String>,
+    /// Un changement est parti au système : un second attend sa réponse.
+    login_writing: bool,
     _sliders: [Subscription; 2],
     _load: gpui::Task<()>,
+    _login: gpui::Task<()>,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsPage {}
@@ -349,8 +367,13 @@ impl SettingsPage {
             dragging: false,
             sent: 0,
             applied: 0,
+            login_support: LoginSupport::Unavailable,
+            login: None,
+            login_error: None,
+            login_writing: false,
             _sliders: [speed_events, size_events],
             _load: gpui::Task::ready(()),
+            _login: gpui::Task::ready(()),
         }
     }
 
@@ -460,6 +483,7 @@ impl SettingsPage {
     /// Relit réglages, voix et modèles, sans bloquer : la question attend le
     /// lecteur sur l'exécuteur d'arrière-plan.
     pub fn load(&mut self, cx: &mut Context<Self>) {
+        self.read_login(cx);
         let source = self.catalog_source.clone();
         let system = self.system;
         let reply = self.session.post(move |reader| {
@@ -504,6 +528,106 @@ impl SettingsPage {
                     page.error = Some(no_answer());
                     cx.notify();
                 }
+            });
+        });
+    }
+
+    // L'ouverture à la connexion.
+
+    /// Ce que l'app peut proposer (`AppShell`, à l'ouverture du lecteur et à
+    /// chaque changement de l'icône). `Ready` relit l'état du système.
+    pub fn set_login_support(&mut self, support: LoginSupport, cx: &mut Context<Self>) {
+        let ready = matches!(support, LoginSupport::Ready(_));
+        self.login_support = support;
+        if ready {
+            self.read_login(cx);
+        } else {
+            // Rien à lire ni à changer : un changement en cours ne peut plus
+            // s'afficher.
+            self.login = None;
+            self.login_error = None;
+            self.login_writing = false;
+            self._login = gpui::Task::ready(());
+        }
+        cx.notify();
+    }
+
+    pub fn login_support(&self) -> &LoginSupport {
+        &self.login_support
+    }
+
+    /// L'état lu sur le système : `None` tant que la lecture n'est pas
+    /// revenue.
+    pub fn login_state(&self) -> Option<bool> {
+        self.login
+    }
+
+    /// La dernière erreur de l'ouverture à la connexion, telle qu'affichée.
+    pub fn login_error(&self) -> Option<&str> {
+        self.login_error.as_deref()
+    }
+
+    /// Demande (`true`) ou retire (`false`) l'ouverture à la connexion, puis
+    /// relit l'état, ensemble sur l'exécuteur d'arrière-plan. Un échec est
+    /// dit (`login_error`) et l'interrupteur montre l'état relu, jamais
+    /// celui demandé. Sans `Ready`, ou un changement déjà en cours : rien.
+    pub fn set_login(&mut self, on: bool, cx: &mut Context<Self>) {
+        let LoginSupport::Ready(item) = &self.login_support else {
+            return;
+        };
+        if self.login_writing {
+            return;
+        }
+        let item = Arc::clone(item);
+        self.login_writing = true;
+        let work = cx.background_spawn(async move {
+            let set = item.set(on);
+            (set, item.is_on())
+        });
+        self._login = cx.spawn(async move |this, cx| {
+            let (set, read) = work.await;
+            let _ = this.update(cx, |page, cx| {
+                page.login_writing = false;
+                page.login = read.as_ref().ok().copied();
+                page.login_error = match (set, read) {
+                    (Err(e), _) => Some(tr!(
+                        en = "Could not change opening at login: {}",
+                        fr = "Impossible de changer l'ouverture à la connexion : {}",
+                        e
+                    )),
+                    (Ok(()), Err(e)) => Some(read_error(&e)),
+                    (Ok(()), Ok(_)) => None,
+                };
+                cx.notify();
+            });
+        });
+    }
+
+    /// Relit l'état du système, sans bloquer, si l'app peut le proposer.
+    /// Pas pendant un changement : sa propre relecture va revenir.
+    fn read_login(&mut self, cx: &mut Context<Self>) {
+        let LoginSupport::Ready(item) = &self.login_support else {
+            return;
+        };
+        if self.login_writing {
+            return;
+        }
+        let item = Arc::clone(item);
+        let work = cx.background_spawn(async move { item.is_on() });
+        self._login = cx.spawn(async move |this, cx| {
+            let read = work.await;
+            let _ = this.update(cx, |page, cx| {
+                match read {
+                    Ok(on) => {
+                        page.login = Some(on);
+                        page.login_error = None;
+                    }
+                    Err(e) => {
+                        page.login = None;
+                        page.login_error = Some(read_error(&e));
+                    }
+                }
+                cx.notify();
             });
         });
     }
@@ -1109,6 +1233,15 @@ impl SettingsPage {
     pub(crate) fn session(&self) -> &Arc<Session> {
         &self.session
     }
+}
+
+/// L'état de l'ouverture à la connexion n'a pas pu être lu.
+fn read_error(e: &str) -> String {
+    tr!(
+        en = "Could not read opening at login: {}",
+        fr = "Impossible de lire l'ouverture à la connexion : {}",
+        e
+    )
 }
 
 pub(crate) fn no_answer() -> String {

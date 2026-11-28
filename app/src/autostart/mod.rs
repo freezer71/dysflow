@@ -1,7 +1,9 @@
-//! Ouvrir Dysflow à la connexion : un trait, deux états de l'interface
+//! Ouvrir Dysflow à la connexion : un trait, les états de l'interface
 //! (`LoginSupport`), et le système qui s'en charge (`for_this_system`).
 
 use std::sync::Arc;
+
+use crate::tray::TrayStatus;
 
 #[cfg(windows)]
 pub mod registry;
@@ -24,6 +26,9 @@ pub enum LoginSupport {
     /// Un mécanisme existe, mais l'app ne reste pas en fond (pas d'icône) :
     /// ouvrir à la connexion n'aurait pas de sens.
     NoTray,
+    /// Un mécanisme existe, l'hôte de l'icône démarre : on ne sait pas
+    /// encore si l'app restera en fond (interrupteur grisé, sans raison).
+    Pending,
     Ready(Arc<dyn LoginItem>),
 }
 
@@ -32,18 +37,23 @@ impl std::fmt::Debug for LoginSupport {
         f.write_str(match self {
             Self::Unavailable => "Unavailable",
             Self::NoTray => "NoTray",
+            Self::Pending => "Pending",
             Self::Ready(_) => "Ready",
         })
     }
 }
 
-/// Sans mécanisme : `Unavailable` ; avec, `Ready` si l'app reste en fond
-/// (`resident`), `NoTray` sinon.
-pub fn login_support(item: Option<&Arc<dyn LoginItem>>, resident: bool) -> LoginSupport {
-    match item {
-        None => LoginSupport::Unavailable,
-        Some(item) if resident => LoginSupport::Ready(Arc::clone(item)),
-        Some(_) => LoginSupport::NoTray,
+/// Sans mécanisme : `Unavailable`. Avec, selon l'icône : affichée, `Ready`
+/// (l'app reste en fond) ; son hôte démarre, `Pending` ; absente ou sans
+/// hôte, `NoTray`.
+pub fn login_support(item: Option<&Arc<dyn LoginItem>>, tray: TrayStatus) -> LoginSupport {
+    let Some(item) = item else {
+        return LoginSupport::Unavailable;
+    };
+    match tray {
+        TrayStatus::Shown => LoginSupport::Ready(Arc::clone(item)),
+        TrayStatus::Starting => LoginSupport::Pending,
+        TrayStatus::Gone | TrayStatus::Unsupported => LoginSupport::NoTray,
     }
 }
 
@@ -80,24 +90,40 @@ mod tests {
     }
 
     #[test]
-    fn support_follows_item_and_residence() {
+    fn support_follows_item_and_icon() {
         let item: Arc<dyn LoginItem> = Arc::new(Fake);
+        for tray in [
+            TrayStatus::Starting,
+            TrayStatus::Shown,
+            TrayStatus::Gone,
+            TrayStatus::Unsupported,
+        ] {
+            assert!(
+                matches!(login_support(None, tray), LoginSupport::Unavailable),
+                "{tray:?}"
+            );
+        }
         assert!(matches!(
-            login_support(None, true),
-            LoginSupport::Unavailable
-        ));
-        assert!(matches!(
-            login_support(None, false),
-            LoginSupport::Unavailable
-        ));
-        assert!(matches!(
-            login_support(Some(&item), true),
+            login_support(Some(&item), TrayStatus::Shown),
             LoginSupport::Ready(_)
         ));
         assert!(matches!(
-            login_support(Some(&item), false),
-            LoginSupport::NoTray
+            login_support(Some(&item), TrayStatus::Starting),
+            LoginSupport::Pending
         ));
-        assert_eq!(format!("{:?}", login_support(Some(&item), true)), "Ready");
+        for tray in [TrayStatus::Gone, TrayStatus::Unsupported] {
+            assert!(
+                matches!(login_support(Some(&item), tray), LoginSupport::NoTray),
+                "{tray:?}"
+            );
+        }
+        assert_eq!(
+            format!("{:?}", login_support(Some(&item), TrayStatus::Shown)),
+            "Ready"
+        );
+        assert_eq!(
+            format!("{:?}", login_support(Some(&item), TrayStatus::Starting)),
+            "Pending"
+        );
     }
 }

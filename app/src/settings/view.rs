@@ -18,6 +18,7 @@ use gpui_component::{Disableable, Icon, Sizable};
 use gpui_kit_assets::IconName;
 
 use super::{controls, models, sheets, Section, SettingsEvent, SettingsPage, System};
+use crate::autostart::LoginSupport;
 use crate::fonts;
 use crate::kit;
 use crate::theme::Palette;
@@ -971,32 +972,60 @@ impl SettingsPage {
         vec![card.into_any_element()]
     }
 
+    /// « Ouvrir Dysflow à la connexion », selon `login_support` : actif
+    /// avec l'icône (`Ready`), grisé avec sa raison sans icône (`NoTray`),
+    /// grisé sans raison pendant que l'icône démarre (`Pending`), et la
+    /// ligne du Mac, pas encore disponible (`Unavailable`).
     fn startup_section(
         &mut self,
         p: &'static Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let login = controls::switch(
+        let title = tr!("Open Dysflow at login", "Ouvrir Dysflow à la connexion");
+        let ready = matches!(self.login_support(), LoginSupport::Ready(_));
+        let page = cx.entity();
+        let switch = controls::switch(
             "settings-login",
-            false,
-            false,
-            tr!("Open Dysflow at login", "Ouvrir Dysflow à la connexion"),
+            ready && self.login_state() == Some(true),
+            ready,
+            title,
             p,
             window,
             cx,
-            |_, _, _| {},
+            move |on, _, cx| page.update(cx, |page, cx| page.set_login(on, cx)),
         );
-        let card = group(p).child(setting_row(
-            p,
-            true,
-            tr!("Open Dysflow at login", "Ouvrir Dysflow à la connexion"),
-            Some(tr!(
-                "In the menu bar, ready to read",
-                "Dans la barre des menus, prêt à lire"
-            )),
-            controls::unavailable("settings-login-why", login, super::not_yet_available()),
-        ));
+        let control = match self.login_support() {
+            LoginSupport::Ready(_) | LoginSupport::Pending => switch.into_any_element(),
+            LoginSupport::NoTray => {
+                controls::unavailable("settings-login-why", switch, texts::login_no_tray())
+                    .debug_selector(|| "settings-login-why".to_string())
+                    .into_any_element()
+            }
+            LoginSupport::Unavailable => {
+                controls::unavailable("settings-login-why", switch, super::not_yet_available())
+                    .debug_selector(|| "settings-login-why".to_string())
+                    .into_any_element()
+            }
+        };
+        let card = group(p)
+            .child(setting_row(
+                p,
+                true,
+                title,
+                Some(texts::login_detail(self.system())),
+                control,
+            ))
+            .children(self.login_error().map(|e| {
+                div()
+                    .debug_selector(|| "settings-login-error".to_string())
+                    .px(px(kit::INSET))
+                    .pb(px(14.0))
+                    .text_size(px(12.0))
+                    .line_height(px(15.0))
+                    .text_color(p.error())
+                    .child(e.to_string())
+            }));
         vec![card.into_any_element()]
     }
 
@@ -1542,6 +1571,28 @@ pub(crate) mod texts {
         }
     }
 
+    /// L'aide d'« Ouvrir Dysflow à la connexion » : où l'app attend.
+    pub fn login_detail(system: System) -> &'static str {
+        match system {
+            System::Mac => tr!(
+                "In the menu bar, ready to read",
+                "Dans la barre des menus, prêt à lire"
+            ),
+            System::Other => tr!(
+                "In the notification area, ready to read",
+                "Dans la zone de notification, prêt à lire"
+            ),
+        }
+    }
+
+    /// Pourquoi l'ouverture à la connexion est grisée sans icône.
+    pub fn login_no_tray() -> &'static str {
+        tr!(
+            "Your desktop shows no notification icons: Dysflow cannot stay in the background",
+            "Votre bureau n'affiche pas d'icônes de notification : Dysflow ne peut pas rester en fond"
+        )
+    }
+
     /// Ce que dit la suppression du modèle de lecture utilisé : la voix du
     /// système prend le relais (« Voix de macOS » sur le Mac, « Voix du
     /// système » ailleurs, `system_voice_texts` du lecteur).
@@ -1582,6 +1633,8 @@ mod tests {
                     microphone_detail(System::Other),
                     microphone_permission_detail(System::Other),
                     speech_fallback(System::Other),
+                    login_detail(System::Other),
+                    login_no_tray(),
                 ];
                 for text in other {
                     for mac in ["⌃", "⌥", "Option", "Mac", "macOS", "VoiceOver", "Accessib"] {
@@ -1609,6 +1662,25 @@ mod tests {
         with_ui_lang(UiLang::En, || {
             assert_eq!(dictation_shortcut(System::Other), "Ctrl+Alt+D");
             assert_eq!(read_shortcut(System::Other), "Ctrl+Alt+Space");
+            assert_eq!(
+                login_detail(System::Other),
+                "In the notification area, ready to read"
+            );
+            assert_eq!(login_detail(System::Mac), "In the menu bar, ready to read");
+        });
+        with_ui_lang(UiLang::Fr, || {
+            assert_eq!(
+                login_detail(System::Other),
+                "Dans la zone de notification, prêt à lire"
+            );
+            assert_eq!(
+                login_detail(System::Mac),
+                "Dans la barre des menus, prêt à lire"
+            );
+            assert_eq!(
+                login_no_tray(),
+                "Votre bureau n'affiche pas d'icônes de notification : Dysflow ne peut pas rester en fond"
+            );
         });
     }
 }
