@@ -1801,9 +1801,12 @@ fn leaving_the_window_ends_the_recording(cx: &mut TestAppContext) {
         click_on(&mut sw, "settings-shortcut-dictation");
         assert!(recording(&page, &mut sw), "tour {round}");
         assert!(grabber.active().is_empty(), "la prise est suspendue");
-        // Sans nouveau rendu : une fenêtre quittée n'en reçoit pas
-        // forcément (Wayland ne rend pas une fenêtre cachée), et la perte
-        // du focus, elle, ne se voit qu'au rendu suivant.
+        // Vérifié aussitôt, avant `settle`. Sur la plateforme de test, le
+        // rendu suit tout de suite la désactivation (refresh, puis
+        // flush_effects dessine) : la perte du focus suffirait ici.
+        // L'observateur de l'activation compte sur les vrais systèmes, où
+        // refresh ne fait que demander une image, que la fenêtre quittée
+        // peut ne pas recevoir.
         sw.deactivate_window();
         assert!(
             !recording(&page, &mut sw),
