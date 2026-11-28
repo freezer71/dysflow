@@ -174,7 +174,9 @@ impl Flow {
             },
             Input::Engine(e) => self.engine(e),
             Input::MicFailed(m) => match self.phase {
-                Phase::Preparing { .. } | Phase::Listening | Phase::Finishing => {
+                // Pendant `Finishing`, le micro est déjà arrêté : seul compte
+                // le texte rendu par `Finished`.
+                Phase::Preparing { .. } | Phase::Listening => {
                     let mut out = self.remember();
                     out.push(Effect::CancelEngine);
                     self.fail(m, out)
@@ -191,7 +193,7 @@ impl Flow {
             }
             Input::Copied => match self.phase.clone() {
                 Phase::Holding(text) => {
-                    let mut out = vec![Effect::WriteClipboard(text)];
+                    let mut out = vec![Effect::Show, Effect::WriteClipboard(text)];
                     out.extend(self.notice());
                     out
                 }
@@ -225,7 +227,12 @@ impl Flow {
                 self.phase = Phase::Finishing;
                 let n = self.next_serial();
                 self.closing_timer = n;
-                vec![Effect::StopMic, Effect::Finish, Effect::After(CLOSING, n)]
+                vec![
+                    Effect::Hide,
+                    Effect::StopMic,
+                    Effect::Finish,
+                    Effect::After(CLOSING, n),
+                ]
             }
             Phase::Finishing => vec![],
         }
@@ -261,6 +268,7 @@ impl Flow {
         let n = self.next_serial();
         self.shown_timer = n;
         self.phase = Phase::Failed(message);
+        out.insert(0, Effect::Show);
         out.push(Effect::After(FAILURE, n));
         out
     }
@@ -347,7 +355,7 @@ impl Flow {
                     return vec![Effect::Hide];
                 }
                 self.kept = true;
-                let mut out = vec![Effect::Remember(text.clone())];
+                let mut out = vec![Effect::Show, Effect::Remember(text.clone())];
                 if self.clipboard_reachable {
                     out.push(Effect::WriteClipboard(text));
                     out.extend(self.notice());
@@ -440,9 +448,9 @@ mod tests {
     fn the_second_press_while_listening_stops_and_closes() {
         let mut f = listening(true);
         let out = f.input(Input::Toggle);
-        assert_eq!(out.len(), 3);
-        assert_eq!(&out[..2], &[Effect::StopMic, Effect::Finish]);
-        assert!(matches!(out[2], Effect::After(d, _) if d == CLOSING));
+        assert_eq!(out.len(), 4);
+        assert_eq!(&out[..3], &[Effect::Hide, Effect::StopMic, Effect::Finish]);
+        assert!(matches!(out[3], Effect::After(d, _) if d == CLOSING));
         assert_eq!(f.phase(), &Phase::Finishing);
         assert_eq!(f.input(Input::Toggle), vec![]);
         assert_eq!(f.phase(), &Phase::Finishing);
@@ -468,15 +476,16 @@ mod tests {
             let n = timer_of(&f.input(Input::Toggle));
             assert_eq!(f.input(Input::Finished(Ok("bonjour".into()))), vec![]);
             let end = f.input(Input::Timer(n));
-            assert_eq!(end.len(), 3);
+            assert_eq!(end.len(), 4);
             assert_eq!(
-                &end[..2],
+                &end[..3],
                 &[
+                    Effect::Show,
                     Effect::Remember("bonjour".into()),
                     Effect::WriteClipboard("bonjour".into())
                 ]
             );
-            assert!(matches!(end[2], Effect::After(d, _) if d == NOTICE));
+            assert!(matches!(end[3], Effect::After(d, _) if d == NOTICE));
             assert_eq!(
                 f.phase(),
                 &Phase::Notice("Texte copié : Ctrl+V pour le coller".into())
@@ -495,12 +504,13 @@ mod tests {
             let n = timer_of(&f.input(Input::Toggle));
             f.input(Input::Finished(Ok("bonjour".into())));
             let end = f.input(Input::Timer(n));
-            assert_eq!(end, vec![Effect::Remember("bonjour".into())]);
+            assert_eq!(end, vec![Effect::Show, Effect::Remember("bonjour".into())]);
             assert_eq!(f.phase(), &Phase::Holding("bonjour".into()));
 
             let copied = f.input(Input::Copied);
-            assert_eq!(copied[0], Effect::WriteClipboard("bonjour".into()));
-            assert!(matches!(copied[1], Effect::After(d, _) if d == NOTICE));
+            assert_eq!(copied[0], Effect::Show);
+            assert_eq!(copied[1], Effect::WriteClipboard("bonjour".into()));
+            assert!(matches!(copied[2], Effect::After(d, _) if d == NOTICE));
             assert!(matches!(f.phase(), Phase::Notice(_)));
         });
     }
@@ -528,8 +538,8 @@ mod tests {
         assert_eq!(f.input(Input::Finished(Ok("un".into()))), vec![]);
         assert_eq!(f.phase(), &Phase::Finishing);
         let end = f.input(Input::Timer(n));
-        assert_eq!(end[0], Effect::Remember("un".into()));
-        assert_eq!(end[1], Effect::WriteClipboard("un".into()));
+        assert_eq!(end[1], Effect::Remember("un".into()));
+        assert_eq!(end[2], Effect::WriteClipboard("un".into()));
 
         // La minuterie avant Finished.
         let mut f = listening(true);
@@ -537,8 +547,8 @@ mod tests {
         assert_eq!(f.input(Input::Timer(n)), vec![]);
         assert_eq!(f.phase(), &Phase::Finishing);
         let end = f.input(Input::Finished(Ok("deux".into())));
-        assert_eq!(end[0], Effect::Remember("deux".into()));
-        assert_eq!(end[1], Effect::WriteClipboard("deux".into()));
+        assert_eq!(end[1], Effect::Remember("deux".into()));
+        assert_eq!(end[2], Effect::WriteClipboard("deux".into()));
     }
 
     #[test]
@@ -547,8 +557,11 @@ mod tests {
             let mut f = Flow::new(true);
             f.input(Input::Toggle);
             let out = f.input(Input::Engine(Event::Failed("modèle absent".into())));
-            assert_eq!(&out[..2], &[Effect::StopMic, Effect::CancelEngine]);
-            assert!(matches!(out[2], Effect::After(d, _) if d == FAILURE));
+            assert_eq!(
+                &out[..3],
+                &[Effect::Show, Effect::StopMic, Effect::CancelEngine]
+            );
+            assert!(matches!(out[3], Effect::After(d, _) if d == FAILURE));
             assert_eq!(
                 f.phase(),
                 &Phase::Failed("La dictée n'a pas pu démarrer : modèle absent".into())
@@ -618,8 +631,11 @@ mod tests {
         f.input(Input::Toggle);
         f.input(Input::ModelMissing);
         let out = f.input(Input::DownloadFailed("réseau coupé".into()));
-        assert_eq!(&out[..2], &[Effect::StopMic, Effect::CancelEngine]);
-        assert!(matches!(out[2], Effect::After(d, _) if d == FAILURE));
+        assert_eq!(
+            &out[..3],
+            &[Effect::Show, Effect::StopMic, Effect::CancelEngine]
+        );
+        assert!(matches!(out[3], Effect::After(d, _) if d == FAILURE));
         assert_eq!(f.phase(), &Phase::Failed("réseau coupé".into()));
         assert_eq!(f.input(Input::Timer(timer_of(&out))), vec![Effect::Hide]);
         assert_eq!(f.phase(), &Phase::Hidden);
@@ -660,10 +676,14 @@ mod tests {
         f.input(partial("Bonjour", ""));
         let out = f.input(Input::MicFailed("micro débranché".into()));
         assert_eq!(
-            &out[..2],
-            &[Effect::Remember("Bonjour".into()), Effect::CancelEngine]
+            &out[..3],
+            &[
+                Effect::Show,
+                Effect::Remember("Bonjour".into()),
+                Effect::CancelEngine
+            ]
         );
-        assert!(matches!(out[2], Effect::After(d, _) if d == FAILURE));
+        assert!(matches!(out[3], Effect::After(d, _) if d == FAILURE));
         assert_eq!(f.phase(), &Phase::Failed("micro débranché".into()));
         // Fermer ensuite ne le retient pas une seconde fois.
         assert_eq!(
@@ -673,12 +693,40 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_microphone_after_the_second_press_keeps_the_text() {
+        let mut f = listening(true);
+        f.input(partial("Bonjour", ""));
+        let n = timer_of(&f.input(Input::Toggle));
+        assert_eq!(f.input(Input::MicFailed("débranché".into())), vec![]);
+        assert_eq!(f.phase(), &Phase::Finishing);
+        assert_eq!(f.input(Input::Finished(Ok("Bonjour".into()))), vec![]);
+        let end = f.input(Input::Timer(n));
+        assert_eq!(end[1], Effect::Remember("Bonjour".into()));
+        assert_eq!(end[2], Effect::WriteClipboard("Bonjour".into()));
+    }
+
+    #[test]
+    fn the_pill_visibility_is_said_by_effects_in_order() {
+        with_ui_lang(UiLang::Fr, || {
+            let mut f = listening(true);
+            let stop = f.input(Input::Toggle);
+            assert_eq!(stop[0], Effect::Hide);
+            let n = timer_of(&stop);
+            f.input(Input::Finished(Ok("a".into())));
+            let end = f.input(Input::Timer(n));
+            assert_eq!(end[0], Effect::Show);
+            assert!(matches!(end.last(), Some(Effect::After(d, _)) if *d == NOTICE));
+        });
+    }
+
+    #[test]
     fn a_failed_reading_is_shown() {
         let mut f = listening(true);
         let n = timer_of(&f.input(Input::Toggle));
         f.input(Input::Timer(n));
         let out = f.input(Input::Finished(Err("lecture ratée".into())));
-        assert!(matches!(out[0], Effect::After(d, _) if d == FAILURE));
+        assert_eq!(out[0], Effect::Show);
+        assert!(matches!(out[1], Effect::After(d, _) if d == FAILURE));
         assert_eq!(f.phase(), &Phase::Failed("lecture ratée".into()));
         assert_eq!(f.input(Input::Timer(timer_of(&out))), vec![Effect::Hide]);
     }
