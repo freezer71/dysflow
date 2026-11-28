@@ -517,6 +517,27 @@ fn dictation_marks_the_app_active_until_the_pill_leaves(cx: &mut TestAppContext)
     assert!(!rig.active(cx));
 }
 
+/// Ruling 13 : une dictée qui repart pendant le départ de la pilule ferme
+/// aussitôt la fenêtre sortante et en ouvre une neuve.
+#[gpui::test]
+fn a_new_dictation_during_the_leave_opens_a_fresh_pill(cx: &mut TestAppContext) {
+    let rig = rig(cx, true);
+    rig.listening(cx);
+    rig.request(DictationRequest::Cancel, cx);
+    let leaving = rig.controller.read_with(cx, |c, _| c.pill()).unwrap();
+    assert_eq!(cx.windows().len(), 1, "la pilule part encore");
+    rig.press(cx);
+    assert_eq!(rig.opened.get(), 2, "une pilule neuve");
+    assert_eq!(cx.windows().len(), 1, "la sortante est fermée");
+    let fresh = rig.controller.read_with(cx, |c, _| c.pill()).unwrap();
+    assert_ne!(leaving, fresh);
+    rig.settle(cx, "l'écoute", |r, cx| r.phase(cx) == Phase::Listening);
+    // La fermeture de l'ancienne ne ferme pas la neuve.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+}
+
 #[gpui::test]
 fn reading_pauses_when_dictation_starts(cx: &mut TestAppContext) {
     let rig = rig(cx, true);
