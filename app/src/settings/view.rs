@@ -838,12 +838,11 @@ impl SettingsPage {
                 first,
                 tr!("Dictate", "Dicter"),
                 Some(texts::dictation_command_detail()),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(field)
-                    .child(copy),
+                div().flex().items_center().gap(px(8.0)).child(field).child(
+                    div()
+                        .debug_selector(|| "settings-shortcut-dictation-copy".to_string())
+                        .child(copy),
+                ),
             );
         }
         setting_row(
@@ -1126,7 +1125,11 @@ impl SettingsPage {
                         .debug_selector(|| "settings-microphone-consent".to_string())
                         .child(value_text(p, texts::consent(self.consent()).into(), 0.0)),
                 )
-                .child(open)
+                .child(
+                    div()
+                        .debug_selector(|| "settings-open-microphone-settings".to_string())
+                        .child(open),
+                )
                 .into_any_element()
         } else {
             div()
