@@ -30,15 +30,18 @@ pub mod window;
 
 use std::borrow::Cow;
 use std::io::Write;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use dysflow::config::{Config, Theme};
 use dysflow::reader::build::app_reader;
 use dysflow::reader::handle::ReaderHandle;
-use gpui::{App, AssetSource, SharedString};
+use gpui::{App, AppContext, AssetSource, SharedString};
 
+use crate::instance::protocol::{Answer, Order};
+use crate::instance::{Claim, Primary, Secondary, ANSWER_WAIT, SEND_TIMEOUT};
+use crate::launch::{Election, Launch, Mode};
 use crate::session::Session;
+use crate::shell::{AppShell, ShellInput};
 
 // Les icônes de la barre qui ne sont pas dans le jeu par défaut de
 // gpui-component (`FolderOpen` et `Settings` y sont déjà). Le transport,
@@ -197,28 +200,121 @@ fn exit_without_window(err: &str) -> ! {
     std::process::exit(code)
 }
 
-/// Ouvre l'application et sa fenêtre principale ; `path` (l'argument de la
-/// ligne de commande) s'ouvre aussitôt, sans bloquer l'interface (voir
-/// `MainWindow::new`). La fenêtre ouverte, l'installation de la voix est
-/// demandée au cœur (`startup::first_launch`) : la voix de repli lit en
-/// attendant. La dernière fenêtre fermée quitte l'app. Sans fenêtre
-/// possible (pas de GPU, pas d'écran) : `startup::no_gpu_message` sur la
-/// sortie d'erreur (et, sous Windows, sans console, dans une boîte du
+/// Le message d'une seconde instance, ou d'un lancement qui s'arrête : sur
+/// la sortie d'erreur et, sous Windows sans console, dans une boîte du
+/// système ; puis la sortie avec `code`.
+fn finish(code: i32, message: Option<String>) -> ! {
+    if let Some(message) = message {
+        let _ = writeln!(std::io::stderr(), "{message}");
+        startup::system_alert(&message);
+    }
+    std::process::exit(code)
+}
+
+/// L'élection de l'instance unique, sous Linux et Windows seulement (le Mac
+/// n'en a pas : son app reste celle d'aujourd'hui). Impossible (pas de
+/// dossier, socket refusée…) : une ligne sur la sortie d'erreur, et l'app
+/// tourne sans instance unique.
+fn elect() -> Election<Primary, Secondary> {
+    if !cfg!(any(target_os = "linux", windows)) {
+        return Election::Alone;
+    }
+    let claimed = match instance::Endpoint::for_user() {
+        Some(endpoint) => instance::claim(&endpoint),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            dysflow::tr!(
+                "no folder for the instance",
+                "aucun dossier pour l'instance"
+            ),
+        )),
+    };
+    match claimed {
+        Ok(Claim::Primary(primary)) => Election::Primary(primary),
+        Ok(Claim::Secondary(secondary)) => Election::Secondary(secondary),
+        Err(err) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{}",
+                dysflow::tr!(
+                    en = "dysflow: no single instance ({}): this launch runs on its own",
+                    fr = "dysflow : pas d'instance unique ({}) : ce lancement tourne seul",
+                    err
+                )
+            );
+            Election::Alone
+        }
+    }
+}
+
+/// Démarre l'app selon `launch`.
+///
+/// Sous Linux et Windows, une seule app tourne par utilisateur : un second
+/// lancement passe son ordre (ramener le lecteur, ouvrir un fichier, dicter)
+/// à la première et sort avec le code d'`launch::outcome`. La première
+/// répond aux ordres dès son élection, avant même GPUI : un ordre arrivé
+/// pendant le démarrage attend (`instance::ANSWER_WAIT` au plus) que l'app
+/// soit prête. L'icône de la zone de notification démarre ensuite, et
+/// `AppShell` décide de la vie de l'app (`Presence`) : le lecteur fermé,
+/// l'app reste tant que l'icône est là. `--en-fond` démarre sans fenêtre.
+///
+/// Sur le Mac, ni instance unique ni icône (`TrayStatus::Unsupported`) :
+/// le lecteur s'ouvre, et le fermer quitte, comme avant.
+///
+/// À l'ouverture du lecteur, l'installation de la voix est demandée au cœur
+/// (`startup::first_launch`) : la voix de repli lit en attendant. Sans
+/// fenêtre possible (pas de GPU, pas d'écran) : `startup::no_gpu_message`
+/// sur la sortie d'erreur (et, sous Windows, sans console, dans une boîte du
 /// système), et le code de sortie 1.
-pub fn run(path: Option<PathBuf>) {
+pub fn run(launch: Launch) {
     // Avant tout, avant le moindre fil : ONNX Runtime lit cette variable à
     // son premier environnement (voir `tts::kokoro::onnx::NO_TELEMETRY`).
     // Édition 2021 : `set_var` n'est pas `unsafe`, mais n'est sûr que sans
     // autre fil qui lirait l'environnement. Ici aucun n'existe encore : ni
-    // le fil du lecteur (`ReaderHandle::spawn`, plus bas), ni ceux de GPUI
-    // (`application()`), ni ceux d'un téléchargement.
+    // celui de l'instance (`Primary::serve`, plus bas), ni le fil du lecteur
+    // (`ReaderHandle::spawn`), ni ceux de GPUI (`application()`), ni ceux
+    // d'un téléchargement.
     std::env::set_var("ORT_DISABLE_TELEMETRY", "1");
-    // La langue et le thème se lisent avant la fenêtre : elle s'ouvre
-    // directement dans les bons, sans changer sous les yeux. Un petit
-    // fichier lu une fois, avant que l'interface n'existe ; le lecteur
-    // reçoit la même lecture.
+    // La langue de l'interface, pour les messages d'une seconde instance :
+    // la configuration est lue une fois, ici, et reservira plus bas.
     let loaded = Config::load();
     dysflow::i18n::set_ui_lang(settings::ui_lang_for(&loaded.0.app.ui_language));
+    let primary = match launch::start(&launch, elect()) {
+        launch::Start::Run(primary) => primary,
+        launch::Start::Send(secondary, order) => {
+            let (code, message) = launch::outcome(secondary.send(&order, SEND_TIMEOUT));
+            finish(code, message)
+        }
+        launch::Start::Exit(code, message) => finish(code, message),
+    };
+    // Les ordres et les événements de l'icône, des autres fils vers GPUI. Le
+    // canal existe avant GPUI : un ordre reçu pendant le démarrage y attend.
+    let (inputs, received) = async_channel::unbounded::<ShellInput>();
+    if let Some(primary) = primary {
+        let inputs = inputs.clone();
+        let served = primary.serve(move |order| {
+            let busy =
+                || Answer::Error(dysflow::tr!("Dysflow is busy", "Dysflow est occupé").into());
+            let (reply, answer) = std::sync::mpsc::sync_channel(1);
+            if inputs.try_send(ShellInput::Order(order, reply)).is_err() {
+                return busy();
+            }
+            answer.recv_timeout(ANSWER_WAIT).unwrap_or_else(|_| busy())
+        });
+        if let Err(err) = served {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{}",
+                dysflow::tr!(
+                    en = "dysflow: the instance cannot listen ({})",
+                    fr = "dysflow : l'instance ne peut pas écouter ({})",
+                    err
+                )
+            );
+        }
+    }
+    // Le thème se lit avant la fenêtre : elle s'ouvre directement dans le
+    // bon, sans changer sous les yeux. Le lecteur reçoit la même lecture.
     let theme = loaded.0.app.theme;
     // `AppCompute::default()` : Kokoro MLX en Rust avec la feature `mlx`
     // (Mac), Kokoro ONNX avec `onnx`, sinon la voix du système seule.
@@ -255,35 +351,85 @@ pub fn run(path: Option<PathBuf>) {
             // vrais réglages.
             desktop::install_platform(cx);
             remember_position_on_quit(Arc::clone(&session), cx);
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
+            let events: tray::TrayEvents = {
+                let inputs = inputs.clone();
+                Arc::new(move |event| {
+                    // L'app partie, l'événement n'a plus de destinataire.
+                    let _ = inputs.try_send(ShellInput::Tray(event));
+                })
+            };
+            // Le seul émetteur restant est chez l'instance et l'icône : sans
+            // elles (le Mac), le canal se ferme et sa lecture s'arrête.
+            drop(inputs);
+            let (handle, status) = tray::start(tray::menu(false, false), events);
+            let shell = cx.new(|cx| {
+                let mut shell = AppShell::new(
+                    Arc::clone(&session),
+                    handle,
+                    status,
+                    autostart::for_this_system(),
+                    cx,
+                );
+                let session = Arc::clone(&session);
+                shell.set_on_reader_opened(move |main, cx| {
+                    // Seulement une fois le lecteur là : sans lui, télécharger
+                    // un modèle de voix ne servirait à rien.
+                    let reply = startup::first_launch(&session);
+                    main.update(cx, |m, cx| {
+                        m.watch_voice_setup(reply, cx);
+                        // Les vraies sorties audio : ici seulement, les essais
+                        // n'en énumèrent jamais.
+                        m.bar().clone().update(cx, |bar, cx| {
+                            bar.set_output_source(
+                                Arc::new(dysflow::audio::player::output_devices),
+                                cx,
+                            )
+                        });
+                    });
+                });
+                shell
+            });
+            let weak = shell.downgrade();
+            cx.spawn(async move |cx| {
+                while let Ok(input) = received.recv().await {
+                    if weak.update(cx, |s, cx| s.input(input, cx)).is_err() {
+                        break;
+                    }
                 }
             })
             .detach();
-            let opened = shell::open_reader(Arc::clone(&session), path, cx);
-            // Ici, l'échec de la fenêtre est une erreur rendue : Metal
-            // (« accessing a compatible Metal device »), wgpu sous Linux,
-            // Windows démarré sans tête (par SSH : « cannot open windows
-            // while headless »). L'absence de DirectX, elle, est une panique
-            // au démarrage (crochet plus haut). `cx.quit()` ne rendrait pas
-            // de code 1 (sous macOS, `terminate:` sort avec 0) : on sort ici.
-            let main = match opened {
-                Ok((_, main)) => main,
-                Err(err) => exit_without_window(&err),
-            };
-            // Seulement une fois la fenêtre là : sans elle, télécharger un
-            // modèle de voix ne servirait à rien.
-            let reply = startup::first_launch(&session);
-            main.update(cx, |m, cx| {
-                m.watch_voice_setup(reply, cx);
-                // Les vraies sorties audio : ici seulement, les essais
-                // n'en énumèrent jamais.
-                m.bar().clone().update(cx, |bar, cx| {
-                    bar.set_output_source(Arc::new(dysflow::audio::player::output_devices), cx)
-                });
+            shell.update(cx, |shell, cx| {
+                match launch.mode {
+                    Mode::Window => {
+                        // Ici, l'échec de la fenêtre est une erreur rendue :
+                        // Metal (« accessing a compatible Metal device »),
+                        // wgpu sous Linux, Windows démarré sans tête (par
+                        // SSH : « cannot open windows while headless »).
+                        // L'absence de DirectX, elle, est une panique au
+                        // démarrage (crochet plus haut). `cx.quit()` ne
+                        // rendrait pas de code 1 (sous macOS, `terminate:`
+                        // sort avec 0) : on sort ici.
+                        if let Err(err) = shell.show_reader(launch.path.clone(), cx) {
+                            exit_without_window(&err);
+                        }
+                    }
+                    // Sans fenêtre : l'icône seule, si elle vient.
+                    Mode::Background => {}
+                    Mode::Dictate => {
+                        if let (_, Some(message)) =
+                            launch::outcome(Ok(shell.order(Order::Dictate, cx)))
+                        {
+                            let _ = writeln!(std::io::stderr(), "{message}");
+                        }
+                    }
+                    // `launch::start` sort avant GPUI : rien à annuler.
+                    Mode::CancelDictation => {}
+                }
+                // La règle de présence, une première fois : sans elle,
+                // l'attente de l'hôte de l'icône (`Starting`) n'aurait aucun
+                // minuteur, et le Mac sans lecteur ne quitterait pas.
+                shell.evaluate(cx);
             });
-            cx.activate(true);
         });
 }
 

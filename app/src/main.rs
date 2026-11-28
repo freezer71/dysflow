@@ -4,6 +4,18 @@
 // journaux et les paniques s'y lisent.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use std::io::Write;
+
+use dysflow_app::{launch, startup};
+
 fn main() {
-    dysflow_app::run(std::env::args_os().nth(1).map(std::path::PathBuf::from));
+    match launch::parse(std::env::args_os().skip(1)) {
+        Ok(launch) => dysflow_app::run(launch),
+        // Des arguments refusés : le message, puis le code 2 (l'usage).
+        Err(message) => {
+            let _ = writeln!(std::io::stderr(), "{message}");
+            startup::system_alert(&message);
+            std::process::exit(2)
+        }
+    }
 }
