@@ -1,0 +1,707 @@
+//! La marche de la dictée : des entrées, un état, des effets à exécuter.
+//!
+//! Port de `DictationController.swift` sans fenêtre ni fil. Le contrôleur
+//! (GPUI) envoie des `Input`, exécute les `Effect` rendus dans l'ordre, et la
+//! pilule dessine `phase()` et `transcript()`.
+
+use dysflow::stt::dictation::Event;
+use std::time::Duration;
+
+/// Le message « Texte copié » reste affiché ce temps.
+pub const NOTICE: Duration = Duration::from_millis(1800);
+/// Un échec reste affiché ce temps.
+pub const FAILURE: Duration = Duration::from_secs(4);
+/// La pilule se ferme pendant ce temps avant de rendre le texte.
+pub const CLOSING: Duration = Duration::from_millis(400);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Phase {
+    Hidden,
+    /// Le moteur se prépare ; `download` : la fraction si le modèle se télécharge.
+    Preparing {
+        download: Option<f32>,
+    },
+    Listening,
+    Finishing,
+    /// Le texte reste dans la pilule avec « Copier » (le plancher Wayland).
+    Holding(String),
+    Notice(String),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Transcript {
+    pub committed: String,
+    pub pending: String,
+}
+
+impl Transcript {
+    /// Les deux textes joints, espaces rognées.
+    pub fn text(&self) -> String {
+        format!("{} {}", self.committed.trim(), self.pending.trim())
+            .trim()
+            .to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    Toggle,
+    Cancel,
+    ModelMissing,
+    Download(f32),
+    DownloadFailed(String),
+    Engine(Event),
+    MicFailed(String),
+    Finished(Result<String, String>),
+    Copied,
+    Timer(u64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    Show,
+    Hide,
+    PauseReading,
+    Download,
+    StartEngine,
+    StopMic,
+    Finish,
+    CancelEngine,
+    WriteClipboard(String),
+    After(Duration, u64),
+    Remember(String),
+}
+
+pub struct Flow {
+    clipboard_reachable: bool,
+    phase: Phase,
+    transcript: Transcript,
+    /// Le dernier numéro de minuterie donné ; une minuterie d'un autre numéro
+    /// que celui attendu est ignorée.
+    serial: u64,
+    /// Le numéro attendu pour fermer la pilule (`Notice`, `Failed`).
+    shown_timer: u64,
+    /// Le numéro de la minuterie `CLOSING` en cours.
+    closing_timer: u64,
+    closed: bool,
+    finished: Option<Result<String, String>>,
+    ready: bool,
+    loading: bool,
+    kept: bool,
+    load_time: Option<Duration>,
+    latency: Option<Duration>,
+    memory: Option<u64>,
+}
+
+impl Flow {
+    pub fn new(clipboard_reachable: bool) -> Self {
+        Flow {
+            clipboard_reachable,
+            phase: Phase::Hidden,
+            transcript: Transcript::default(),
+            serial: 0,
+            shown_timer: 0,
+            closing_timer: 0,
+            closed: false,
+            finished: None,
+            ready: false,
+            loading: false,
+            kept: false,
+            load_time: None,
+            latency: None,
+            memory: None,
+        }
+    }
+
+    pub fn phase(&self) -> &Phase {
+        &self.phase
+    }
+
+    pub fn transcript(&self) -> &Transcript {
+        &self.transcript
+    }
+
+    pub fn load_time(&self) -> Option<Duration> {
+        self.load_time
+    }
+
+    pub fn latency(&self) -> Option<Duration> {
+        self.latency
+    }
+
+    pub fn memory(&self) -> Option<u64> {
+        self.memory
+    }
+
+    /// Le modèle est en cours de chargement (le sablier de la pilule).
+    pub fn loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn input(&mut self, i: Input) -> Vec<Effect> {
+        match i {
+            Input::Toggle => self.toggle(),
+            Input::Cancel => self.cancel(),
+            Input::ModelMissing => {
+                if matches!(self.phase, Phase::Preparing { download: None }) {
+                    self.phase = Phase::Preparing {
+                        download: Some(0.0),
+                    };
+                    vec![Effect::Download]
+                } else {
+                    vec![]
+                }
+            }
+            Input::Download(f) => match self.phase {
+                Phase::Preparing { download: Some(_) } if f >= 1.0 => {
+                    self.phase = Phase::Preparing { download: None };
+                    vec![Effect::StartEngine]
+                }
+                Phase::Preparing { download: Some(_) } => {
+                    self.phase = Phase::Preparing {
+                        download: Some(f.max(0.0)),
+                    };
+                    vec![]
+                }
+                _ => vec![],
+            },
+            Input::DownloadFailed(m) => match self.phase {
+                Phase::Preparing { .. } => {
+                    self.fail(m, vec![Effect::StopMic, Effect::CancelEngine])
+                }
+                _ => vec![],
+            },
+            Input::Engine(e) => self.engine(e),
+            Input::MicFailed(m) => match self.phase {
+                Phase::Preparing { .. } | Phase::Listening | Phase::Finishing => {
+                    let mut out = self.remember();
+                    out.push(Effect::CancelEngine);
+                    self.fail(m, out)
+                }
+                _ => vec![],
+            },
+            Input::Finished(r) => {
+                if self.phase == Phase::Finishing && self.finished.is_none() {
+                    self.finished = Some(r);
+                    self.hand_over()
+                } else {
+                    vec![]
+                }
+            }
+            Input::Copied => match self.phase.clone() {
+                Phase::Holding(text) => {
+                    let mut out = vec![Effect::WriteClipboard(text)];
+                    out.extend(self.notice());
+                    out
+                }
+                _ => vec![],
+            },
+            Input::Timer(n) => self.timer(n),
+        }
+    }
+
+    fn toggle(&mut self) -> Vec<Effect> {
+        match self.phase {
+            Phase::Hidden | Phase::Notice(_) | Phase::Failed(_) | Phase::Holding(_) => {
+                self.serial += 1;
+                self.transcript = Transcript::default();
+                self.closed = false;
+                self.finished = None;
+                self.ready = false;
+                self.loading = false;
+                self.kept = false;
+                self.load_time = None;
+                self.latency = None;
+                self.memory = None;
+                self.phase = Phase::Preparing { download: None };
+                vec![Effect::Show, Effect::PauseReading, Effect::StartEngine]
+            }
+            Phase::Preparing { .. } => {
+                self.phase = Phase::Hidden;
+                vec![Effect::StopMic, Effect::CancelEngine, Effect::Hide]
+            }
+            Phase::Listening => {
+                self.phase = Phase::Finishing;
+                let n = self.next_serial();
+                self.closing_timer = n;
+                vec![Effect::StopMic, Effect::Finish, Effect::After(CLOSING, n)]
+            }
+            Phase::Finishing => vec![],
+        }
+    }
+
+    fn cancel(&mut self) -> Vec<Effect> {
+        if self.phase == Phase::Hidden {
+            return vec![];
+        }
+        let mut out = self.remember();
+        self.phase = Phase::Hidden;
+        self.finished = None;
+        out.extend([Effect::StopMic, Effect::CancelEngine, Effect::Hide]);
+        out
+    }
+
+    /// `Remember` du texte dit, une seule fois par dictée.
+    fn remember(&mut self) -> Vec<Effect> {
+        let text = self.transcript.text();
+        if self.kept || text.is_empty() {
+            return vec![];
+        }
+        self.kept = true;
+        vec![Effect::Remember(text)]
+    }
+
+    fn next_serial(&mut self) -> u64 {
+        self.serial += 1;
+        self.serial
+    }
+
+    fn fail(&mut self, message: String, mut out: Vec<Effect>) -> Vec<Effect> {
+        let n = self.next_serial();
+        self.shown_timer = n;
+        self.phase = Phase::Failed(message);
+        out.push(Effect::After(FAILURE, n));
+        out
+    }
+
+    fn notice(&mut self) -> Vec<Effect> {
+        let n = self.next_serial();
+        self.shown_timer = n;
+        self.phase = Phase::Notice(
+            dysflow::tr!(
+                "Text copied: press Ctrl+V to paste",
+                "Texte copié : Ctrl+V pour le coller"
+            )
+            .to_string(),
+        );
+        vec![Effect::After(NOTICE, n)]
+    }
+
+    fn engine(&mut self, e: Event) -> Vec<Effect> {
+        if !matches!(
+            self.phase,
+            Phase::Preparing { .. } | Phase::Listening | Phase::Finishing
+        ) {
+            return vec![];
+        }
+        match e {
+            Event::Loading => self.loading = true,
+            Event::Loaded(d) => {
+                self.loading = false;
+                self.load_time = Some(d);
+            }
+            Event::Ready => {
+                self.loading = false;
+                self.ready = true;
+                if matches!(self.phase, Phase::Preparing { .. }) {
+                    self.phase = Phase::Listening;
+                }
+            }
+            Event::Partial { committed, pending } => {
+                self.transcript = Transcript { committed, pending };
+            }
+            Event::Committed { delay, .. } => self.latency = Some(delay),
+            Event::Memory(b) => self.memory = Some(b),
+            Event::Ended { .. } => {}
+            Event::Failed(m) => {
+                if !self.ready {
+                    self.loading = false;
+                    let message = dysflow::tr!(
+                        en = "Dictation couldn't start: {}",
+                        fr = "La dictée n'a pas pu démarrer : {}",
+                        m
+                    );
+                    return self.fail(message, vec![Effect::StopMic, Effect::CancelEngine]);
+                }
+            }
+        }
+        vec![]
+    }
+
+    fn timer(&mut self, n: u64) -> Vec<Effect> {
+        match self.phase {
+            Phase::Finishing if n == self.closing_timer => {
+                self.closed = true;
+                self.hand_over()
+            }
+            Phase::Notice(_) | Phase::Failed(_) if n == self.shown_timer => {
+                self.phase = Phase::Hidden;
+                vec![Effect::Hide]
+            }
+            _ => vec![],
+        }
+    }
+
+    /// Rend le texte quand la fin de la lecture et la fermeture de la pilule
+    /// sont toutes deux arrivées, dans l'ordre qu'on voudra.
+    fn hand_over(&mut self) -> Vec<Effect> {
+        if !self.closed || self.finished.is_none() {
+            return vec![];
+        }
+        match self.finished.take() {
+            Some(Ok(text)) => {
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    self.phase = Phase::Hidden;
+                    return vec![Effect::Hide];
+                }
+                self.kept = true;
+                let mut out = vec![Effect::Remember(text.clone())];
+                if self.clipboard_reachable {
+                    out.push(Effect::WriteClipboard(text));
+                    out.extend(self.notice());
+                } else {
+                    self.phase = Phase::Holding(text);
+                }
+                out
+            }
+            Some(Err(m)) => self.fail(m, vec![]),
+            None => vec![],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dysflow::i18n::{with_ui_lang, UiLang};
+
+    fn timer_of(effects: &[Effect]) -> u64 {
+        effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::After(_, n) => Some(*n),
+                _ => None,
+            })
+            .expect("une minuterie")
+    }
+
+    fn partial(committed: &str, pending: &str) -> Input {
+        Input::Engine(Event::Partial {
+            committed: committed.into(),
+            pending: pending.into(),
+        })
+    }
+
+    /// Une dictée à l'écoute.
+    fn listening(clipboard: bool) -> Flow {
+        let mut f = Flow::new(clipboard);
+        f.input(Input::Toggle);
+        f.input(Input::Engine(Event::Ready));
+        assert_eq!(f.phase(), &Phase::Listening);
+        f
+    }
+
+    #[test]
+    fn a_first_press_shows_the_pill_and_starts_the_engine() {
+        let mut f = Flow::new(true);
+        let out = f.input(Input::Toggle);
+        assert_eq!(
+            out,
+            vec![Effect::Show, Effect::PauseReading, Effect::StartEngine]
+        );
+        assert_eq!(f.phase(), &Phase::Preparing { download: None });
+    }
+
+    #[test]
+    fn a_second_press_while_loading_cancels_without_writing_anything() {
+        let mut f = Flow::new(true);
+        f.input(Input::Toggle);
+        let out = f.input(Input::Toggle);
+        assert_eq!(
+            out,
+            vec![Effect::StopMic, Effect::CancelEngine, Effect::Hide]
+        );
+        assert_eq!(f.phase(), &Phase::Hidden);
+        assert!(!out
+            .iter()
+            .any(|e| matches!(e, Effect::WriteClipboard(_) | Effect::Remember(_))));
+        // Un résultat qui arrive après coup n'écrit rien non plus.
+        assert_eq!(f.input(Input::Finished(Ok("texte".into()))), vec![]);
+        assert_eq!(f.phase(), &Phase::Hidden);
+    }
+
+    #[test]
+    fn a_second_press_while_downloading_cancels_too() {
+        let mut f = Flow::new(true);
+        f.input(Input::Toggle);
+        f.input(Input::ModelMissing);
+        let out = f.input(Input::Toggle);
+        assert_eq!(
+            out,
+            vec![Effect::StopMic, Effect::CancelEngine, Effect::Hide]
+        );
+        assert_eq!(f.phase(), &Phase::Hidden);
+        assert_eq!(f.input(Input::Download(1.0)), vec![]);
+    }
+
+    #[test]
+    fn the_second_press_while_listening_stops_and_closes() {
+        let mut f = listening(true);
+        let out = f.input(Input::Toggle);
+        assert_eq!(out.len(), 3);
+        assert_eq!(&out[..2], &[Effect::StopMic, Effect::Finish]);
+        assert!(matches!(out[2], Effect::After(d, _) if d == CLOSING));
+        assert_eq!(f.phase(), &Phase::Finishing);
+        assert_eq!(f.input(Input::Toggle), vec![]);
+        assert_eq!(f.phase(), &Phase::Finishing);
+    }
+
+    #[test]
+    fn an_empty_dictation_leaves_the_clipboard_alone() {
+        let mut f = Flow::new(true);
+        f.input(Input::Toggle);
+        f.input(Input::Engine(Event::Ready));
+        let stop = f.input(Input::Toggle);
+        let n = timer_of(&stop);
+        f.input(Input::Finished(Ok("  ".into())));
+        let end = f.input(Input::Timer(n));
+        assert_eq!(end, vec![Effect::Hide]);
+        assert_eq!(f.phase(), &Phase::Hidden);
+    }
+
+    #[test]
+    fn where_the_clipboard_is_reachable_the_text_is_copied_and_said() {
+        with_ui_lang(UiLang::Fr, || {
+            let mut f = listening(true);
+            let n = timer_of(&f.input(Input::Toggle));
+            assert_eq!(f.input(Input::Finished(Ok("bonjour".into()))), vec![]);
+            let end = f.input(Input::Timer(n));
+            assert_eq!(end.len(), 3);
+            assert_eq!(
+                &end[..2],
+                &[
+                    Effect::Remember("bonjour".into()),
+                    Effect::WriteClipboard("bonjour".into())
+                ]
+            );
+            assert!(matches!(end[2], Effect::After(d, _) if d == NOTICE));
+            assert_eq!(
+                f.phase(),
+                &Phase::Notice("Texte copié : Ctrl+V pour le coller".into())
+            );
+            // La minuterie du message ferme la pilule.
+            let m = timer_of(&end);
+            assert_eq!(f.input(Input::Timer(m)), vec![Effect::Hide]);
+            assert_eq!(f.phase(), &Phase::Hidden);
+        });
+    }
+
+    #[test]
+    fn on_wayland_the_text_waits_in_the_pill_until_copy() {
+        with_ui_lang(UiLang::Fr, || {
+            let mut f = listening(false);
+            let n = timer_of(&f.input(Input::Toggle));
+            f.input(Input::Finished(Ok("bonjour".into())));
+            let end = f.input(Input::Timer(n));
+            assert_eq!(end, vec![Effect::Remember("bonjour".into())]);
+            assert_eq!(f.phase(), &Phase::Holding("bonjour".into()));
+
+            let copied = f.input(Input::Copied);
+            assert_eq!(copied[0], Effect::WriteClipboard("bonjour".into()));
+            assert!(matches!(copied[1], Effect::After(d, _) if d == NOTICE));
+            assert!(matches!(f.phase(), Phase::Notice(_)));
+        });
+    }
+
+    #[test]
+    fn a_press_while_holding_starts_a_new_dictation() {
+        let mut f = listening(false);
+        let n = timer_of(&f.input(Input::Toggle));
+        f.input(Input::Finished(Ok("bonjour".into())));
+        f.input(Input::Timer(n));
+        let out = f.input(Input::Toggle);
+        assert_eq!(
+            out,
+            vec![Effect::Show, Effect::PauseReading, Effect::StartEngine]
+        );
+        assert_eq!(f.phase(), &Phase::Preparing { download: None });
+        assert_eq!(f.transcript().text(), "");
+    }
+
+    #[test]
+    fn the_text_is_handed_over_only_after_the_pill_has_closed() {
+        // Finished avant la minuterie.
+        let mut f = listening(true);
+        let n = timer_of(&f.input(Input::Toggle));
+        assert_eq!(f.input(Input::Finished(Ok("un".into()))), vec![]);
+        assert_eq!(f.phase(), &Phase::Finishing);
+        let end = f.input(Input::Timer(n));
+        assert_eq!(end[0], Effect::Remember("un".into()));
+        assert_eq!(end[1], Effect::WriteClipboard("un".into()));
+
+        // La minuterie avant Finished.
+        let mut f = listening(true);
+        let n = timer_of(&f.input(Input::Toggle));
+        assert_eq!(f.input(Input::Timer(n)), vec![]);
+        assert_eq!(f.phase(), &Phase::Finishing);
+        let end = f.input(Input::Finished(Ok("deux".into())));
+        assert_eq!(end[0], Effect::Remember("deux".into()));
+        assert_eq!(end[1], Effect::WriteClipboard("deux".into()));
+    }
+
+    #[test]
+    fn a_load_failure_is_shown_then_the_pill_leaves() {
+        with_ui_lang(UiLang::Fr, || {
+            let mut f = Flow::new(true);
+            f.input(Input::Toggle);
+            let out = f.input(Input::Engine(Event::Failed("modèle absent".into())));
+            assert_eq!(&out[..2], &[Effect::StopMic, Effect::CancelEngine]);
+            assert!(matches!(out[2], Effect::After(d, _) if d == FAILURE));
+            assert_eq!(
+                f.phase(),
+                &Phase::Failed("La dictée n'a pas pu démarrer : modèle absent".into())
+            );
+            let n = timer_of(&out);
+            assert_eq!(f.input(Input::Timer(n)), vec![Effect::Hide]);
+            assert_eq!(f.phase(), &Phase::Hidden);
+        });
+    }
+
+    #[test]
+    fn a_failure_after_ready_does_not_stop_the_dictation() {
+        let mut f = listening(true);
+        let out = f.input(Input::Engine(Event::Failed("énoncé illisible".into())));
+        assert_eq!(out, vec![]);
+        assert_eq!(f.phase(), &Phase::Listening);
+    }
+
+    #[test]
+    fn a_timer_from_an_earlier_dictation_is_ignored() {
+        let mut f = Flow::new(true);
+        f.input(Input::Toggle);
+        let out = f.input(Input::Engine(Event::Failed("x".into())));
+        let old = timer_of(&out);
+        // Une nouvelle dictée démarre avant la minuterie de l'échec.
+        f.input(Input::Toggle);
+        f.input(Input::Engine(Event::Ready));
+        assert_eq!(f.input(Input::Timer(old)), vec![]);
+        assert_eq!(f.phase(), &Phase::Listening);
+        // Et un message en cours n'est pas fermé par une vieille minuterie.
+        let mut f = listening(true);
+        let n = timer_of(&f.input(Input::Toggle));
+        f.input(Input::Finished(Ok("a".into())));
+        let notice = f.input(Input::Timer(n));
+        let m = timer_of(&notice);
+        assert_eq!(f.input(Input::Timer(m + 100)), vec![]);
+        assert!(matches!(f.phase(), Phase::Notice(_)));
+    }
+
+    #[test]
+    fn a_missing_model_downloads_then_starts_listening() {
+        let mut f = Flow::new(true);
+        f.input(Input::Toggle);
+        assert_eq!(f.input(Input::ModelMissing), vec![Effect::Download]);
+        assert_eq!(
+            f.phase(),
+            &Phase::Preparing {
+                download: Some(0.0)
+            }
+        );
+        assert_eq!(f.input(Input::Download(0.42)), vec![]);
+        assert_eq!(
+            f.phase(),
+            &Phase::Preparing {
+                download: Some(0.42)
+            }
+        );
+        assert_eq!(f.input(Input::Download(1.0)), vec![Effect::StartEngine]);
+        assert_eq!(f.phase(), &Phase::Preparing { download: None });
+        f.input(Input::Engine(Event::Ready));
+        assert_eq!(f.phase(), &Phase::Listening);
+    }
+
+    #[test]
+    fn a_failed_download_is_shown_like_a_load_failure() {
+        let mut f = Flow::new(true);
+        f.input(Input::Toggle);
+        f.input(Input::ModelMissing);
+        let out = f.input(Input::DownloadFailed("réseau coupé".into()));
+        assert_eq!(&out[..2], &[Effect::StopMic, Effect::CancelEngine]);
+        assert!(matches!(out[2], Effect::After(d, _) if d == FAILURE));
+        assert_eq!(f.phase(), &Phase::Failed("réseau coupé".into()));
+        assert_eq!(f.input(Input::Timer(timer_of(&out))), vec![Effect::Hide]);
+        assert_eq!(f.phase(), &Phase::Hidden);
+    }
+
+    #[test]
+    fn cancel_remembers_what_was_said() {
+        let mut f = listening(true);
+        f.input(partial("Bonjour", "tout le"));
+        assert_eq!(f.transcript().text(), "Bonjour tout le");
+        let out = f.input(Input::Cancel);
+        assert_eq!(
+            out,
+            vec![
+                Effect::Remember("Bonjour tout le".into()),
+                Effect::StopMic,
+                Effect::CancelEngine,
+                Effect::Hide
+            ]
+        );
+        assert_eq!(f.phase(), &Phase::Hidden);
+        assert_eq!(f.input(Input::Cancel), vec![]);
+    }
+
+    #[test]
+    fn cancel_without_words_remembers_nothing() {
+        let mut f = listening(true);
+        let out = f.input(Input::Cancel);
+        assert_eq!(
+            out,
+            vec![Effect::StopMic, Effect::CancelEngine, Effect::Hide]
+        );
+    }
+
+    #[test]
+    fn a_lost_microphone_is_shown_and_keeps_what_was_said() {
+        let mut f = listening(true);
+        f.input(partial("Bonjour", ""));
+        let out = f.input(Input::MicFailed("micro débranché".into()));
+        assert_eq!(
+            &out[..2],
+            &[Effect::Remember("Bonjour".into()), Effect::CancelEngine]
+        );
+        assert!(matches!(out[2], Effect::After(d, _) if d == FAILURE));
+        assert_eq!(f.phase(), &Phase::Failed("micro débranché".into()));
+        // Fermer ensuite ne le retient pas une seconde fois.
+        assert_eq!(
+            f.input(Input::Cancel),
+            vec![Effect::StopMic, Effect::CancelEngine, Effect::Hide]
+        );
+    }
+
+    #[test]
+    fn a_failed_reading_is_shown() {
+        let mut f = listening(true);
+        let n = timer_of(&f.input(Input::Toggle));
+        f.input(Input::Timer(n));
+        let out = f.input(Input::Finished(Err("lecture ratée".into())));
+        assert!(matches!(out[0], Effect::After(d, _) if d == FAILURE));
+        assert_eq!(f.phase(), &Phase::Failed("lecture ratée".into()));
+        assert_eq!(f.input(Input::Timer(timer_of(&out))), vec![Effect::Hide]);
+    }
+
+    #[test]
+    fn the_engine_events_fill_the_text_and_the_figures() {
+        let mut f = Flow::new(true);
+        f.input(Input::Toggle);
+        f.input(Input::Engine(Event::Loading));
+        assert!(f.loading());
+        f.input(Input::Engine(Event::Loaded(Duration::from_millis(900))));
+        assert!(!f.loading());
+        f.input(Input::Engine(Event::Ready));
+        f.input(partial("Un deux", " trois "));
+        f.input(Input::Engine(Event::Committed {
+            text: "Un deux".into(),
+            delay: Duration::from_millis(250),
+        }));
+        f.input(Input::Engine(Event::Memory(1234)));
+        assert_eq!(f.load_time(), Some(Duration::from_millis(900)));
+        assert_eq!(f.latency(), Some(Duration::from_millis(250)));
+        assert_eq!(f.memory(), Some(1234));
+        assert_eq!(f.transcript().text(), "Un deux trois");
+        assert_eq!(f.transcript().committed, "Un deux");
+    }
+}
