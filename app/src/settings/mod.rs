@@ -1568,6 +1568,9 @@ fn preview_patch(values: &mut SettingsView, patch: &SettingsPatch) {
     if let Some(offered) = patch.dictation_shortcut_offered {
         values.dictation_shortcut_offered = offered;
     }
+    if let Some(bound) = patch.dictation_shortcut_bound {
+        values.dictation_shortcut_bound = bound;
+    }
     if let Some((language, voice)) = &patch.voice_for_language {
         values
             .voices_by_language
@@ -1604,11 +1607,13 @@ mod tests {
             &SettingsPatch {
                 dictation_shortcut: Some("Ctrl+Shift+K".into()),
                 dictation_shortcut_offered: Some(true),
+                dictation_shortcut_bound: Some(true),
                 ..Default::default()
             },
         );
         assert_eq!(values.dictation_shortcut, "Ctrl+Shift+K");
         assert!(values.dictation_shortcut_offered);
+        assert!(values.dictation_shortcut_bound);
     }
 
     /// La Dictée est montrée sur chaque système, même là où l'app ne dicte

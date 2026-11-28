@@ -1135,6 +1135,7 @@ fn patch_from(p: SettingsPatch) -> settings::SettingsPatch {
         dictation_stats: None,
         dictation_shortcut: None,
         dictation_shortcut_offered: None,
+        dictation_shortcut_bound: None,
         voice_for_language: p.voice_for_language.map(|v| (v.language, v.voice)),
         family_voice: p.family_voice,
         reading_font: p.reading_font,

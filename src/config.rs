@@ -48,6 +48,10 @@ pub struct AppConfig {
     /// Le portail du bureau (Linux) a déjà proposé sa fenêtre de raccourci :
     /// refusée ou fermée, elle ne revient pas à chaque lancement.
     pub dictation_shortcut_offered: bool,
+    /// Le portail du bureau (Linux) a déjà accepté le raccourci une fois :
+    /// chaque lancement le relie sans fenêtre (KDE ≥ 6.7.4 n'active que
+    /// les raccourcis liés dans la session en cours).
+    pub dictation_shortcut_bound: bool,
     /// L'apparence de l'app GPUI ; l'app Mac suit le système et l'ignore.
     pub theme: Theme,
     /// La langue de l'interface : vide, celle du système ; sinon `fr` ou `en`.
@@ -65,6 +69,7 @@ impl Default for AppConfig {
             dictation_stats: false,
             dictation_shortcut: "Ctrl+Alt+D".to_string(),
             dictation_shortcut_offered: false,
+            dictation_shortcut_bound: false,
             theme: Theme::System,
             ui_language: String::new(),
         }
@@ -396,9 +401,11 @@ mod tests {
         let parsed: Config = toml::from_str("[app]\noutput_device = \"Casque\"\ninput_device = \"USB\"\n").unwrap();
         assert_eq!(parsed.app.dictation_shortcut, "Ctrl+Alt+D");
         assert!(!parsed.app.dictation_shortcut_offered);
+        assert!(!parsed.app.dictation_shortcut_bound);
         let mut config = Config::default();
         config.app.dictation_shortcut = "Ctrl+Shift+Space".into();
         config.app.dictation_shortcut_offered = true;
+        config.app.dictation_shortcut_bound = true;
         let text = toml::to_string_pretty(&config).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
     }

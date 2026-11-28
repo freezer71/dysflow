@@ -52,6 +52,8 @@ pub struct SettingsView {
     pub dictation_shortcut: String,
     /// Le portail a déjà proposé sa fenêtre de raccourci.
     pub dictation_shortcut_offered: bool,
+    /// Le portail a déjà accepté le raccourci une fois.
+    pub dictation_shortcut_bound: bool,
     /// `[voice.per_language]` : la voix de chaque langue (Kokoro).
     pub voices_by_language: BTreeMap<String, String>,
     // [reading], pour l'app seule
@@ -91,6 +93,7 @@ impl SettingsView {
             dictation_stats: c.app.dictation_stats,
             dictation_shortcut: c.app.dictation_shortcut.clone(),
             dictation_shortcut_offered: c.app.dictation_shortcut_offered,
+            dictation_shortcut_bound: c.app.dictation_shortcut_bound,
             voices_by_language: c.voice.per_language.clone(),
             reading_font: c.reading.font.clone(),
             reading_size: c.reading.size,
@@ -127,6 +130,7 @@ pub struct SettingsPatch {
     pub dictation_stats: Option<bool>,
     pub dictation_shortcut: Option<String>,
     pub dictation_shortcut_offered: Option<bool>,
+    pub dictation_shortcut_bound: Option<bool>,
     /// La voix d'une langue : `("en", "am_fenrir")`.
     pub voice_for_language: Option<(String, String)>,
     /// Une voix pour toutes les langues du modèle (Kokoro).
@@ -167,6 +171,7 @@ impl SettingsPatch {
         set(&mut c.app.dictation_stats, &self.dictation_stats);
         set(&mut c.app.dictation_shortcut, &self.dictation_shortcut);
         set(&mut c.app.dictation_shortcut_offered, &self.dictation_shortcut_offered);
+        set(&mut c.app.dictation_shortcut_bound, &self.dictation_shortcut_bound);
         set(&mut c.reading.font, &self.reading_font);
         set(&mut c.reading.size, &self.reading_size);
         set(&mut c.app.theme, &self.theme);
@@ -1016,6 +1021,7 @@ mod tests {
             dictation_stats: Some(true),
             dictation_shortcut: None,
             dictation_shortcut_offered: None,
+            dictation_shortcut_bound: None,
             voice_for_language: Some(("en".into(), "am_fenrir".into())),
             family_voice: None,
             reading_font: Some("atkinson".into()),
@@ -1047,6 +1053,7 @@ mod tests {
             dictation_stats: true,
             dictation_shortcut: "Ctrl+Alt+D".into(),
             dictation_shortcut_offered: false,
+            dictation_shortcut_bound: false,
             voices_by_language: BTreeMap::from([("en".to_string(), "am_fenrir".to_string())]),
             reading_font: "atkinson".into(),
             reading_size: 30.0,
@@ -1110,6 +1117,33 @@ mod tests {
                 c.app.dictation_shortcut = "Ctrl+Shift+Space".into();
                 c.app.dictation_shortcut_offered = true;
             }),
+            SettingsEffect::Display
+        );
+    }
+
+    #[test]
+    fn the_bound_flag_patches_alone() {
+        let mut r = reader();
+        assert!(!r.settings().dictation_shortcut_bound);
+        let patch = SettingsPatch {
+            dictation_shortcut_bound: Some(true),
+            ..Default::default()
+        };
+        let applied = r.apply_patch(&patch, Instant::now());
+        assert!(applied.dictation_shortcut_bound);
+        assert!(r.config().app.dictation_shortcut_bound);
+        // Les deux autres champs du raccourci ne bougent pas.
+        assert_eq!(
+            (applied.dictation_shortcut.as_str(), applied.dictation_shortcut_offered),
+            ("Ctrl+Alt+D", false)
+        );
+        let other = SettingsPatch {
+            dictation_shortcut_offered: Some(true),
+            ..Default::default()
+        };
+        assert!(r.apply_patch(&other, Instant::now()).dictation_shortcut_bound);
+        assert_eq!(
+            effect_of(|c| c.app.dictation_shortcut_bound = true),
             SettingsEffect::Display
         );
     }
