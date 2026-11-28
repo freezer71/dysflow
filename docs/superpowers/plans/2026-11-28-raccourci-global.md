@@ -260,7 +260,9 @@ fn a_gpui_keystroke_becomes_a_combo() {
 Rien à coder. Un paquet de test sur linux.me (`GLIBC_MAX=2.44 DYSFLOW_DESKTOP=1 OUT=dist ./scripts/package.sh`), puis, par bureau :
 
 - **GNOME 48 et plus (Wayland)** : au premier lancement, la fenêtre du bureau propose Ctrl+Alt+D ; l'accepter ; Ctrl+Alt+D depuis une autre app ouvre la pilule, un second appui finit. Relancer l'app : aucune nouvelle fenêtre. Si GNOME refuse l'app (identifiant non reconnu sans fichier `.desktop` installé), la ligne montre la commande : le noter, c'est le risque connu de ce lot.
-- **KDE (Wayland)** et **Hyprland** : les mêmes gestes ; « Choisir le raccourci… » rouvre la fenêtre du bureau.
+- **KDE (Wayland)** : les mêmes gestes ; « Choisir le raccourci… » rouvre la fenêtre du bureau.
+- **GNOME/KDE** : `~/.local/share/applications/org.koumalabs.Dysflow.desktop` est créé au premier lancement (ou sous `$XDG_DATA_HOME/applications`), son `Exec` désigne le binaire lancé ; `dist/app.log` ne dit plus « App info not found ».
+- **Hyprland** : aucune fenêtre du bureau ; la ligne « Dicter » montre la liaison (`bind = CTRL ALT, D, global, org.koumalabs.Dysflow:dicter`, ou `hl.bind(…)` si `~/.config/hypr/hyprland.lua` existe) : « Copier la ligne », l'ajouter à la config, recharger Hyprland (`hyprctl reload`), puis Ctrl+Alt+D depuis une autre app ouvre la pilule ; `hyprctl globalshortcuts` liste `org.koumalabs.Dysflow:dicter`. L'app n'a rien écrit dans la config de Hyprland.
 - **Chaque bureau à portail (GNOME 48+, KDE, Hyprland)**, après avoir accepté le raccourci une fois :
   - relancer l'app, puis Ctrl+Alt+D depuis une autre app **sans ouvrir les réglages** : la pilule s'ouvre (l'app relie le raccourci à chaque lancement ; KDE ≥ 6.7.4 n'active que les raccourcis liés dans la session en cours) ;
   - **aucune fenêtre du bureau au second lancement** (le lien silencieux d'un raccourci déjà connu). Limite connue : KDE < 6.4 peut rouvrir sa fenêtre à chaque lancement ; le noter avec la version de KDE (`plasmashell --version`) et de `xdg-desktop-portal-kde`.

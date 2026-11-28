@@ -27,6 +27,7 @@ use dysflow_app::autostart::{login_support, LoginItem, LoginSupport};
 use dysflow_app::desktop::{self, Prefs};
 use dysflow_app::dictation::DictationRequests;
 use dysflow_app::fonts;
+use dysflow_app::hotkey::hyprland::HyprSyntax;
 use dysflow_app::hotkey::portal::FakePortal;
 use dysflow_app::hotkey::service::ShortcutService;
 use dysflow_app::hotkey::{FakeGrabber, Grabber, Hotkey};
@@ -1911,4 +1912,52 @@ fn without_the_service_the_row_keeps_the_command(cx: &mut TestAppContext) {
         assert!(!recording(&page, &mut sw));
         assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
     }
+}
+
+/// Sous Hyprland, avec le portail : la ligne « Dicter » montre la liaison à
+/// ajouter à la config (sa syntaxe), un bouton la copie dans le
+/// presse-papiers (celui de la plateforme de test), et l'aide dit de
+/// recharger Hyprland. Plus de bouton de la fenêtre du bureau : Hyprland
+/// n'en ouvre pas. Sans le moteur, le banc la montre par la fixture.
+#[gpui::test]
+fn under_hyprland_the_row_shows_the_line_to_copy(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let portal = FakePortal::with_trigger(None)
+        .lists_session_only()
+        .on_hyprland(HyprSyntax::Classic);
+    let service = shortcut_service(&session, None, &portal, cx);
+    let page = main.read_with(cx, |m, _| m.settings().clone());
+    page.update(cx, |p, cx| {
+        p.set_dictation_live_fixture(true);
+        p.set_shortcut_service(service, cx);
+    });
+    let (page, mut sw) = open_dictation(&main, &[], cx);
+    let line = "bind = CTRL ALT, D, global, org.koumalabs.Dysflow:dicter";
+    assert_eq!(field_text(&page, &mut sw), line);
+    assert!(sw.debug_bounds("settings-shortcut-dictation").is_some());
+    assert!(sw
+        .debug_bounds("settings-shortcut-dictation-choose")
+        .is_none());
+    assert_eq!(
+        SettingsPage::dictation_hyprland_detail(),
+        "Hyprland relie les touches dans sa configuration : ajoutez cette ligne, puis rechargez Hyprland."
+    );
+    click_on(&mut sw, "settings-shortcut-dictation-copy");
+    assert_eq!(
+        sw.read_from_clipboard().and_then(|item| item.text()),
+        Some(line.to_string())
+    );
+    // Le champ ne s'enregistre pas : la combinaison vit dans la config de
+    // Hyprland.
+    click_on(&mut sw, "settings-shortcut-dictation");
+    assert!(!recording(&page, &mut sw));
+    set_ui_lang(UiLang::En);
+    assert_eq!(
+        SettingsPage::dictation_hyprland_detail(),
+        "Hyprland binds keys in its configuration: add this line, then reload Hyprland."
+    );
 }

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use dysflow::reader::settings::{SettingsPatch, SettingsView};
 use gpui::{AppContext as _, AsyncApp, Context, Entity, Subscription, Task, WeakEntity};
 
+use super::hyprland::{hyprland_line, HyprSyntax};
 use super::portal::{PortalCommand, PortalEvent, ShortcutPortal};
 use super::{taken_text, Grab, GrabError, Grabber, Hotkey};
 use crate::dictation::{DictationRequest, DictationRequests};
@@ -141,6 +142,8 @@ pub struct ShortcutService {
     state: ShortcutState,
     /// La combinaison des réglages (ou celle par défaut).
     combo: Hotkey,
+    /// Le bureau est Hyprland : la syntaxe de sa config (`portal.hyprland`).
+    hyprland: Option<HyprSyntax>,
     /// La fenêtre du portail a déjà été proposée une fois (la première
     /// proposition, jamais refaite d'elle-même).
     offered: bool,
@@ -204,11 +207,17 @@ impl ShortcutService {
         let start = {
             let session = Arc::clone(&session);
             let available = portal.available();
+            let hyprland = portal.hyprland();
             cx.spawn(async move |this, cx| {
                 let settings = cx.background_spawn(async move { session.settings() });
                 let available = cx.background_spawn(available);
+                let hyprland = cx.background_spawn(hyprland);
                 let (settings, available) = (settings.await, available.await);
-                let _ = this.update(cx, |this, cx| this.started(settings, available, cx));
+                let hyprland = hyprland.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.hyprland = hyprland;
+                    this.started(settings, available, cx)
+                });
             })
         };
         let observed = cx.observe(&requests, |this, _, cx| this.sync_escape(cx));
@@ -219,6 +228,7 @@ impl ShortcutService {
             portal,
             state: ShortcutState::Starting,
             combo: default_combo(),
+            hyprland: None,
             offered: false,
             bound: false,
             held: None,
@@ -238,6 +248,14 @@ impl ShortcutService {
 
     pub fn state(&self) -> &ShortcutState {
         &self.state
+    }
+
+    /// Sous Hyprland, avec le portail : la ligne à ajouter à sa config pour
+    /// la combinaison des réglages. `None` ailleurs.
+    pub fn hyprland_line(&self) -> Option<String> {
+        let syntax = self.hyprland?;
+        matches!(self.state, ShortcutState::Portal { .. })
+            .then(|| hyprland_line(&self.combo, syntax == HyprSyntax::Lua))
     }
 
     /// Le bouton de la ligne, avec le portail : la fenêtre du bureau, une à

@@ -226,6 +226,11 @@ impl SettingsPage {
         texts::dictation_language_value()
     }
 
+    /// L'aide de la ligne « Dicter » sous Hyprland.
+    pub fn dictation_hyprland_detail() -> &'static str {
+        texts::dictation_hyprland_detail()
+    }
+
     /// Le focus d'un menu local (ses essais au clavier le lisent).
     pub fn menu_focus(&self, menu: SettingsMenu) -> &gpui::FocusHandle {
         &self.menu_focus[menu.index()]
@@ -811,6 +816,9 @@ impl SettingsPage {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let system = self.system();
+        if let Some(line) = self.shortcut_hyprland_line(cx) {
+            return self.hyprland_row(line, p, first, cx);
+        }
         match self.shortcut_state(cx) {
             Some(ShortcutState::Grab { .. }) => return self.recorder_row(p, first, window, cx),
             Some(ShortcutState::Portal { .. }) => return self.portal_row(p, first, cx),
@@ -975,6 +983,63 @@ impl SettingsPage {
                         .debug_selector(|| "settings-shortcut-dictation-choose".to_string())
                         .child(choose),
                 ),
+        )
+    }
+
+    /// « Dicter » sous Hyprland : son portail n'ouvre aucune fenêtre et
+    /// ignore la combinaison proposée ; la ligne montre la liaison à ajouter
+    /// à sa config, pleine largeur sous la rangée (elle ne tient pas à
+    /// droite), et le bouton qui la copie, comme la commande.
+    fn hyprland_row(
+        &self,
+        line: String,
+        p: &'static Palette,
+        first: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let copied = line.clone();
+        let copy = kit::button(
+            "settings-shortcut-dictation-copy",
+            kit::Kind::Secondary,
+            true,
+            p,
+            cx,
+        )
+        .font_weight(controls::MEDIUM)
+        .label(tr!("Copy the line", "Copier la ligne"))
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()))
+        });
+        let row = setting_row(
+            p,
+            first,
+            tr!("Dictate", "Dicter"),
+            Some(texts::dictation_hyprland_detail()),
+            div()
+                .debug_selector(|| "settings-shortcut-dictation-copy".to_string())
+                .child(copy),
+        );
+        let shown: SharedString = line.into();
+        div().child(row).child(
+            div().px(px(kit::INSET)).pb(px(14.0)).child(
+                div()
+                    .id("settings-shortcut-dictation")
+                    .debug_selector(|| "settings-shortcut-dictation".to_string())
+                    .role(Role::Code)
+                    .aria_label(tr!(
+                        "Line to add to the Hyprland configuration",
+                        "Ligne à ajouter à la configuration de Hyprland"
+                    ))
+                    .aria_value(shown.clone())
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(7.0))
+                    .bg(p.control())
+                    .text_size(px(13.0))
+                    .line_height(px(18.0))
+                    .text_color(p.ink())
+                    .child(shown),
+            ),
         )
     }
 
@@ -1883,6 +1948,15 @@ pub(crate) mod texts {
         tr!(
             "Your desktop keeps the shortcut: it opens its window to confirm or change it",
             "Votre bureau garde le raccourci : il ouvre sa fenêtre pour le confirmer ou le changer"
+        )
+    }
+
+    /// L'aide de la ligne « Dicter » sous Hyprland, qui montre la liaison à
+    /// ajouter à sa config.
+    pub fn dictation_hyprland_detail() -> &'static str {
+        tr!(
+            "Hyprland binds keys in its configuration: add this line, then reload Hyprland.",
+            "Hyprland relie les touches dans sa configuration : ajoutez cette ligne, puis rechargez Hyprland."
         )
     }
 

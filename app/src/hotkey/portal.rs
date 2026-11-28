@@ -14,9 +14,15 @@
 //! accepté une fois. L'API ne dit pas si un `BindShortcuts` ouvrira une
 //! fenêtre : KDE ≥ 6.4 et GNOME 48 n'en ouvrent pas pour un raccourci déjà
 //! connu, KDE plus ancien peut rouvrir la sienne à chaque lancement.
+//!
+//! Hyprland (xdg-desktop-portal-hyprland) n'ouvre aucune fenêtre et ignore
+//! le déclencheur proposé : le raccourci y est déclaré comme ailleurs, mais
+//! une touche ne le déclenche que par une liaison `global` de sa config
+//! (`hyprland`), que la ligne « Dicter » montre.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::hyprland::HyprSyntax;
 use super::Hotkey;
 
 /// L'identifiant du raccourci de la dictée auprès du portail.
@@ -62,6 +68,14 @@ pub trait ShortcutPortal: Send + Sync {
     /// Le bureau offre-t-il le portail ? Faux sans l'interface (GNOME < 48,
     /// Sway…) ou sans bus.
     fn available(&self) -> BoxFuture<bool>;
+
+    /// Le bureau est-il Hyprland, et dans quelle syntaxe est sa config ?
+    /// Son portail n'ouvre aucune fenêtre et ignore le déclencheur proposé :
+    /// une touche n'y déclenche le raccourci que par une liaison `global`
+    /// de sa config. `None` ailleurs.
+    fn hyprland(&self) -> BoxFuture<Option<HyprSyntax>> {
+        Box::pin(async { None })
+    }
 
     /// La session : `Ready` d'abord, puis les appuis et les changements sur
     /// `events`, les demandes du service sur `commands`. Rend la main quand
@@ -112,6 +126,8 @@ struct FakeState {
     /// `ListShortcuts` ne rend que les raccourcis de la session (Hyprland) :
     /// `Ready` dit alors toujours `None`.
     lists_session_only: bool,
+    /// Le bureau est Hyprland, avec cette syntaxe de config.
+    hyprland: Option<HyprSyntax>,
     /// Les réponses attendent `release` : le récepteur d'une barrière que
     /// `hold` pose (fermée par `release`).
     gate: Option<(async_channel::Sender<()>, async_channel::Receiver<()>)>,
@@ -152,6 +168,12 @@ impl FakePortal {
     /// (Hyprland) : chaque `Ready` dit `None`, même après un lien gardé.
     pub fn lists_session_only(self) -> Self {
         lock(&self.state).lists_session_only = true;
+        self
+    }
+
+    /// Un bureau Hyprland, dont la config suit `syntax`.
+    pub fn on_hyprland(self, syntax: HyprSyntax) -> Self {
+        lock(&self.state).hyprland = Some(syntax);
         self
     }
 
@@ -224,6 +246,11 @@ impl ShortcutPortal for FakePortal {
     fn available(&self) -> BoxFuture<bool> {
         let available = !lock(&self.state).absent;
         Box::pin(async move { available })
+    }
+
+    fn hyprland(&self) -> BoxFuture<Option<HyprSyntax>> {
+        let hyprland = lock(&self.state).hyprland;
+        Box::pin(async move { hyprland })
     }
 
     fn run(
@@ -341,6 +368,7 @@ pub use linux::Ashpd;
 mod linux {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Once;
 
     use ashpd::desktop::global_shortcuts::{
         BindShortcutsOptions, ConfigureShortcutsOptions, GlobalShortcuts, ListShortcutsOptions,
@@ -352,8 +380,8 @@ mod linux {
     use futures_lite::stream::{self, StreamExt};
 
     use super::{
-        gone_message, trigger_of, BoxFuture, Hotkey, PortalCommand, PortalEvent, ShortcutPortal,
-        APP_ID, SHORTCUT_ID,
+        gone_message, trigger_of, BoxFuture, Hotkey, HyprSyntax, PortalCommand, PortalEvent,
+        ShortcutPortal, APP_ID, SHORTCUT_ID,
     };
 
     const DESKTOP_DESTINATION: &str = "org.freedesktop.portal.Desktop";
@@ -375,11 +403,24 @@ mod linux {
     }
 
     /// Une connexion neuve, l'app enregistrée dessus (premier appel de la
-    /// connexion). L'enregistrement peut échouer sans rien arrêter (KDE et
-    /// Hyprland s'en passent) : une ligne sur la sortie d'erreur, une seule
-    /// fois par lancement (`available` puis `run` enregistrent chacun).
+    /// connexion). Le frontal xdg-desktop-portal (GNOME, KDE, Hyprland)
+    /// n'accepte l'enregistrement d'une app hôte que si
+    /// `org.koumalabs.Dysflow.desktop` est installé, et `GlobalShortcuts`
+    /// refuse ensuite toute app sans identifiant (« An app id is
+    /// required ») : l'entrée est donc écrite avant la première connexion,
+    /// une fois par lancement, sur l'exécuteur d'arrière-plan (`available`
+    /// est appelé hors du fil de l'interface). Un enregistrement refusé
+    /// n'arrête rien ici : une ligne sur la sortie d'erreur, une seule fois
+    /// par lancement (`available` puis `run` enregistrent chacun) ; la
+    /// session le dira par son `Failed`.
     async fn open() -> Result<zbus::Connection, Error> {
         static REPORTED: AtomicBool = AtomicBool::new(false);
+        static ENTRY: Once = Once::new();
+        // La même garde que `start_shortcut` : sans le moteur, rien n'est
+        // écrit.
+        if cfg!(feature = "dictation") {
+            ENTRY.call_once(crate::hotkey::entry::install_for_user);
+        }
         let connection = zbus::Connection::session().await?;
         let registered = match AppID::try_from(APP_ID) {
             Ok(app_id) => {
@@ -451,6 +492,12 @@ mod linux {
                     }
                 }
             })
+        }
+
+        /// Les vraies variables de la session et le vrai dossier de la
+        /// config, lus sur l'exécuteur d'arrière-plan.
+        fn hyprland(&self) -> BoxFuture<Option<HyprSyntax>> {
+            Box::pin(async { crate::hotkey::hyprland::system_syntax() })
         }
 
         fn run(

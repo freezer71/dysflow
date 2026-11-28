@@ -46,6 +46,7 @@ mod banc {
     use dysflow_app::dictation::flow::{Phase, Transcript};
     use dysflow_app::dictation::pill::{self, PillStats, PillView};
     use dysflow_app::dictation::DictationRequests;
+    use dysflow_app::hotkey::hyprland::HyprSyntax;
     use dysflow_app::hotkey::portal::FakePortal;
     use dysflow_app::hotkey::service::ShortcutService;
     use dysflow_app::hotkey::{FakeGrabber, Grabber};
@@ -133,6 +134,10 @@ mod banc {
         /// sur la prise directe de `Ctrl+Alt+D` (GPUI seulement : le Mac
         /// garde sa ligne).
         ReglagesDicteeRaccourci,
+        /// La même ligne sous Hyprland (le portail, config classique) : la
+        /// liaison à ajouter à la config, et « Copier la ligne » (GPUI
+        /// seulement).
+        ReglagesDicteeHyprland,
         /// La pilule de la dictée seule, à la taille de sa fenêtre : en
         /// écoute (le texte arrêté et le provisoire), pendant l'installation
         /// de la langue, et le texte gardé avec « Copier » (GPUI seulement :
@@ -157,6 +162,7 @@ mod banc {
             all.push(Scene::Feuille(SheetKind::Voices));
             all.push(Scene::Feuille(SheetKind::Models));
             all.push(Scene::ReglagesDicteeRaccourci);
+            all.push(Scene::ReglagesDicteeHyprland);
             all.extend([
                 Scene::DicteeEcoute,
                 Scene::DicteeInstallation,
@@ -178,6 +184,7 @@ mod banc {
                 Scene::Feuille(SheetKind::Voices) => "reglages-bibliotheque-voix".into(),
                 Scene::Feuille(SheetKind::Models) => "reglages-bibliotheque-modeles".into(),
                 Scene::ReglagesDicteeRaccourci => "reglages-dictee-raccourci".into(),
+                Scene::ReglagesDicteeHyprland => "reglages-dictee-hyprland".into(),
                 Scene::DicteeEcoute => "dictee-ecoute".into(),
                 Scene::DicteeInstallation => "dictee-installation".into(),
                 Scene::DicteeCopier => "dictee-copier".into(),
@@ -189,7 +196,9 @@ mod banc {
                 return pill::WINDOW;
             }
             let (w, h) = match self {
-                Scene::Reglages(_) | Scene::ReglagesDicteeRaccourci => SETTINGS,
+                Scene::Reglages(_)
+                | Scene::ReglagesDicteeRaccourci
+                | Scene::ReglagesDicteeHyprland => SETTINGS,
                 Scene::Feuille(_) => SHEET,
                 _ => READER,
             };
@@ -492,7 +501,11 @@ mod banc {
             );
         });
 
-        if let Scene::Reglages(_) | Scene::Feuille(_) | Scene::ReglagesDicteeRaccourci = scene {
+        if let Scene::Reglages(_)
+        | Scene::Feuille(_)
+        | Scene::ReglagesDicteeRaccourci
+        | Scene::ReglagesDicteeHyprland = scene
+        {
             return capture_settings(&mut cx, scene, session, path);
         }
         if scene.is_dictation() {
@@ -553,21 +566,30 @@ mod banc {
                 if let Scene::Reglages(section) = scene {
                     page.select(section, cx);
                 }
-                if let Scene::ReglagesDicteeRaccourci = scene {
-                    // Linux et Windows, la dictée active sans lier sherpa,
-                    // la prise directe d'une doublure.
+                if let Scene::ReglagesDicteeRaccourci | Scene::ReglagesDicteeHyprland = scene {
+                    // Linux et Windows, la dictée active sans lier sherpa :
+                    // la prise directe d'une doublure, ou le portail d'un
+                    // Hyprland factice.
                     page.set_system(System::Other);
                     page.set_dictation_live_fixture(true);
                     page.select(Section::Dictee, cx);
-                    let grabber = Arc::new(FakeGrabber::new()) as Arc<dyn Grabber>;
+                    let (grabber, portal) = if let Scene::ReglagesDicteeHyprland = scene {
+                        let portal = FakePortal::with_trigger(None)
+                            .lists_session_only()
+                            .on_hyprland(HyprSyntax::Classic);
+                        (None, portal)
+                    } else {
+                        let grabber = Arc::new(FakeGrabber::new()) as Arc<dyn Grabber>;
+                        (Some(grabber), FakePortal::absent())
+                    };
                     let requests = cx.new(|_| DictationRequests::new());
                     let service_session = Arc::clone(&session);
                     let service = cx.new(|cx| {
                         ShortcutService::new(
                             requests,
                             service_session,
-                            Some(grabber),
-                            Arc::new(FakePortal::absent()),
+                            grabber,
+                            Arc::new(portal),
                             cx,
                         )
                     });

@@ -555,8 +555,20 @@ impl SettingsPage {
         }
     }
 
+    /// Sous Hyprland, avec le portail : la liaison que la ligne « Dicter »
+    /// montre, à ajouter à la config de Hyprland.
+    pub(crate) fn shortcut_hyprland_line(&self, cx: &App) -> Option<String> {
+        if !matches!(self.shortcut_state(cx), Some(ShortcutState::Portal { .. })) {
+            return None;
+        }
+        self.shortcut.as_ref()?.read(cx).hyprland_line()
+    }
+
     /// Le texte du champ de la ligne « Dicter ».
     pub fn shortcut_field_text(&self, cx: &App) -> String {
+        if let Some(line) = self.shortcut_hyprland_line(cx) {
+            return line;
+        }
         match self.shortcut_state(cx) {
             Some(ShortcutState::Grab { .. }) if self.recording => {
                 tr!("Type the shortcut…", "Tapez le raccourci…").into()

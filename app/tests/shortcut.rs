@@ -19,6 +19,7 @@ use dysflow::reader::Reader;
 use dysflow::tts::silent::SilentEngine;
 use dysflow::tts::TtsEngine;
 use dysflow_app::dictation::{DictationRequest, DictationRequests};
+use dysflow_app::hotkey::hyprland::HyprSyntax;
 use dysflow_app::hotkey::portal::FakePortal;
 use dysflow_app::hotkey::service::{
     choose_means, Means, ShortcutError, ShortcutService, ShortcutState,
@@ -772,4 +773,71 @@ fn without_portal_nor_grab_the_command_remains(cx: &mut TestAppContext) {
     assert_eq!(rig.state(cx), ShortcutState::Command);
     rig.set_active(true, cx);
     assert_eq!(rig.state(cx), ShortcutState::Command);
+}
+
+/// Sous Hyprland, le service déclare toujours le raccourci au portail
+/// (c'est ce qui le fait paraître dans `hyprctl globalshortcuts`), et la
+/// ligne « Dicter » reçoit la liaison à ajouter, dans la syntaxe de la
+/// config, pour la combinaison des réglages.
+#[gpui::test]
+fn under_hyprland_the_portal_still_binds_and_the_line_follows_the_combo(cx: &mut TestAppContext) {
+    let session = silent_session();
+    let patch = SettingsPatch {
+        dictation_shortcut: Some("Super+Shift+F5".into()),
+        ..Default::default()
+    };
+    session
+        .post(move |r| r.update_settings(&patch, Instant::now()).is_ok())
+        .wait();
+    let portal = FakePortal::with_trigger(None)
+        .lists_session_only()
+        .on_hyprland(HyprSyntax::Lua);
+    let rig = rig(cx, session, None, &portal);
+    // La première proposition part comme ailleurs ; xdph lie sans fenêtre.
+    assert_eq!(portal.binds(), 1);
+    assert!(matches!(rig.state(cx), ShortcutState::Portal { .. }));
+    assert_eq!(
+        rig.service.read_with(cx, |s, _| s.hyprland_line()),
+        Some(
+            r#"hl.bind("SHIFT + SUPER + F5", hl.dsp.global("org.koumalabs.Dysflow:dicter"))"#
+                .into()
+        )
+    );
+    // Les appuis que Hyprland envoie basculent la dictée.
+    portal.press();
+    cx.run_until_parked();
+    assert_eq!(rig.got(), vec![DictationRequest::Toggle]);
+}
+
+#[gpui::test]
+fn a_classic_hyprland_config_gets_the_bind_line(cx: &mut TestAppContext) {
+    let portal = FakePortal::with_trigger(None).on_hyprland(HyprSyntax::Classic);
+    let rig = rig(cx, silent_session(), None, &portal);
+    assert_eq!(
+        rig.service.read_with(cx, |s, _| s.hyprland_line()),
+        Some("bind = CTRL ALT, D, global, org.koumalabs.Dysflow:dicter".into())
+    );
+    // Le portail tombé : la commande, plus de ligne Hyprland.
+    portal.fail("le portail est parti");
+    cx.run_until_parked();
+    assert_eq!(rig.state(cx), ShortcutState::Command);
+    assert_eq!(rig.service.read_with(cx, |s, _| s.hyprland_line()), None);
+}
+
+#[gpui::test]
+fn outside_hyprland_there_is_no_line(cx: &mut TestAppContext) {
+    let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
+    let rig = rig(cx, silent_session(), None, &portal);
+    assert!(matches!(rig.state(cx), ShortcutState::Portal { .. }));
+    assert_eq!(rig.service.read_with(cx, |s, _| s.hyprland_line()), None);
+    // Sans portail, même un Hyprland détecté ne donne pas de ligne : rien
+    // ne recevrait les appuis.
+    let absent = rig_absent_hyprland(cx);
+    assert_eq!(absent.state(cx), ShortcutState::Command);
+    assert_eq!(absent.service.read_with(cx, |s, _| s.hyprland_line()), None);
+}
+
+fn rig_absent_hyprland(cx: &mut TestAppContext) -> Rig {
+    let portal = FakePortal::absent().on_hyprland(HyprSyntax::Classic);
+    rig(cx, silent_session(), None, &portal)
 }
