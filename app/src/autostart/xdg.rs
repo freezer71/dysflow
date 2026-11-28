@@ -22,11 +22,17 @@ pub fn autostart_dir(
     }
 }
 
-/// La valeur de `Exec` : le programme entre guillemets, puis ` --en-fond`.
-/// Les règles de la spécification Desktop Entry : dans les guillemets, `"`,
-/// `` ` ``, `$` et `\` prennent une barre oblique inverse ; puis
-/// l'échappement des chaînes double chaque `\` ; puis `%` devient `%%`.
+/// La valeur de `Exec` : le programme entre guillemets (`quoted_program`),
+/// puis ` --en-fond`.
 pub fn exec_value(exe: &Path) -> Result<String, String> {
+    Ok(format!("{} --en-fond", quoted_program(exe)?))
+}
+
+/// Le programme `exe` entre guillemets, pour `Exec`. Les règles de la
+/// spécification Desktop Entry : dans les guillemets, `"`, `` ` ``, `$` et
+/// `\` prennent une barre oblique inverse ; puis l'échappement des chaînes
+/// double chaque `\` ; puis `%` devient `%%`.
+pub fn quoted_program(exe: &Path) -> Result<String, String> {
     let path = exe.to_str().ok_or_else(|| {
         dysflow::tr!(
             en = "path is not UTF-8: {}",
@@ -50,7 +56,7 @@ pub fn exec_value(exe: &Path) -> Result<String, String> {
         quoted.push(c);
     }
     let quoted = quoted.replace('\\', "\\\\").replace('%', "%%");
-    Ok(format!("\"{quoted}\" --en-fond"))
+    Ok(format!("\"{quoted}\""))
 }
 
 /// Le texte exact du fichier `.desktop`.

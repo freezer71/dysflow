@@ -4,9 +4,13 @@
 //! que sur leur système. Sous Wayland, le bureau garde le raccourci :
 //! `portal` (le trait `ShortcutPortal`, sa doublure `FakePortal`, et le
 //! vrai portail `Ashpd` sous Linux). `service` choisit le moyen, prend la
-//! combinaison des réglages et bascule la dictée à chaque appui.
+//! combinaison des réglages et bascule la dictée à chaque appui. `entry`
+//! installe l'entrée d'application que le portail exige ; `hyprland` écrit
+//! la liaison que Hyprland demande dans sa config.
 
 pub mod combo;
+pub mod entry;
+pub mod hyprland;
 pub mod portal;
 pub mod service;
 #[cfg(windows)]
