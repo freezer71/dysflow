@@ -2164,6 +2164,7 @@ dependencies = [
  "anyhow",
  "ashpd",
  "async-channel",
+ "cpal",
  "dysflow",
  "futures-lite",
  "gpui-base",
