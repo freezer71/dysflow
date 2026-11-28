@@ -37,7 +37,7 @@ use dysflow::reader::build::app_reader;
 use dysflow::reader::handle::ReaderHandle;
 use gpui::{App, AssetSource, SharedString};
 
-use crate::instance::protocol::{Answer, Order};
+use crate::instance::protocol::Order;
 use crate::instance::{Claim, Primary, Secondary, ANSWER_WAIT, SEND_TIMEOUT};
 use crate::launch::{Election, Launch, Mode};
 use crate::session::Session;
@@ -254,9 +254,9 @@ fn elect() -> Election<Primary, Secondary> {
 /// à la première et sort avec le code d'`launch::outcome`. La première
 /// répond aux ordres dès son élection, avant même GPUI : un ordre arrivé
 /// pendant le démarrage attend (`instance::ANSWER_WAIT` au plus) que l'app
-/// soit prête. L'icône de la zone de notification démarre ensuite, et
-/// `AppShell` décide de la vie de l'app (`Presence`) : le lecteur fermé,
-/// l'app reste tant que l'icône est là. `--en-fond` démarre sans fenêtre.
+/// soit prête ; au-delà, l'ordre est accepté et s'exécutera. L'icône de la
+/// zone de notification démarre ensuite, et `AppShell` décide de la vie de
+/// l'app (`Presence`) : le lecteur fermé, l'app reste tant que l'icône est là. `--en-fond` démarre sans fenêtre.
 ///
 /// Sur le Mac, ni instance unique ni icône (`TrayStatus::Unsupported`) :
 /// le lecteur s'ouvre, et le fermer quitte, comme avant.
@@ -294,15 +294,7 @@ pub fn run(launch: Launch) {
     let (inputs, received) = async_channel::unbounded::<ShellInput>();
     if let Some(primary) = primary {
         let inputs = inputs.clone();
-        let served = primary.serve(move |order| {
-            let busy =
-                || Answer::Error(dysflow::tr!("Dysflow is busy", "Dysflow est occupé").into());
-            let (reply, answer) = std::sync::mpsc::sync_channel(1);
-            if inputs.try_send(ShellInput::Order(order, reply)).is_err() {
-                return busy();
-            }
-            answer.recv_timeout(ANSWER_WAIT).unwrap_or_else(|_| busy())
-        });
+        let served = primary.serve(move |order| shell::relay(order, &inputs, ANSWER_WAIT));
         if let Err(err) = served {
             let _ = writeln!(
                 std::io::stderr(),

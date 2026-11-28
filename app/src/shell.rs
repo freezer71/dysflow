@@ -74,6 +74,24 @@ pub enum ShellInput {
     Tray(TrayEvent),
 }
 
+/// Transmet un ordre de l'instance unique à `AppShell` et attend sa réponse
+/// `wait` au plus. Passé ce délai, l'ordre est déjà dans le canal : il sera
+/// exécuté, et la réponse est `Ok` (accepté), pas « occupé ». Seul un canal
+/// fermé (l'app quitte) refuse l'ordre.
+pub fn relay(order: Order, inputs: &async_channel::Sender<ShellInput>, wait: Duration) -> Answer {
+    let (reply, answer) = std::sync::mpsc::sync_channel(1);
+    if inputs.try_send(ShellInput::Order(order, reply)).is_err() {
+        return Answer::Error(
+            dysflow::tr!(
+                "Dysflow is quitting: launch it again in a moment",
+                "Dysflow est en train de quitter : relancez dans un instant"
+            )
+            .into(),
+        );
+    }
+    answer.recv_timeout(wait).unwrap_or(Answer::Ok)
+}
+
 type ReaderHook = Box<dyn Fn(&Entity<MainWindow>, &mut App)>;
 
 /// L'`AppShell` de l'app, gardé pour toute sa vie : GPUI détruit une entité

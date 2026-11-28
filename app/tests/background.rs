@@ -18,7 +18,7 @@ use dysflow_app::dictation::DictationRequest;
 use dysflow_app::instance::protocol::{Answer, Order};
 use dysflow_app::presence::HOST_GRACE;
 use dysflow_app::session::Session;
-use dysflow_app::shell::{wire, AppShell, Shell, ShellInput};
+use dysflow_app::shell::{relay, wire, AppShell, Shell, ShellInput};
 use dysflow_app::tray::{Removed, TrayAction, TrayEvent, TrayHandle, TrayItem, TrayStatus};
 use gpui::{AppContext, Entity, TestAppContext};
 
@@ -704,4 +704,41 @@ fn the_icon_menu_follows_the_interface_language(cx: &mut TestAppContext) {
     page.update(cx, |p, cx| p.set_ui_language("fr", cx));
     cx.run_until_parked();
     assert_eq!(first_label(&sent(&tray)), "Afficher le lecteur");
+}
+
+#[test]
+fn an_order_nobody_has_handled_yet_is_accepted() {
+    let (inputs, _received) = async_channel::unbounded();
+    let started = Instant::now();
+    assert_eq!(
+        relay(Order::Show, &inputs, Duration::from_millis(50)),
+        Answer::Ok
+    );
+    assert!(started.elapsed() >= Duration::from_millis(50));
+}
+
+#[test]
+fn an_order_handled_in_time_returns_its_answer() {
+    let (inputs, received) = async_channel::unbounded::<ShellInput>();
+    std::thread::spawn(move || {
+        if let Ok(ShellInput::Order(_, reply)) = received.recv_blocking() {
+            let _ = reply.send(Answer::Unavailable);
+        }
+    });
+    assert_eq!(
+        relay(Order::Dictate, &inputs, Duration::from_secs(2)),
+        Answer::Unavailable
+    );
+}
+
+#[test]
+fn an_order_to_a_quitting_app_is_refused() {
+    let _lang = LangGuard(ui_lang());
+    set_ui_lang(UiLang::Fr);
+    let (inputs, received) = async_channel::unbounded::<ShellInput>();
+    drop(received);
+    assert_eq!(
+        relay(Order::Show, &inputs, Duration::from_millis(50)),
+        Answer::Error("Dysflow est en train de quitter : relancez dans un instant".into())
+    );
 }
