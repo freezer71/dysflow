@@ -1708,7 +1708,8 @@ pub fn login_row(support: &LoginSupport, state: Option<bool>, system: System) ->
 /// `--dicter` ; sans chemin connu, `dysflow-app --dicter`. Sous Windows,
 /// des guillemets doubles autour d'un chemin qui a une espace ; ailleurs,
 /// des guillemets simples (POSIX, que lisent GNOME et KDE) autour d'un
-/// chemin qui a un caractère spécial au shell.
+/// chemin qui a un caractère spécial au shell, ou `%` (un code de champ
+/// pour l'Exec= d'un fichier .desktop).
 pub fn dictation_command(exe: Option<&std::path::Path>, windows: bool) -> String {
     let Some(exe) = exe.and_then(|p| p.to_str()) else {
         return texts::DICTATION_COMMAND.to_string();
@@ -1721,7 +1722,7 @@ pub fn dictation_command(exe: Option<&std::path::Path>, windows: bool) -> String
         }
     } else if exe
         .chars()
-        .all(|c| c.is_alphanumeric() || "/._-+@%:,=".contains(c))
+        .all(|c| c.is_alphanumeric() || "/._-+@:,=".contains(c))
     {
         exe.to_string()
     } else {
@@ -1965,6 +1966,11 @@ mod tests {
         assert_eq!(
             dictation_command(Some(Path::new("/opt/Mon Dysflow/dysflow-app")), false),
             "'/opt/Mon Dysflow/dysflow-app' --dicter"
+        );
+        // `%` : un code de champ dans l'Exec= d'un .desktop (KDE).
+        assert_eq!(
+            dictation_command(Some(Path::new("/opt/100%/dysflow-app")), false),
+            "'/opt/100%/dysflow-app' --dicter"
         );
         assert_eq!(
             dictation_command(Some(Path::new("/opt/l'app/dysflow-app")), false),

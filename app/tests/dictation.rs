@@ -559,7 +559,10 @@ fn a_microphone_lost_while_listening_keeps_the_text_then_is_shown(cx: &mut TestA
     rig.settle(cx, "la panne", |r, cx| {
         matches!(r.phase(cx), Phase::Failed(_))
     });
-    assert_eq!(rig.phase(cx), Phase::Failed("Aucun micro branché".into()));
+    assert_eq!(
+        rig.phase(cx),
+        Phase::Failed("Aucun micro branché. Texte copié : Ctrl+V pour le coller".into())
+    );
     assert_eq!(clipboard(cx).as_deref(), Some("Bonjour"), "le texte rendu");
     assert_eq!(
         rig.requests

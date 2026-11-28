@@ -314,13 +314,7 @@ impl Flow {
     fn notice(&mut self) -> Vec<Effect> {
         let n = self.next_serial();
         self.shown_timer = n;
-        self.phase = Phase::Notice(
-            dysflow::tr!(
-                "Text copied: press Ctrl+V to paste",
-                "Texte copié : Ctrl+V pour le coller"
-            )
-            .to_string(),
-        );
+        self.phase = Phase::Notice(copied().to_string());
         vec![Effect::After(NOTICE, n)]
     }
 
@@ -394,7 +388,7 @@ impl Flow {
         let text = match self.finished.take() {
             Some(Ok(text)) => text.trim().to_string(),
             Some(Err(m)) => {
-                let written = self.transcript.text();
+                let written = self.transcript.text().trim().to_string();
                 if written.is_empty() {
                     let message = failure.unwrap_or_else(|| {
                         dysflow::tr!(
@@ -428,7 +422,12 @@ impl Flow {
         }
         out.push(Effect::WriteClipboard(text));
         match failure {
-            Some(message) => self.fail(message, out),
+            // La panne, et que le texte est copié : sans la seconde moitié,
+            // la dictée semblerait perdue.
+            Some(failure) => {
+                let message = dysflow::tr!(en = "{}. {}", fr = "{}. {}", failure, copied());
+                self.fail(message, out)
+            }
             None => {
                 out.insert(0, Effect::Show);
                 out.extend(self.notice());
@@ -436,6 +435,15 @@ impl Flow {
             }
         }
     }
+}
+
+/// « Texte copié : Ctrl+V pour le coller », le texte du Mac où ⌘V devient
+/// Ctrl+V.
+fn copied() -> &'static str {
+    dysflow::tr!(
+        "Text copied: press Ctrl+V to paste",
+        "Texte copié : Ctrl+V pour le coller"
+    )
 }
 
 #[cfg(test)]
@@ -782,31 +790,71 @@ mod tests {
     /// est retenu et copié, puis la panne se montre.
     #[test]
     fn a_lost_microphone_while_listening_finishes_and_keeps_the_text() {
-        let mut f = listening(true);
-        f.input(partial("Bonjour", ""));
-        let out = f.input(Input::MicFailed("Aucun micro branché".into()));
-        assert_eq!(&out[..3], &[Effect::Hide, Effect::StopMic, Effect::Finish]);
-        assert!(matches!(out[3], Effect::After(d, _) if d == CLOSING));
-        assert_eq!(out.len(), 4);
-        assert_eq!(f.phase(), &Phase::Finishing);
-        let n = timer_of(&out);
-        assert_eq!(f.input(Input::Finished(Ok("Bonjour tout".into()))), vec![]);
-        let end = f.input(Input::Timer(n));
-        assert_eq!(
-            &end[..3],
-            &[
-                Effect::Show,
-                Effect::Remember("Bonjour tout".into()),
-                Effect::WriteClipboard("Bonjour tout".into())
-            ]
-        );
-        assert!(matches!(end[3], Effect::After(d, _) if d == FAILURE));
-        assert_eq!(f.phase(), &Phase::Failed("Aucun micro branché".into()));
-        // Fermer ensuite ne le retient pas une seconde fois.
-        assert_eq!(
-            f.input(Input::Cancel),
-            vec![Effect::StopMic, Effect::CancelEngine, Effect::Hide]
-        );
+        with_ui_lang(UiLang::Fr, || {
+            let mut f = listening(true);
+            f.input(partial("Bonjour", ""));
+            let out = f.input(Input::MicFailed("Aucun micro branché".into()));
+            assert_eq!(&out[..3], &[Effect::Hide, Effect::StopMic, Effect::Finish]);
+            assert!(matches!(out[3], Effect::After(d, _) if d == CLOSING));
+            assert_eq!(out.len(), 4);
+            assert_eq!(f.phase(), &Phase::Finishing);
+            let n = timer_of(&out);
+            assert_eq!(f.input(Input::Finished(Ok("Bonjour tout".into()))), vec![]);
+            let end = f.input(Input::Timer(n));
+            assert_eq!(
+                &end[..3],
+                &[
+                    Effect::Show,
+                    Effect::Remember("Bonjour tout".into()),
+                    Effect::WriteClipboard("Bonjour tout".into())
+                ]
+            );
+            assert!(matches!(end[3], Effect::After(d, _) if d == FAILURE));
+            // La panne et le texte copié, dans un seul message (tour 2).
+            assert_eq!(
+                f.phase(),
+                &Phase::Failed("Aucun micro branché. Texte copié : Ctrl+V pour le coller".into())
+            );
+            // Fermer ensuite ne le retient pas une seconde fois.
+            assert_eq!(
+                f.input(Input::Cancel),
+                vec![Effect::StopMic, Effect::CancelEngine, Effect::Hide]
+            );
+        });
+    }
+
+    #[test]
+    fn a_lost_microphone_with_text_says_it_was_copied_in_english_too() {
+        with_ui_lang(UiLang::En, || {
+            let mut f = listening(true);
+            let n = timer_of(&f.input(Input::MicFailed("No microphone connected".into())));
+            f.input(Input::Finished(Ok("Hello".into())));
+            f.input(Input::Timer(n));
+            assert_eq!(
+                f.phase(),
+                &Phase::Failed(
+                    "No microphone connected. Text copied: press Ctrl+V to paste".into()
+                )
+            );
+        });
+    }
+
+    /// Le texte écrit rendu après une fin en échec est rogné comme celui
+    /// d'une fin réussie ; des espaces seules ne sont pas du texte.
+    #[test]
+    fn a_failed_ending_with_only_spaces_written_has_no_text() {
+        with_ui_lang(UiLang::Fr, || {
+            let mut f = listening(true);
+            f.input(partial("  ", " "));
+            let n = timer_of(&f.input(Input::Toggle));
+            f.input(Input::Finished(Err("x".into())));
+            let end = f.input(Input::Timer(n));
+            assert_eq!(end.len(), 2, "rien de retenu ni de copié : {end:?}");
+            assert_eq!(
+                f.phase(),
+                &Phase::Failed("La dictée n'a pas pu se terminer : x".into())
+            );
+        });
     }
 
     #[test]
