@@ -16,35 +16,93 @@ pub fn clipboard_reachable(os: &str, wayland_display: Option<&str>) -> bool {
     }
 }
 
-/// `WS_EX_NOACTIVATE` : une fenêtre qu'un clic n'active pas (le clavier
-/// reste à l'app où l'on écrit).
+/// `WS_EX_NOACTIVATE` : une fenêtre que le système n'active pas de lui-même
+/// (barre des tâches, Alt+Tab).
 pub const NO_ACTIVATE: isize = 0x0800_0000;
+/// `WM_MOUSEACTIVATE`, `WM_NCDESTROY` et `MA_NOACTIVATE` de `WinUser.h`.
+pub const WM_MOUSEACTIVATE: u32 = 0x0021;
+pub const WM_NCDESTROY: u32 = 0x0082;
+pub const MA_NOACTIVATE: isize = 3;
 
-/// Le style étendu `ex_style`, qu'un clic n'active plus.
+/// Le style étendu `ex_style`, que le système n'active plus.
 pub fn without_activation(ex_style: isize) -> isize {
     ex_style | NO_ACTIVATE
 }
 
-/// Ajoute `WS_EX_NOACTIVATE` au style étendu de `hwnd` : GPUI ne pose que
-/// `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` pour une fenêtre `PopUp`, et un clic
-/// sur « Copier » ou la croix prendrait sinon le clavier.
+/// La réponse de la pilule à un message, avant GPUI : un clic ne l'active
+/// pas (`MA_NOACTIVATE`), et le clic lui-même arrive ensuite
+/// (`WM_LBUTTONDOWN`) : seul `MA_NOACTIVATEANDEAT` le jetterait. Tout le
+/// reste (`None`) va à GPUI.
+pub fn pill_answer(message: u32) -> Option<isize> {
+    (message == WM_MOUSEACTIVATE).then_some(MA_NOACTIVATE)
+}
+
+/// Le numéro de la sous-classe de la pilule.
 #[cfg(windows)]
-pub fn forbid_activation(hwnd: isize) {
+const SUBCLASS: usize = 0x6479_7366; // « dysf »
+
+/// La pilule de `hwnd` ne s'active jamais, même au clic sur « Copier » ou
+/// la croix, et ne prend donc jamais le clavier.
+///
+/// GPUI ne pose que `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` pour un `PopUp`, et
+/// répond `MA_ACTIVATE` à tout `WM_MOUSEACTIVATE` (gpui-pre-windows,
+/// `events.rs`) : `WS_EX_NOACTIVATE` seul n'y suffit pas. La fenêtre est
+/// donc sous-classée (`SetWindowSubclass`) : `WM_MOUSEACTIVATE` reçoit
+/// `MA_NOACTIVATE` avant GPUI, tout le reste passe par `DefSubclassProc`
+/// jusqu'à lui, et la sous-classe se retire à `WM_NCDESTROY`.
+#[cfg(windows)]
+pub fn forbid_activation(hwnd: isize) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE,
     };
     let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
     // SAFETY : `hwnd` est la fenêtre de la pilule, vivante (elle vient de
-    // s'ouvrir), lue et écrite sur le fil qui l'a créée.
+    // s'ouvrir), lue, écrite et sous-classée sur le fil qui l'a créée ;
+    // `subclass` est une fonction `extern "system"` de la bonne signature.
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, without_activation(style));
+        if SetWindowSubclass(hwnd, Some(subclass), SUBCLASS, 0) == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn subclass(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+    _id: usize,
+    _data: usize,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    if let Some(answer) = pill_answer(message) {
+        return answer;
+    }
+    if message == WM_NCDESTROY {
+        // SAFETY : la fenêtre est encore valide pendant WM_NCDESTROY.
+        unsafe { RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS) };
+    }
+    // SAFETY : les arguments sont ceux que le système vient de passer.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_never_activates_the_pill_but_still_reaches_it() {
+        assert_eq!(pill_answer(WM_MOUSEACTIVATE), Some(MA_NOACTIVATE));
+        // WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY : à GPUI.
+        for message in [0x0201, 0x0202, 0x0200, WM_NCDESTROY] {
+            assert_eq!(pill_answer(message), None);
+        }
+    }
 
     #[test]
     fn the_pill_keeps_its_styles_and_never_activates() {
@@ -56,9 +114,12 @@ mod tests {
             popup | NO_ACTIVATE
         );
         #[cfg(windows)]
-        assert_eq!(
-            NO_ACTIVATE,
-            windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE as isize
-        );
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging as w;
+            assert_eq!(NO_ACTIVATE, w::WS_EX_NOACTIVATE as isize);
+            assert_eq!(WM_MOUSEACTIVATE, w::WM_MOUSEACTIVATE);
+            assert_eq!(WM_NCDESTROY, w::WM_NCDESTROY);
+            assert_eq!(MA_NOACTIVATE, w::MA_NOACTIVATE as isize);
+        }
     }
 }

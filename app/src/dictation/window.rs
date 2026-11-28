@@ -75,7 +75,14 @@ pub fn open(cx: &mut App) -> Result<WindowHandle<PillView>, String> {
     if cx.compositor_name() == "Wayland" {
         match cx.open_window(options(layer(), visible), build) {
             Ok(handle) => return Ok(handle),
-            // GNOME : pas de couche, une fenêtre ordinaire au-dessus.
+            // GNOME : pas de couche, une fenêtre `PopUp`. Sous Wayland, le
+            // `PopUp` de GPUI est une fenêtre de premier niveau ordinaire, et
+            // `focus` n'y est pas lu : le compositeur peut lui donner le
+            // clavier. La spec l'accepte (« non focalisable si le système le
+            // permet » ; la pilule part avant tout collage, et rien n'est
+            // collé dans ce lot) ; le cas est mesuré sur GNOME en tâche 10.
+            // Voir docs/superpowers/specs/2026-11-28-dictee-linux-windows-design.md,
+            // section « La pilule » (Ruling 15).
             Err(err)
                 if err
                     .downcast_ref::<gpui::layer_shell::LayerShellNotSupportedError>()
@@ -87,19 +94,38 @@ pub fn open(cx: &mut App) -> Result<WindowHandle<PillView>, String> {
         .open_window(options(WindowKind::PopUp, visible), build)
         .map_err(|err| format!("{err:#}"))?;
     #[cfg(windows)]
-    let _ = handle.update(cx, |_, window, _| forbid_activation(window));
+    {
+        let forbidden = handle
+            .update(cx, |_, window, _| forbid_activation(window))
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+        if let Err(err) = forbidden {
+            // La pilule s'ouvre quand même : un clic pourrait alors lui
+            // donner le clavier.
+            eprintln!(
+                "{}",
+                dysflow::tr!(
+                    en = "dysflow: the dictation pill may take the keyboard ({})",
+                    fr = "dysflow : la pilule de la dictée peut prendre le clavier ({})",
+                    err
+                )
+            );
+        }
+    }
     Ok(handle)
 }
 
-/// `WS_EX_NOACTIVATE` sur la fenêtre de la pilule, juste après son ouverture.
+/// La pilule qui ne s'active jamais (`system::forbid_activation`), juste
+/// après son ouverture.
 #[cfg(windows)]
-fn forbid_activation(window: &Window) {
+fn forbid_activation(window: &Window) -> Result<(), String> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-        crate::dictation::system::forbid_activation(win32.hwnd.get());
+    let handle = HasWindowHandle::window_handle(window).map_err(|e| e.to_string())?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win32) => {
+            crate::dictation::system::forbid_activation(win32.hwnd.get())
+        }
+        _ => Err("no Win32 window handle".into()),
     }
 }
 
