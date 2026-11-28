@@ -41,11 +41,25 @@ pub trait Capture: Send {}
 /// Le rappel qui reçoit le son : du 16 kHz mono.
 pub type MicSink = Box<dyn FnMut(&[f32]) + Send>;
 
+/// Le rappel qui reçoit la panne d'un flux qui jouait (micro débranché en
+/// pleine dictée), sur le fil du système : il ne doit pas bloquer.
+pub type MicErrorSink = Box<dyn Fn(MicError) + Send>;
+
 /// Un micro. `sink` reçoit du 16 kHz mono (le rééchantillonnage est dans
 /// l'implémentation), sur le fil de rappel du système : il ne doit pas
-/// bloquer. `device` vide : le micro du système.
+/// bloquer. `on_error` reçoit la panne d'un flux déjà ouvert ; l'échec de
+/// l'ouverture, lui, revient en `Err`. `device` vide : le micro du système.
+///
+/// `open` et `devices` peuvent bloquer (le système ouvre l'appareil), et
+/// lâcher une `Capture` attend la fin de son fil : jamais sur le fil de
+/// l'interface.
 pub trait Microphone: Send + Sync {
-    fn open(&self, device: &str, sink: MicSink) -> Result<Box<dyn Capture>, MicError>;
+    fn open(
+        &self,
+        device: &str,
+        sink: MicSink,
+        on_error: MicErrorSink,
+    ) -> Result<Box<dyn Capture>, MicError>;
 
     /// Les noms des micros branchés.
     fn devices(&self) -> Vec<String>;
@@ -60,6 +74,17 @@ pub fn choose_device(wanted: &str, available: &[String]) -> Option<String> {
         .iter()
         .find(|name| name.as_str() == wanted)
         .cloned()
+}
+
+/// Classe la panne d'un flux qui jouait : l'appareil parti est un micro
+/// débranché.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn stream_error_of(gone: bool, text: &str) -> MicError {
+    if gone {
+        MicError::NoDevice
+    } else {
+        error_of(text)
+    }
 }
 
 /// Classe le texte d'une erreur `cpal`. Sous Windows, un refus dans
@@ -80,7 +105,12 @@ pub struct SystemMicrophone;
 
 #[cfg(not(any(target_os = "linux", windows)))]
 impl Microphone for SystemMicrophone {
-    fn open(&self, _device: &str, _sink: MicSink) -> Result<Box<dyn Capture>, MicError> {
+    fn open(
+        &self,
+        _device: &str,
+        _sink: MicSink,
+        _on_error: MicErrorSink,
+    ) -> Result<Box<dyn Capture>, MicError> {
         Err(MicError::NoDevice)
     }
 
@@ -92,7 +122,8 @@ impl Microphone for SystemMicrophone {
 #[cfg(any(target_os = "linux", windows))]
 mod system {
     use super::{
-        choose_device, error_of, Capture, MicError, MicSink, Microphone, SystemMicrophone,
+        choose_device, error_of, stream_error_of, Capture, MicError, MicErrorSink, MicSink,
+        Microphone, SystemMicrophone,
     };
     use crate::dictation::audio::Downsampler;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -102,6 +133,7 @@ mod system {
     use std::thread::JoinHandle;
 
     type Sink = Arc<Mutex<MicSink>>;
+    type Errors = Arc<Mutex<MicErrorSink>>;
 
     /// L'écoute : le flux vit sur son fil, qui le lâche quand `end` se ferme.
     struct Listening {
@@ -121,12 +153,18 @@ mod system {
     }
 
     impl Microphone for SystemMicrophone {
-        fn open(&self, device: &str, sink: MicSink) -> Result<Box<dyn Capture>, MicError> {
+        fn open(
+            &self,
+            device: &str,
+            sink: MicSink,
+            on_error: MicErrorSink,
+        ) -> Result<Box<dyn Capture>, MicError> {
             let sink: Sink = Arc::new(Mutex::new(sink));
+            let errors: Errors = Arc::new(Mutex::new(on_error));
             let chosen = choose_device(device, &self.devices());
-            match listen(chosen.clone(), sink.clone()) {
+            match listen(chosen.clone(), sink.clone(), errors.clone()) {
                 // Le micro choisi échoue : une fois le micro du système.
-                Err(_) if chosen.is_some() => listen(None, sink),
+                Err(_) if chosen.is_some() => listen(None, sink, errors),
                 other => other,
             }
         }
@@ -140,12 +178,16 @@ mod system {
     }
 
     /// Démarre le fil `dysflow-micro` et attend qu'il dise si le flux joue.
-    fn listen(name: Option<String>, sink: Sink) -> Result<Box<dyn Capture>, MicError> {
+    fn listen(
+        name: Option<String>,
+        sink: Sink,
+        errors: Errors,
+    ) -> Result<Box<dyn Capture>, MicError> {
         let (end, ended) = mpsc::channel::<()>();
         let (ready, started) = mpsc::channel::<Result<(), MicError>>();
         let thread = std::thread::Builder::new()
             .name("dysflow-micro".into())
-            .spawn(move || match start(name, sink) {
+            .spawn(move || match start(name, sink, errors) {
                 Ok(stream) => {
                     let _ = ready.send(Ok(()));
                     // Rend la main quand l'écoute est lâchée (le canal se ferme).
@@ -170,7 +212,7 @@ mod system {
         }
     }
 
-    fn start(name: Option<String>, sink: Sink) -> Result<Stream, MicError> {
+    fn start(name: Option<String>, sink: Sink, errors: Errors) -> Result<Stream, MicError> {
         let host = cpal::default_host();
         let device = match name {
             Some(wanted) => host
@@ -193,8 +235,13 @@ mod system {
         let format = supported.sample_format();
         let config: StreamConfig = supported.into();
         let mut down = Downsampler::new(rate, channels);
-        let on_error = |e: cpal::StreamError| {
-            eprintln!("dysflow: micro : {e}");
+        // La panne d'un flux qui jouait : relayée au contrôleur
+        // (`Input::MicFailed`), sans quoi la dictée resterait muette.
+        let on_error = move |e: cpal::StreamError| {
+            let gone = matches!(e, cpal::StreamError::DeviceNotAvailable);
+            if let Ok(errors) = errors.lock() {
+                (*errors)(stream_error_of(gone, &e.to_string()));
+            }
         };
         let mut deliver = move |interleaved: &[f32]| {
             let out = down.push(interleaved);
@@ -284,6 +331,16 @@ mod tests {
                 "Dictation couldn't start: x"
             );
         });
+    }
+
+    #[test]
+    fn a_microphone_gone_while_listening_is_no_device() {
+        assert_eq!(stream_error_of(true, "device gone"), MicError::NoDevice);
+        assert_eq!(
+            stream_error_of(false, "backend"),
+            MicError::Failed("backend".into())
+        );
+        assert_eq!(stream_error_of(false, "(0x80070005)"), MicError::Denied);
     }
 
     #[test]
