@@ -2,6 +2,7 @@
 //! la marche, la pilule et sa fenêtre, et le contrôleur qui les relie.
 
 pub mod audio;
+pub mod consent;
 pub mod controller;
 pub mod engine;
 pub mod flow;

@@ -52,6 +52,8 @@ use gpui::{
 use gpui_component::slider::{SliderEvent, SliderState};
 
 use crate::autostart::LoginSupport;
+use crate::dictation::consent::{self, Consent};
+use crate::dictation::mic::Microphone;
 use crate::session::Session;
 use crate::theme::{self, Palette};
 use crate::transport::ReaderBar;
@@ -287,8 +289,16 @@ pub struct SettingsPage {
     login_error: Option<String>,
     /// Un changement est parti au système : un second attend sa réponse.
     login_writing: bool,
+    /// Où lire les micros branchés (`None` : jamais lus ; les essais
+    /// donnent une doublure, `run` le vrai système).
+    microphone: Option<Arc<dyn Microphone>>,
+    /// Les micros branchés, lus à l'ouverture de la section Dictée.
+    microphones: Vec<String>,
+    /// L'autorisation du micro que Windows donne à l'app.
+    consent: Consent,
     _sliders: [Subscription; 2],
     _load: gpui::Task<()>,
+    _inputs: gpui::Task<()>,
     _login: gpui::Task<()>,
 }
 
@@ -371,8 +381,12 @@ impl SettingsPage {
             login: None,
             login_error: None,
             login_writing: false,
+            microphone: None,
+            microphones: Vec::new(),
+            consent: Consent::Unknown,
             _sliders: [speed_events, size_events],
             _load: gpui::Task::ready(()),
+            _inputs: gpui::Task::ready(()),
             _login: gpui::Task::ready(()),
         }
     }
@@ -468,8 +482,86 @@ impl SettingsPage {
         if Section::available().contains(&section) && section != self.section {
             self.section = section;
             self.close_sheet(cx);
+            if matches!(section, Section::Dictee | Section::Autorisations) {
+                self.read_dictation_inputs(cx);
+            }
             cx.notify();
         }
+    }
+
+    /// La dictée de cette app est active : avec le moteur (`dictation`), sous
+    /// Linux et Windows. Sinon la section reste montrée, grisée.
+    pub fn dictation_live(&self) -> bool {
+        cfg!(feature = "dictation") && self.system == System::Other
+    }
+
+    /// Les micros se lisent sur `source` : ici seulement, les essais ne
+    /// touchent jamais au vrai système.
+    pub fn set_microphone_source(&mut self, source: Arc<dyn Microphone>) {
+        self.microphone = Some(source);
+    }
+
+    /// Les micros branchés, tels que la section les a lus.
+    pub fn microphones(&self) -> &[String] {
+        &self.microphones
+    }
+
+    /// L'autorisation du micro, telle que la page l'a lue.
+    pub fn consent(&self) -> Consent {
+        self.consent
+    }
+
+    /// Lit les micros et l'autorisation du micro hors du fil de l'interface
+    /// (le système peut mettre du temps à répondre).
+    fn read_dictation_inputs(&mut self, cx: &mut Context<Self>) {
+        if !self.dictation_live() {
+            return;
+        }
+        let source = self.microphone.clone();
+        self._inputs = cx.spawn(async move |this, cx| {
+            let (devices, consent) = cx
+                .background_executor()
+                .spawn(async move {
+                    (
+                        source.map(|m| m.devices()),
+                        if cfg!(windows) {
+                            consent::mic_consent()
+                        } else {
+                            Consent::Unknown
+                        },
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                if let Some(devices) = devices {
+                    page.microphones = devices;
+                }
+                page.consent = consent;
+                cx.notify();
+            });
+        });
+    }
+
+    /// Choisit le micro de la dictée (vide : celui du système).
+    pub fn choose_microphone(&mut self, value: String, cx: &mut Context<Self>) {
+        self.save(
+            SettingsPatch {
+                input_device: Some(value),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    /// « Délai et mémoire » : la pilule montre ses mesures.
+    pub fn set_dictation_stats(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.save(
+            SettingsPatch {
+                dictation_stats: Some(on),
+                ..Default::default()
+            },
+            cx,
+        );
     }
 
     /// ↑ (−1) ou ↓ (+1) dans la liste : la section voisine, sans boucler.
@@ -1295,6 +1387,12 @@ fn preview_patch(values: &mut SettingsView, patch: &SettingsPatch) {
     }
     if let Some(device) = &patch.output_device {
         values.output_device = device.clone();
+    }
+    if let Some(device) = &patch.input_device {
+        values.input_device = device.clone();
+    }
+    if let Some(on) = patch.dictation_stats {
+        values.dictation_stats = on;
     }
     if let Some((language, voice)) = &patch.voice_for_language {
         values

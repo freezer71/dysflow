@@ -377,6 +377,10 @@ pub fn run(launch: Launch) {
                         m.watch_voice_setup(reply, cx);
                         // Les vraies sorties audio : ici seulement, les essais
                         // n'en énumèrent jamais.
+                        // Les vrais micros, pour la section Dictée.
+                        m.settings().clone().update(cx, |page, _| {
+                            page.set_microphone_source(Arc::new(dictation::mic::SystemMicrophone))
+                        });
                         m.bar().clone().update(cx, |bar, cx| {
                             bar.set_output_source(
                                 Arc::new(dysflow::audio::player::output_devices),

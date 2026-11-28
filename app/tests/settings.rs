@@ -1024,9 +1024,7 @@ fn dictation_on_the_mac_keeps_macos_dictation(cx: &mut TestAppContext) {
     assert!(rows[0].active);
     // Le lecteur d'un binaire qui charge Parakeet (`dictation`, Linux et
     // Windows) le liste aussi : sur le vrai Mac, la feature n'est jamais là.
-    assert!(
-        cfg!(feature = "dictation") || rows.iter().all(|m| m.id != "parakeet_tdt_v3_int8")
-    );
+    assert!(cfg!(feature = "dictation") || rows.iter().all(|m| m.id != "parakeet_tdt_v3_int8"));
 }
 
 /// L'ouverture à la connexion, sans le vrai système : l'état est une
@@ -1340,4 +1338,155 @@ fn login_on_the_mac_stays_unavailable(cx: &mut TestAppContext) {
     settle(&mut sw);
     assert_eq!(page.read_with(cx, |p, _| p.login_state()), None);
     assert!(sw.debug_bounds("settings-login-error").is_none());
+}
+
+// La section Dictée de Linux et de Windows.
+
+/// Les micros d'une doublure : `devices()` seul se lit, jamais le vrai
+/// système ni un flux.
+struct FakeMics(Vec<String>);
+
+impl dysflow_app::dictation::mic::Microphone for FakeMics {
+    fn open(
+        &self,
+        _device: &str,
+        _sink: dysflow_app::dictation::mic::MicSink,
+        _on_error: dysflow_app::dictation::mic::MicErrorSink,
+    ) -> Result<Box<dyn dysflow_app::dictation::mic::Capture>, dysflow_app::dictation::mic::MicError>
+    {
+        Err(dysflow_app::dictation::mic::MicError::NoDevice)
+    }
+
+    fn devices(&self) -> Vec<String> {
+        self.0.clone()
+    }
+}
+
+/// La section Dictée de `System::Other`, ses micros donnés par `mics`.
+fn open_dictation(
+    main: &Entity<MainWindow>,
+    mics: &[&str],
+    cx: &mut VisualTestContext,
+) -> (Entity<SettingsPage>, VisualTestContext) {
+    let page = main.read_with(cx, |m, _| m.settings().clone());
+    page.update(cx, |p, _| {
+        p.set_system(System::Other);
+        p.set_microphone_source(Arc::new(FakeMics(
+            mics.iter().map(|m| m.to_string()).collect(),
+        )));
+    });
+    let (page, mut sw) = open_settings(main, cx);
+    page.update(cx, |p, cx| p.select(Section::Dictee, cx));
+    tall(&mut sw);
+    (page, sw)
+}
+
+#[cfg(feature = "dictation")]
+#[gpui::test]
+fn the_language_row_says_detected_automatically(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let (page, mut sw) = open_dictation(&main, &[], cx);
+    assert!(page.read_with(cx, |p, _| p.dictation_live()));
+    set_ui_lang(UiLang::En);
+    assert_eq!(
+        SettingsPage::dictation_language_value(),
+        "Detected automatically"
+    );
+    set_ui_lang(UiLang::Fr);
+    assert_eq!(
+        SettingsPage::dictation_language_value(),
+        "Détectée automatiquement"
+    );
+    settle(&mut sw);
+    assert!(sw.debug_bounds("settings-dictation-language").is_some());
+    // Une information : rien à ouvrir, aucun choix.
+    click_on(&mut sw, "settings-dictation-language");
+    assert!(sw.debug_bounds("settings-dictation-language-0").is_none());
+}
+
+#[cfg(feature = "dictation")]
+#[gpui::test]
+fn choosing_a_microphone_writes_it(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let (page, mut sw) = open_dictation(&main, &["Micro USB", "Casque"], cx);
+    settle(&mut sw);
+    assert_eq!(
+        page.read_with(cx, |p, _| p.microphones().to_vec()),
+        ["Micro USB", "Casque"],
+        "les micros sont lus à l'ouverture de la section"
+    );
+    assert_eq!(
+        page.read_with(cx, |p, _| p.values().unwrap().input_device.clone()),
+        ""
+    );
+
+    click_on(&mut sw, "settings-microphone");
+    assert!(
+        sw.debug_bounds("settings-microphone-0").is_some(),
+        "Micro du système en tête"
+    );
+    click_on(&mut sw, "settings-microphone-2");
+    settle(&mut sw);
+    assert_eq!(
+        page.read_with(cx, |p, _| p.values().unwrap().input_device.clone()),
+        "Casque"
+    );
+    assert_eq!(
+        session.ask(|r| r.settings().input_device).as_deref(),
+        Some("Casque")
+    );
+
+    // Le micro du système revient par le premier choix.
+    click_on(&mut sw, "settings-microphone");
+    click_on(&mut sw, "settings-microphone-0");
+    assert_eq!(
+        session.ask(|r| r.settings().input_device).as_deref(),
+        Some("")
+    );
+
+    // « Délai et mémoire » écrit ses statistiques.
+    click_on(&mut sw, "settings-dictation-delay");
+    assert_eq!(session.ask(|r| r.settings().dictation_stats), Some(true));
+}
+
+#[cfg(feature = "dictation")]
+#[gpui::test]
+fn the_shortcut_row_copies_the_command(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let (_page, mut sw) = open_dictation(&main, &[], cx);
+    assert!(
+        sw.debug_bounds("settings-shortcut-dictation").is_some(),
+        "la commande"
+    );
+    click_on(&mut sw, "settings-shortcut-dictation-copy");
+    let copied = sw.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("dysflow-app --dicter"));
+}
+
+#[cfg(not(feature = "dictation"))]
+#[gpui::test]
+fn without_the_engine_the_section_stays_unavailable(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let (page, mut sw) = open_dictation(&main, &["Micro USB"], cx);
+    assert!(!page.read_with(cx, |p, _| p.dictation_live()));
+    assert!(
+        page.read_with(cx, |p, _| p.microphones().is_empty()),
+        "aucun micro n'est énuméré"
+    );
+    assert!(sw
+        .debug_bounds("settings-shortcut-dictation-copy")
+        .is_none());
+    assert!(sw.debug_bounds("settings-microphone").is_none());
+    click_on(&mut sw, "settings-dictation-delay");
+    assert!(!page.read_with(cx, |p, _| p.values().unwrap().dictation_stats));
+    assert_eq!(session.ask(|r| r.settings().dictation_stats), Some(false));
 }

@@ -45,15 +45,17 @@ pub enum SettingsMenu {
     Font,
     Theme,
     UiLanguage,
+    Microphone,
 }
 
 impl SettingsMenu {
-    pub(super) const ALL: [SettingsMenu; 5] = [
+    pub(super) const ALL: [SettingsMenu; 6] = [
         SettingsMenu::Voice,
         SettingsMenu::Output,
         SettingsMenu::Font,
         SettingsMenu::Theme,
         SettingsMenu::UiLanguage,
+        SettingsMenu::Microphone,
     ];
 
     fn index(self) -> usize {
@@ -68,6 +70,7 @@ impl SettingsMenu {
             SettingsMenu::Font => "settings-font",
             SettingsMenu::Theme => "settings-theme",
             SettingsMenu::UiLanguage => "settings-ui-language",
+            SettingsMenu::Microphone => "settings-microphone",
         }
     }
 
@@ -79,6 +82,7 @@ impl SettingsMenu {
             SettingsMenu::Font => tr!("Reading font", "Police de lecture"),
             SettingsMenu::Theme => tr!("Theme", "Thème"),
             SettingsMenu::UiLanguage => tr!("Interface language", "Langue de l'interface"),
+            SettingsMenu::Microphone => tr!("Microphone", "Micro"),
         }
     }
 }
@@ -216,6 +220,11 @@ pub(super) fn value_text(p: &Palette, text: SharedString, min: f32) -> gpui::Div
 }
 
 impl SettingsPage {
+    /// « Détectée automatiquement » : la langue de la dictée n'a pas de menu.
+    pub fn dictation_language_value() -> &'static str {
+        texts::dictation_language_value()
+    }
+
     /// Le focus d'un menu local (ses essais au clavier le lisent).
     pub fn menu_focus(&self, menu: SettingsMenu) -> &gpui::FocusHandle {
         &self.menu_focus[menu.index()]
@@ -789,7 +798,54 @@ impl SettingsPage {
         vec![card.into_any_element()]
     }
 
-    fn dictation_shortcut_row(p: &'static Palette, first: bool, system: System) -> gpui::Div {
+    /// « Dicter » : avec le moteur, la commande à associer à un raccourci du
+    /// bureau et son bouton pour la copier ; sinon, le champ grisé.
+    fn dictation_shortcut_row(
+        &self,
+        p: &'static Palette,
+        first: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let system = self.system();
+        if self.dictation_live() {
+            let command = texts::DICTATION_COMMAND;
+            let copy = kit::button(
+                "settings-shortcut-dictation-copy",
+                kit::Kind::Secondary,
+                true,
+                p,
+                cx,
+            )
+            .font_weight(controls::MEDIUM)
+            .label(tr!("Copy the command", "Copier la commande"))
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.to_owned()))
+            });
+            let field = div()
+                .debug_selector(|| "settings-shortcut-dictation".to_string())
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(controls::POPUP_HEIGHT))
+                .px(px(10.0))
+                .rounded(px(7.0))
+                .bg(p.control())
+                .text_size(px(13.0))
+                .text_color(p.ink())
+                .child(command);
+            return setting_row(
+                p,
+                first,
+                tr!("Dictate", "Dicter"),
+                Some(texts::dictation_command_detail()),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(field)
+                    .child(copy),
+            );
+        }
         setting_row(
             p,
             first,
@@ -815,20 +871,93 @@ impl SettingsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let live = self.dictation_live();
         let page = cx.entity();
+        let stats = live && self.values().is_some_and(|v| v.dictation_stats);
         let delay = controls::switch(
             "settings-dictation-delay",
-            false,
-            false,
-            Some(super::not_yet_available()),
+            stats,
+            live,
+            (!live).then(super::not_yet_available),
             tr!("Delay and memory", "Délai et mémoire"),
             p,
             window,
             cx,
-            move |_, _, cx| page.update(cx, |_, _| {}),
+            move |on, _, cx| {
+                page.update(cx, |page, cx| {
+                    if page.dictation_live() {
+                        page.set_dictation_stats(on, cx)
+                    }
+                })
+            },
         );
+        let language: gpui::AnyElement = if live {
+            div()
+                .debug_selector(|| "settings-dictation-language".to_string())
+                .child(value_text(p, Self::dictation_language_value().into(), 0.0))
+                .into_any_element()
+        } else {
+            Self::unavailable_menu(
+                "settings-dictation-language",
+                tr!("French", "Français"),
+                &[tr!("French", "Français"), tr!("English", "Anglais")],
+                p,
+                window,
+                cx,
+            )
+            .into_any_element()
+        };
+        let microphone: gpui::AnyElement = if live {
+            let chosen = self
+                .values()
+                .map(|v| v.input_device.clone())
+                .unwrap_or_default();
+            let choices = texts::microphone_choices(&self.microphones, &chosen);
+            self.local_menu(
+                SettingsMenu::Microphone,
+                choices
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (value, title))| Choice::new(value, title, i.to_string()))
+                    .collect(),
+                Some(chosen),
+                SharedString::default(),
+                None,
+                |page, value, cx| page.choose_microphone(value, cx),
+                p,
+                window,
+                cx,
+            )
+            .into_any_element()
+        } else {
+            Self::unavailable_menu(
+                "settings-dictation-microphone",
+                texts::microphone_choice(self.system()),
+                &[
+                    texts::microphone_choice(self.system()),
+                    tr!("System input", "Entrée du système"),
+                ],
+                p,
+                window,
+                cx,
+            )
+            .into_any_element()
+        };
+        let delay_row = if live {
+            delay.into_any_element()
+        } else {
+            controls::unavailable(
+                "settings-dictation-delay-why",
+                delay,
+                super::not_yet_available(),
+            )
+            .into_any_element()
+        };
         let card = group(p)
-            .child(self.model_table(models::Table::Dictation, p, window, cx).into_any_element())
+            .child(
+                self.model_table(models::Table::Dictation, p, window, cx)
+                    .into_any_element(),
+            )
             .child(setting_row(
                 p,
                 false,
@@ -837,52 +966,56 @@ impl SettingsPage {
                     "All dictation models, to search, download and choose",
                     "Tous les modèles de dictée, à chercher, télécharger et choisir"
                 )),
-                kit::button("settings-browse-models", kit::Kind::Secondary, true, p, cx).font_weight(controls::MEDIUM)
+                kit::button("settings-browse-models", kit::Kind::Secondary, true, p, cx)
+                    .font_weight(controls::MEDIUM)
                     .label(tr!("Browse models…", "Parcourir les modèles…"))
-                    .on_click(cx.listener(|page, _, window, cx| page.open_sheet(sheets::SheetKind::Models, window, cx))),
+                    .on_click(cx.listener(|page, _, window, cx| {
+                        page.open_sheet(sheets::SheetKind::Models, window, cx)
+                    })),
             ))
-            .child(Self::dictation_shortcut_row(p, false, self.system()))
+            .child(self.dictation_shortcut_row(p, false, cx))
             .child(setting_row(
                 p,
                 false,
                 tr!("Language", "Langue"),
                 Some(texts::dictation_language_detail(self.system())),
-                Self::unavailable_menu(
-                    "settings-dictation-language",
-                    tr!("French", "Français"),
-                    &[tr!("French", "Français"), tr!("English", "Anglais")],
-                    p,
-                    window,
-                    cx,
-                ),
+                language,
             ))
             .child(setting_row(
                 p,
                 false,
                 tr!("Microphone", "Micro"),
                 Some(texts::microphone_detail(self.system())),
-                Self::unavailable_menu(
-                    "settings-dictation-microphone",
-                    texts::microphone_choice(self.system()),
-                    &[
-                        texts::microphone_choice(self.system()),
-                        tr!("System input", "Entrée du système"),
-                    ],
-                    p,
-                    window,
-                    cx,
-                ),
-            ))
-            .child(setting_row(
+                microphone,
+            ));
+        let card = if live {
+            card.child(setting_row(
                 p,
                 false,
-                tr!("Delay and memory", "Délai et mémoire"),
+                tr!("Typing", "Saisie"),
                 Some(tr!(
-                    "In the dictation window: the text delay and the memory the model uses",
-                    "Dans la fenêtre de dictée : le délai du texte et la mémoire occupée par le modèle"
+                    "The text is copied once the dictation is done",
+                    "Le texte est copié une fois la dictée finie"
                 )),
-                controls::unavailable("settings-dictation-delay-why", delay, super::not_yet_available()),
-            ));
+                value_text(
+                    p,
+                    tr!("Through the clipboard", "Par le presse-papiers").into(),
+                    0.0,
+                ),
+            ))
+        } else {
+            card
+        };
+        let card = card.child(setting_row(
+            p,
+            false,
+            tr!("Delay and memory", "Délai et mémoire"),
+            Some(tr!(
+                "In the dictation window: the text delay and the memory the model uses",
+                "Dans la fenêtre de dictée : le délai du texte et la mémoire occupée par le modèle"
+            )),
+            delay_row,
+        ));
         vec![card.into_any_element()]
     }
 
@@ -913,7 +1046,11 @@ impl SettingsPage {
         )
     }
 
-    fn shortcuts_section(&mut self, p: &'static Palette) -> Vec<AnyElement> {
+    fn shortcuts_section(
+        &mut self,
+        p: &'static Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let card = group(p)
             .child(Self::shortcut_row(
                 p,
@@ -934,7 +1071,7 @@ impl SettingsPage {
                 tr!("At its last size", "Dans sa dernière taille"),
                 texts::reader_shortcut(self.system()),
             ))
-            .child(Self::dictation_shortcut_row(p, false, self.system()));
+            .child(self.dictation_shortcut_row(p, false, cx));
         let callout = texts::voiceover_callout(self.system())
             .map(|text| kit::callout(p, IconName::Info, text.into()).mt(px(14.0)));
         std::iter::once(card.into_any_element())
@@ -962,6 +1099,54 @@ impl SettingsPage {
         )
     }
 
+    /// « Micro » des Autorisations quand l'app dicte : sous Windows l'état
+    /// que le système donne et le bouton de ses réglages ; ailleurs, rien à
+    /// autoriser.
+    fn microphone_permission_row(&self, p: &'static Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let control: gpui::AnyElement = if cfg!(windows) {
+            let open = kit::button(
+                "settings-open-microphone-settings",
+                kit::Kind::Secondary,
+                true,
+                p,
+                cx,
+            )
+            .font_weight(controls::MEDIUM)
+            .label(tr!(
+                "Open microphone settings",
+                "Ouvrir les réglages du micro"
+            ))
+            .on_click(|_, _, cx| cx.open_url("ms-settings:privacy-microphone"));
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .debug_selector(|| "settings-microphone-consent".to_string())
+                        .child(value_text(p, texts::consent(self.consent()).into(), 0.0)),
+                )
+                .child(open)
+                .into_any_element()
+        } else {
+            div()
+                .debug_selector(|| "settings-microphone-nothing".to_string())
+                .child(value_text(
+                    p,
+                    tr!("Nothing to allow", "Rien à autoriser").into(),
+                    0.0,
+                ))
+                .into_any_element()
+        };
+        setting_row(
+            p,
+            false,
+            tr!("Microphone", "Micro"),
+            Some(texts::microphone_permission_detail(self.system())),
+            control,
+        )
+    }
+
     fn permissions_section(
         &mut self,
         p: &'static Palette,
@@ -978,14 +1163,19 @@ impl SettingsPage {
             ),
             cx,
         ));
-        let card = card.child(Self::permission_row(
-            p,
-            false,
-            "settings-allow-microphone",
-            tr!("Microphone", "Micro"),
-            texts::microphone_permission_detail(self.system()),
-            cx,
-        ));
+        let microphone = if self.dictation_live() {
+            self.microphone_permission_row(p, cx)
+        } else {
+            Self::permission_row(
+                p,
+                false,
+                "settings-allow-microphone",
+                tr!("Microphone", "Micro"),
+                texts::microphone_permission_detail(self.system()),
+                cx,
+            )
+        };
+        let card = card.child(microphone);
         vec![card.into_any_element()]
     }
 
@@ -1265,7 +1455,7 @@ impl Render for SettingsPage {
                 Section::Voix => self.voice_section(p, window, cx),
                 Section::Affichage => self.display_section(p, window, cx),
                 Section::Dictee => self.dictation_section(p, window, cx),
-                Section::Raccourcis => self.shortcuts_section(p),
+                Section::Raccourcis => self.shortcuts_section(p, cx),
                 Section::Autorisations => self.permissions_section(p, cx),
                 Section::Demarrage => self.startup_section(p, window, cx),
             }
@@ -1528,6 +1718,52 @@ pub(crate) mod texts {
         match system {
             System::Mac => "⌃⌥S",
             System::Other => "Ctrl+Alt+S",
+        }
+    }
+
+    /// La commande que le bureau associe à un raccourci.
+    pub const DICTATION_COMMAND: &str = "dysflow-app --dicter";
+
+    /// L'aide de la ligne « Dicter » qui montre la commande.
+    pub fn dictation_command_detail() -> &'static str {
+        tr!(
+            "Bind this command to a shortcut in your desktop's settings",
+            "Associez cette commande à un raccourci dans les réglages de votre bureau"
+        )
+    }
+
+    /// La langue de la dictée : celle que le modèle reconnaît.
+    pub fn dictation_language_value() -> &'static str {
+        tr!("Detected automatically", "Détectée automatiquement")
+    }
+
+    /// Les choix du menu du micro : celui du système, les micros branchés,
+    /// puis le choisi s'il est débranché. La valeur vide est le système.
+    pub fn microphone_choices(devices: &[String], chosen: &str) -> Vec<(String, String)> {
+        let mut list = vec![(
+            String::new(),
+            tr!("System microphone", "Micro du système").to_owned(),
+        )];
+        list.extend(devices.iter().map(|d| (d.clone(), d.clone())));
+        if !chosen.is_empty() && !devices.iter().any(|d| d == chosen) {
+            list.push((
+                chosen.to_owned(),
+                tr!(en = "{} (disconnected)", fr = "{} (débranché)", chosen),
+            ));
+        }
+        list
+    }
+
+    /// L'autorisation du micro que Windows donne à l'app.
+    pub fn consent(consent: crate::dictation::consent::Consent) -> &'static str {
+        use crate::dictation::consent::Consent;
+        match consent {
+            Consent::Allowed => tr!("Allowed", "Autorisé"),
+            Consent::Denied => tr!(
+                "Denied: allow it in the Windows settings",
+                "Refusé : autorisez-le dans les réglages de Windows"
+            ),
+            Consent::Unknown => tr!("Not known yet", "Pas encore connu"),
         }
     }
 

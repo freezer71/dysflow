@@ -341,14 +341,15 @@ pub fn with_system_dictation(
 /// Les lignes de la dictée (`DictationRows.rows`). Sur le Mac, « Dictée de
 /// macOS » en tête (utilisée : l'app GPUI ne dicte qu'avec elle), puis les
 /// modèles de dictée. Ailleurs, aucune dictée du système : les modèles
-/// seuls, aucun utilisé (l'app n'y dicte pas encore).
+/// seuls ; avec le moteur (`dictation`), Parakeet installé est « utilisé »
+/// (le seul modèle de dictée ici), sans lui aucun ne l'est.
 pub fn dictation_rows(all: &[VoiceModel], system: System) -> Vec<VoiceModel> {
     let models = all
         .iter()
         .filter(|m| m.kind == "dictation")
         .cloned()
         .map(|mut m| {
-            m.active = false;
+            m.active = system == System::Other && cfg!(feature = "dictation") && m.installed;
             m
         });
     if system == System::Other {
@@ -501,7 +502,7 @@ impl SettingsPage {
         // : ni choix, ni téléchargement, ni suppression.
         let frozen = dictation && dictation_frozen(self.system());
         // Ce qu'un clic sur la zone de choix fait. La dictée ne se choisit
-        // pas dans l'app GPUI (elle ne dicte pas) : seul le téléchargement.
+        // pas : un seul modèle ici, seul le téléchargement.
         #[derive(Clone, Copy, PartialEq)]
         enum Click {
             Use,
@@ -890,14 +891,36 @@ mod tests {
         let rows = dictation_rows(&used, System::Other);
         let ids: Vec<_> = rows.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["parakeet_tdt_v3_int8"]);
-        assert!(rows.iter().all(|m| !m.system && !m.active));
+        assert!(rows.iter().all(|m| !m.system));
+        // Utilisé seulement avec le moteur, et s'il est installé.
+        assert!(rows
+            .iter()
+            .all(|m| m.active == (cfg!(feature = "dictation") && m.installed)));
+    }
+
+    /// Avec le moteur, Parakeet installé est « utilisé » ; non installé, non.
+    #[test]
+    fn an_installed_parakeet_is_in_use_only_with_the_engine() {
+        let mut installed = row("parakeet_tdt_v3_int8", "dictation", false, true);
+        installed.active = false;
+        let missing = row("parakeet_tdt_v3_int8", "dictation", false, false);
+        let rows = dictation_rows(&[installed, missing], System::Other);
+        assert_eq!(rows[0].active, cfg!(feature = "dictation"));
+        assert!(!rows[1].active);
+        // Le Mac garde sa dictée du système, le modèle n'y est pas utilisé.
+        let mut mac = row("parakeet_tdt_v3", "dictation", false, true);
+        mac.active = false;
+        assert!(!dictation_rows(&[mac], System::Mac)[1].active);
     }
 
     /// La table de la dictée ne se fige que sans le moteur : avec la feature
     /// `dictation` (sherpa-onnx lié), Linux et Windows la choisissent.
     #[test]
     fn the_dictation_table_is_frozen_only_without_the_dictation_engine() {
-        assert_eq!(dictation_frozen(System::Other), !cfg!(feature = "dictation"));
+        assert_eq!(
+            dictation_frozen(System::Other),
+            !cfg!(feature = "dictation")
+        );
     }
 
     #[test]
