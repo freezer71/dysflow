@@ -26,7 +26,9 @@ pub enum ModelState {
 /// Un moteur de dictée : sait dire où en est son modèle, et lancer une dictée.
 pub trait DictationEngine: Send + Sync {
     fn state(&self) -> ModelState;
-    /// Lance une dictée ; `sink` reçoit les événements sur le fil de la
+    /// Lance une dictée. **Peut bloquer** (premier `recognizer_for`, chargement
+    /// de Silero dans `detector_for`) : à appeler hors du fil de l'interface.
+    /// `sink` reçoit les événements sur le fil de la
     /// dictée, jamais après `cancel`, et ne doit pas rappeler la dictée.
     fn start(&self, sink: Box<dyn Fn(Event) + Send>) -> Result<Box<dyn Running>, String>;
     /// Le temps de garde du modèle chargé (`keep_voice_minutes` : négatif,
@@ -235,20 +237,23 @@ impl DictationEngine for FakeEngine {
 
     fn start(&self, sink: Box<dyn Fn(Event) + Send>) -> Result<Box<dyn Running>, String> {
         let (events, text) = lock(&self.script).clone();
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = cancelled.clone();
+        let sink: SharedSink = Arc::new(Mutex::new(Some(sink)));
+        let replay_sink = sink.clone();
         let replay = std::thread::spawn(move || {
             for event in events {
-                if flag.load(Ordering::SeqCst) {
-                    break;
+                // Le verrou est tenu pendant l'appel : `cancel` vide le sink
+                // sous le même verrou, donc rien n'arrive après son retour.
+                match lock(&replay_sink).as_ref() {
+                    Some(sink) => sink(event),
+                    None => break,
                 }
-                sink(event);
             }
         });
         Ok(Box::new(FakeRunning {
             text,
             replay: Mutex::new(Some(replay)),
-            cancelled,
+            sink,
+            cancelled: std::sync::atomic::AtomicBool::new(false),
             pushed: self.pushed.clone(),
             cancels: self.cancels.clone(),
         }))
@@ -262,10 +267,13 @@ impl DictationEngine for FakeEngine {
 struct FakeRunning {
     text: String,
     replay: Mutex<Option<JoinHandle<()>>>,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    sink: SharedSink,
+    cancelled: std::sync::atomic::AtomicBool,
     pushed: Arc<AtomicUsize>,
     cancels: Arc<AtomicUsize>,
 }
+
+type SharedSink = Arc<Mutex<Option<Box<dyn Fn(Event) + Send>>>>;
 
 impl Running for FakeRunning {
     fn push(&self, samples: &[f32]) {
@@ -277,11 +285,16 @@ impl Running for FakeRunning {
         if let Some(replay) = lock(&self.replay).take() {
             let _ = replay.join();
         }
+        if self.cancelled.load(Ordering::SeqCst) {
+            // Comme `Dictation::finish` après `cancel`.
+            return Err(dysflow::tr!("dictation cancelled", "dictée annulée").to_string());
+        }
         Ok(self.text.clone())
     }
 
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        *lock(&self.sink) = None;
         self.cancels.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -350,5 +363,34 @@ mod tests {
         assert_eq!((fake.pushed(), fake.cancels()), (200, 1));
         fake.set_keep_minutes(3);
         assert_eq!(fake.keep_minutes(), Some(3));
+    }
+
+    #[test]
+    fn finishing_a_cancelled_fake_dictation_fails_like_the_core() {
+        let fake = FakeEngine::new(ModelState::Installed);
+        fake.script(vec![Event::Ready], "Bonjour");
+        let running = fake.start(Box::new(|_| {})).unwrap();
+        running.cancel();
+        assert!(running.finish().is_err());
+    }
+
+    #[test]
+    fn no_event_arrives_after_cancel_returns() {
+        for _ in 0..50 {
+            let fake = FakeEngine::new(ModelState::Installed);
+            fake.script(vec![Event::Ready; 200], "x");
+            let count = Arc::new(AtomicUsize::new(0));
+            let seen = count.clone();
+            let running = fake
+                .start(Box::new(move |_| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }))
+                .unwrap();
+            running.cancel();
+            let after = count.load(Ordering::SeqCst);
+            let _ = running.finish();
+            std::thread::sleep(Duration::from_millis(1));
+            assert_eq!(count.load(Ordering::SeqCst), after);
+        }
     }
 }
