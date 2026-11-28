@@ -246,7 +246,10 @@ pub fn remove_startup_hook() {
 }
 
 /// Le texte de `message` pour l'API Windows : UTF-16, terminé par un zéro.
-/// Un zéro dans le texte le couperait : il est remplacé par une espace.
+/// Un zéro dans le texte le couperait : il est remplacé par une espace. La
+/// seule copie de l'app : les noms passés à Windows (tube de l'instance,
+/// valeurs du registre, classe et menu de l'icône) passent aussi par elle,
+/// et n'ont jamais de zéro.
 pub fn wide_nul(message: &str) -> Vec<u16> {
     message
         .encode_utf16()

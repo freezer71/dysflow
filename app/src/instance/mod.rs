@@ -32,6 +32,17 @@ pub const SEND_TIMEOUT: Duration = Duration::from_secs(3);
 /// L'attente de GPUI par le fil d'écoute, pour un ordre.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(2);
 
+/// Le temps qu'une connexion acceptée par la principale peut prendre pour
+/// envoyer sa ligne, puis pour recevoir la réponse : une connexion lente ou
+/// muette ne bloque pas les suivantes plus longtemps. Le même sous Unix et
+/// sous Windows.
+#[cfg(any(unix, windows))]
+const SERVER_IO: Duration = Duration::from_secs(2);
+
+/// L'intervalle entre deux essais de connexion du client.
+#[cfg(any(unix, windows))]
+const RETRY: Duration = Duration::from_millis(50);
+
 /// Le point de rendez-vous des instances : un dossier propre à l'utilisateur.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {

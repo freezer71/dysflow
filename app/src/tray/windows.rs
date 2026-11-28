@@ -37,6 +37,7 @@ use super::{
     action_for, icon, item_id, windows_anchor, windows_label, Removed, TrayAction, TrayEvent,
     TrayEvents, TrayHandle, TrayItem, TrayStatus,
 };
+use crate::startup::wide_nul;
 
 /// Le message de rappel de l'icône.
 const CALLBACK: u32 = WM_APP + 1;
@@ -159,20 +160,16 @@ thread_local! {
     static STATE: RefCell<Option<Rc<State>>> = const { RefCell::new(None) };
 }
 
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn run(
     shared: Arc<Shared>,
     events: TrayEvents,
     ready: mpsc::Sender<Option<isize>>,
     gone: mpsc::Sender<()>,
 ) {
-    let class = wide(CLASS);
-    let title = wide(TIP);
+    let class = wide_nul(CLASS);
+    let title = wide_nul(TIP);
     let hinstance: HINSTANCE = unsafe { GetModuleHandleW(null()) };
-    let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+    let taskbar_created = unsafe { RegisterWindowMessageW(wide_nul("TaskbarCreated").as_ptr()) };
     let state = Rc::new(State {
         shared: shared.clone(),
         events: events.clone(),
@@ -352,7 +349,7 @@ fn show_menu(hwnd: HWND, state: &State, (x, y): (i32, i32)) {
     for (index, item) in items.iter().enumerate() {
         match item {
             TrayItem::Action { label, enabled, .. } => {
-                let text = wide(&windows_label(label));
+                let text = wide_nul(&windows_label(label));
                 let flags = if *enabled {
                     MF_STRING
                 } else {

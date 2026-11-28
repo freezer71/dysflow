@@ -17,10 +17,8 @@
 //! pair vérifie en plus que l'autre processus tourne sous le même SID : le
 //! client avant d'envoyer quoi que ce soit, le serveur avant de lire.
 
-use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
@@ -54,14 +52,8 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
 use super::protocol::{Answer, Order};
-use super::{answer_of, pipe_name, read_line, remaining, reply_to, Endpoint};
-
-/// Le temps qu'un client connecté peut prendre pour envoyer sa ligne, puis
-/// pour recevoir la réponse (le même rôle que sous Unix).
-const SERVER_IO: Duration = Duration::from_secs(2);
-
-/// L'intervalle entre deux essais de connexion du client.
-const RETRY: Duration = Duration::from_millis(50);
+use super::{answer_of, pipe_name, read_line, remaining, reply_to, Endpoint, RETRY, SERVER_IO};
+use crate::startup::wide_nul;
 
 /// La taille des tampons du tube, dans chaque sens.
 const BUFFER: u32 = 4096;
@@ -220,11 +212,6 @@ impl Read for Deadline<'_> {
     }
 }
 
-/// Le nom en UTF-16 terminé par un zéro.
-fn wide(name: &str) -> Vec<u16> {
-    OsStr::new(name).encode_wide().chain(Some(0)).collect()
-}
-
 /// L'instance du tube de la principale.
 #[derive(Debug)]
 pub struct Server {
@@ -246,7 +233,7 @@ impl Server {
             lpSecurityDescriptor: descriptor.0,
             bInheritHandle: 0,
         };
-        let wide_name = wide(&name);
+        let wide_name = wide_nul(&name);
         let mut tries = 0;
         let handle = loop {
             // SAFETY : `wide_name` est une chaîne UTF-16 terminée par un zéro,
@@ -400,7 +387,7 @@ impl Client {
 }
 
 fn connect(name: &str, deadline: Instant) -> io::Result<Pipe> {
-    let wide_name = wide(name);
+    let wide_name = wide_nul(name);
     loop {
         let opened = OpenOptions::new()
             .read(true)
@@ -537,7 +524,7 @@ impl Descriptor {
     /// `sid` : aucune autre entrée, donc aucun accès pour Everyone,
     /// l'anonyme ou un autre compte.
     fn user_only(sid: &str) -> io::Result<Descriptor> {
-        let sddl = wide(&format!("D:P(A;;GA;;;{sid})"));
+        let sddl = wide_nul(&format!("D:P(A;;GA;;;{sid})"));
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY : `sddl` est une chaîne UTF-16 terminée par un zéro ; la
         // taille rendue est facultative (pointeur nul).

@@ -7,19 +7,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::protocol::{Answer, Order};
-use super::{answer_of, read_line, remaining, reply_to, Endpoint};
+use super::{answer_of, read_line, remaining, reply_to, Endpoint, RETRY, SERVER_IO};
 
 /// La plus longue socket acceptée, en octets (`sun_path` : 104 sur macOS,
 /// 108 sous Linux, avec le zéro final).
 const MAX_SOCKET_PATH: usize = 100;
-
-/// Le temps qu'une connexion acceptée peut prendre pour envoyer sa ligne, puis
-/// pour recevoir la réponse : une connexion lente ou muette ne bloque pas les
-/// suivantes plus longtemps.
-const SERVER_IO: Duration = Duration::from_secs(2);
-
-/// L'intervalle entre deux essais de connexion du client.
-const RETRY: Duration = Duration::from_millis(50);
 
 /// Refuse un point de rendez-vous dont la socket ne tiendrait pas dans
 /// `sun_path`.

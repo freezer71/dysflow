@@ -12,20 +12,16 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use super::run_key::UserKeys;
+use crate::startup::wide_nul;
 
 /// `HKEY_CURRENT_USER`.
 pub struct Hkcu;
-
-/// Une chaîne pour Windows : UTF-16, zéro final compris.
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 /// Les octets de la valeur `key\name`, restreinte aux types `flags`. Deux
 /// appels : la taille, puis les octets ; si la valeur grandit entre les deux
 /// (`ERROR_MORE_DATA`), on recommence avec la nouvelle taille.
 fn read(key: &str, name: &str, flags: REG_ROUTINE_FLAGS) -> io::Result<Option<Vec<u8>>> {
-    let (key, name) = (wide(key), wide(name));
+    let (key, name) = (wide_nul(key), wide_nul(name));
     let get = |data: *mut c_void, size: &mut u32| {
         // SAFETY : `key` et `name` finissent par un zéro et vivent jusqu'au
         // retour ; `data` est nul ou pointe sur au moins `*size` octets.
@@ -86,7 +82,7 @@ impl UserKeys for Hkcu {
     }
 
     fn set_string(&self, key: &str, name: &str, value: &str) -> io::Result<()> {
-        let (key, name, value) = (wide(key), wide(name), wide(value));
+        let (key, name, value) = (wide_nul(key), wide_nul(name), wide_nul(value));
         let bytes = u32::try_from(value.len() * size_of::<u16>()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -112,7 +108,7 @@ impl UserKeys for Hkcu {
     }
 
     fn remove(&self, key: &str, name: &str) -> io::Result<()> {
-        let (key, name) = (wide(key), wide(name));
+        let (key, name) = (wide_nul(key), wide_nul(name));
         // SAFETY : les deux chaînes finissent par un zéro et vivent jusqu'au
         // retour.
         let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) };
