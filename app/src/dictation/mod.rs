@@ -4,5 +4,6 @@ pub mod audio;
 pub mod engine;
 pub mod flow;
 pub mod mic;
+pub mod pill;
 pub mod requests;
 pub use requests::{DictationRequest, DictationRequests};

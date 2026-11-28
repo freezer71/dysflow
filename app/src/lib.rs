@@ -64,7 +64,12 @@ gpui_kit_assets::icon_assets!(
         Hand,
         Power,
         Zap,
-        Crosshair
+        Crosshair,
+        // La pilule de la dictée : le curseur de texte, le sablier du
+        // chargement, la croix.
+        TextCursor,
+        Hourglass,
+        X
     ]
 );
 

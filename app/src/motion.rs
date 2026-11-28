@@ -21,6 +21,13 @@ const WIPE_LEAD: f32 = 5.0;
 /// La courbe des glissements du Mac : cubic-bezier(0.2, 0.8, 0.2, 1)
 /// (`ReadingUnderlay.swift:89`). `t` est borné à 0…1.
 pub fn felt_ease(t: f32) -> f32 {
+    cubic_bezier((0.2, 0.8, 0.2, 1.0), t)
+}
+
+/// Une courbe `cubic-bezier(x1, y1, x2, y2)` de Core Animation
+/// (`CAMediaTimingFunction(controlPoints:)`), de (0, 0) à (1, 1). `t` est
+/// borné à 0…1.
+pub fn cubic_bezier((x1, y1, x2, y2): (f32, f32, f32, f32), t: f32) -> f32 {
     if t.is_nan() || t <= 0.0 {
         return 0.0;
     }
@@ -36,13 +43,13 @@ pub fn felt_ease(t: f32) -> f32 {
     let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
     for _ in 0..30 {
         let mid = (lo + hi) / 2.0;
-        if bezier(mid, 0.2, 0.2) < t {
+        if bezier(mid, x1, x2) < t {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    bezier((lo + hi) / 2.0, 0.8, 1.0)
+    bezier((lo + hi) / 2.0, y1, y2)
 }
 
 /// Un rectangle, en pixels.

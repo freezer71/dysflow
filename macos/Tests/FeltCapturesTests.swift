@@ -164,6 +164,39 @@ final class FeltCapturesTests: XCTestCase {
         }
     }
 
+    /// La pilule de la dictée seule, à la taille de sa fenêtre (328 × 104) :
+    /// la carte que `DictationWindow` peint (fond et filet du thème, rayon
+    /// 16), ouverte, et `DictationView` par-dessus. Le moteur est une
+    /// doublure qui dit ce que la scène montre ; aucun micro ne s'ouvre.
+    /// `dictee-copier` n'existe pas ici : le Mac colle toujours.
+    func testDictationScenes() throws {
+        let size = CGSize(width: DictationMetrics.windowWidth, height: DictationMetrics.windowHeight)
+        let listening: [DictationEvent] = [
+            .loaded(.milliseconds(1400)), .listening,
+            .text(Self.dictated.settled, isFinal: true), .text(Self.dictated.pending, isFinal: false),
+            .latency(.milliseconds(120)), .memory(506_000_000),
+        ]
+        for variant in Variant.allCases {
+            for (name, events) in [("dictee-ecoute", listening), ("dictee-installation", [.downloading(0.42)])] {
+                let controller = DictationController(engine: CaptureDictationEngine(events: events),
+                                                     insert: { _ in .nothing }, language: { .french },
+                                                     target: { nil })
+                controller.running = { (RoutingDictationEngine.Running(name: "Parakeet v3", fallback: false), nil) }
+                controller.toggle()
+                XCTAssertTrue(waitUntil { controller.phase == (name == "dictee-ecoute" ? .listening
+                                                                : .preparing(download: 0.42)) },
+                              "\(name) : \(controller.phase)")
+                try capture(DictationCapture(controller: controller, dark: variant == .sombre), size: size,
+                            appearance: variant.appearance, name: "\(name)-\(variant.rawValue)", settle: 1.0)
+                controller.cancel()
+            }
+        }
+    }
+
+    /// Le texte dicté des scènes de la pilule (le même côté GPUI).
+    static let dictated = (settled: "Les monades permettent d'enchaîner des calculs",
+                           pending: "qui portent un contexte")
+
     // MARK: - Mise en scène
 
     enum Variant: String, CaseIterable {
@@ -328,6 +361,44 @@ private struct ReaderCapture: View {
             .overlay { if controller.helpVisible { HelpOverlay(theme: theme) } }
             .ignoresSafeArea()
     }
+}
+
+/// La pilule telle que `DictationWindow` la montre une fois ouverte : la
+/// carte (le calque `card`, aux couleurs de `paint()`) au centre de la
+/// fenêtre, `DictationView` par-dessus.
+private struct DictationCapture: View {
+    let controller: DictationController
+    let dark: Bool
+
+    var body: some View {
+        let theme = Theme.resolve(dark: dark,
+                                  increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+        ZStack {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(nsColor: theme.background))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color(nsColor: theme.border), lineWidth: 1))
+                .frame(width: DictationMetrics.width, height: DictationMetrics.height)
+            DictationView(controller: controller)
+        }
+        .frame(width: DictationMetrics.windowWidth, height: DictationMetrics.windowHeight)
+    }
+}
+
+/// Le moteur de la dictée des captures : il dit ses événements et rend la
+/// main, sans micro ni modèle.
+@MainActor
+final class CaptureDictationEngine: DictationEngine {
+    let events: [DictationEvent]
+
+    init(events: [DictationEvent]) { self.events = events }
+
+    func start(locale: Locale, events: @escaping @MainActor @Sendable (DictationEvent) -> Void) async throws {
+        self.events.forEach(events)
+    }
+
+    func finish() async {}
+    func cancel() async {}
 }
 
 /// Le lecteur muet, dont la table des modèles est une doublure : la vraie

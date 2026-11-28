@@ -43,6 +43,8 @@ mod banc {
     use dysflow::reader::settings::VoiceModel;
     use dysflow::reader::view::Snapshot;
     use dysflow_app::desktop::{self, Prefs};
+    use dysflow_app::dictation::flow::{Phase, Transcript};
+    use dysflow_app::dictation::pill::{self, PillStats, PillView};
     use dysflow_app::session::Session;
     use dysflow_app::settings::sheets::SheetKind;
     use dysflow_app::settings::{Catalog, Section, SettingsPage, SettingsWindow};
@@ -68,6 +70,12 @@ mod banc {
     /// comme côté Mac (`FeltCapturesTests.searchQuery`).
     /// Elle s'écrit lettre à lettre, entre « / » et Entrée.
     const SEARCH_KEYS: [&str; 4] = ["/", "p", "a", "enter"];
+    /// Le texte dicté des scènes de la pilule : l'arrêté, puis le
+    /// provisoire (le même côté Mac).
+    const DICTATED: (&str, &str) = (
+        "Les monades permettent d'enchaîner des calculs",
+        "qui portent un contexte",
+    );
 
     #[derive(Clone, Copy)]
     enum Variant {
@@ -117,6 +125,13 @@ mod banc {
         Reglages(Section),
         /// Une feuille des réglages seule.
         Feuille(SheetKind),
+        /// La pilule de la dictée seule, à la taille de sa fenêtre : en
+        /// écoute (le texte arrêté et le provisoire), pendant l'installation
+        /// de la langue, et le texte gardé avec « Copier » (GPUI seulement :
+        /// le Mac colle toujours).
+        DicteeEcoute,
+        DicteeInstallation,
+        DicteeCopier,
     }
 
     impl Scene {
@@ -133,6 +148,11 @@ mod banc {
             all.extend(Section::ALL.into_iter().map(Scene::Reglages));
             all.push(Scene::Feuille(SheetKind::Voices));
             all.push(Scene::Feuille(SheetKind::Models));
+            all.extend([
+                Scene::DicteeEcoute,
+                Scene::DicteeInstallation,
+                Scene::DicteeCopier,
+            ]);
             all
         }
 
@@ -148,16 +168,65 @@ mod banc {
                 Scene::Reglages(section) => format!("reglages-{}", section.id()),
                 Scene::Feuille(SheetKind::Voices) => "reglages-bibliotheque-voix".into(),
                 Scene::Feuille(SheetKind::Models) => "reglages-bibliotheque-modeles".into(),
+                Scene::DicteeEcoute => "dictee-ecoute".into(),
+                Scene::DicteeInstallation => "dictee-installation".into(),
+                Scene::DicteeCopier => "dictee-copier".into(),
             }
         }
 
         fn size(self) -> Size<Pixels> {
+            if self.is_dictation() {
+                return pill::WINDOW;
+            }
             let (w, h) = match self {
                 Scene::Reglages(_) => SETTINGS,
                 Scene::Feuille(_) => SHEET,
                 _ => READER,
             };
             size(px(w), px(h))
+        }
+
+        fn is_dictation(self) -> bool {
+            matches!(
+                self,
+                Scene::DicteeEcoute | Scene::DicteeInstallation | Scene::DicteeCopier
+            )
+        }
+
+        /// Ce que la marche montre dans la pilule, comme la doublure du
+        /// moteur côté Mac (`FeltCapturesTests.testDictationScenes`).
+        fn pill(self) -> (Phase, Transcript, PillStats) {
+            let stats = PillStats {
+                model: Some(pill::model_label("Parakeet v3 · int8")),
+                load_time: Some(Duration::from_millis(1400)),
+                loading: false,
+                latency: Some(Duration::from_millis(120)),
+                memory: Some(506_000_000),
+                show_stats: true,
+            };
+            let transcript = Transcript {
+                committed: DICTATED.0.into(),
+                pending: DICTATED.1.into(),
+            };
+            match self {
+                Scene::DicteeInstallation => (
+                    Phase::Preparing {
+                        download: Some(0.42),
+                    },
+                    Transcript::default(),
+                    PillStats {
+                        load_time: None,
+                        latency: None,
+                        memory: None,
+                        ..stats
+                    },
+                ),
+                Scene::DicteeCopier => {
+                    let text = transcript.text();
+                    (Phase::Holding(text), transcript, stats)
+                }
+                _ => (Phase::Listening, transcript, stats),
+            }
         }
 
         fn has_text(self) -> bool {
@@ -416,6 +485,9 @@ mod banc {
         if let Scene::Reglages(_) | Scene::Feuille(_) = scene {
             return capture_settings(&mut cx, scene, session, path);
         }
+        if scene.is_dictation() {
+            return capture_pill(&mut cx, scene, path);
+        }
 
         let slot: Rc<RefCell<Option<Entity<MainWindow>>>> = Rc::default();
         let out = Rc::clone(&slot);
@@ -500,6 +572,25 @@ mod banc {
                 page.update(cx, |p, cx| p.open_sheet(kind, window, cx))
             })?;
         }
+        settle(cx, handle)?;
+        let image = cx.capture_screenshot(handle)?;
+        image.save(path)?;
+        Ok(())
+    }
+
+    /// La pilule seule, à la taille de sa fenêtre, son ouverture et
+    /// l'écriture du texte finies.
+    fn capture_pill(cx: &mut HeadlessAppContext, scene: Scene, path: &Path) -> anyhow::Result<()> {
+        let (phase, transcript, stats) = scene.pill();
+        let handle = cx.open_window(scene.size(), move |_, cx| {
+            cx.new(|cx| {
+                let mut view = PillView::new(cx);
+                view.set(phase, transcript, stats, cx);
+                view
+            })
+        })?;
+        let handle: AnyWindowHandle = handle.into();
+        settle(cx, handle)?;
         settle(cx, handle)?;
         let image = cx.capture_screenshot(handle)?;
         image.save(path)?;
