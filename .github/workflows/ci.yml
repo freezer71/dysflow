@@ -225,9 +225,13 @@ jobs:
         # La feature dictation lie sherpa-onnx (Parakeet), par les --config
         # de scripts/sherpa-onnx.sh : sans eux, le script de build de
         # sherpa-onnx-sys téléchargerait sa propre archive, avec un autre
-        # ONNX Runtime. Les binaires des essais ne trouvent la bibliothèque
-        # qu'avec LD_LIBRARY_PATH. Le contrôleur de la dictée passe par ses
-        # doublures (FakeEngine, micro factice) : ni modèle ni micro.
+        # ONNX Runtime. Les binaires des essais (target/debug/build/…/out/)
+        # ne sont pas à côté de la bibliothèque : leur RUNPATH $ORIGIN
+        # (app/build.rs) n'y mène pas, d'où LD_LIBRARY_PATH pour cargo test
+        # seulement ; le binaire livré, lui, est lancé sans (pas « L'app
+        # livrée démarre sans LD_LIBRARY_PATH »). Le contrôleur de la
+        # dictée passe par ses doublures (FakeEngine, micro factice) : ni
+        # modèle ni micro.
         if: runner.os == 'Linux'
         shell: bash
         run: |
