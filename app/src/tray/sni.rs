@@ -99,6 +99,7 @@ enum Wake {
     Command(Option<Command>),
     Owner(Option<fdo::NameOwnerChanged>),
     Host(Option<StatusNotifierHostRegistered>),
+    HostGone(Option<StatusNotifierHostUnregistered>),
 }
 
 /// Suit le veilleur et les commandes jusqu'à `Remove` (ou la fin du
@@ -119,14 +120,20 @@ async fn serve(
         .build()
         .await?;
     let mut hosts = watcher.receive_status_notifier_host_registered().await?;
+    // KDE : kded (le veilleur) survit à plasmashell (l'hôte). Sans ce signal,
+    // l'icône disparaîtrait sans que l'app le sache.
+    let mut hosts_gone = watcher.receive_status_notifier_host_unregistered().await?;
     events(TrayEvent::Status(register(&watcher, name).await));
 
     loop {
         let wake = future::or(
             async { Wake::Command(commands.recv().await.ok()) },
-            future::or(async { Wake::Owner(owners.next().await) }, async {
-                Wake::Host(hosts.next().await)
-            }),
+            future::or(
+                async { Wake::Owner(owners.next().await) },
+                future::or(async { Wake::Host(hosts.next().await) }, async {
+                    Wake::HostGone(hosts_gone.next().await)
+                }),
+            ),
         )
         .await;
         match wake {
@@ -141,7 +148,9 @@ async fn serve(
                 events(TrayEvent::Status(status));
             }
             Wake::Host(Some(_)) => events(TrayEvent::Status(TrayStatus::Shown)),
-            Wake::Owner(None) | Wake::Host(None) => {
+            // Un autre hôte peut rester : on relit plutôt que de conclure.
+            Wake::HostGone(Some(_)) => events(TrayEvent::Status(host_status(&watcher).await)),
+            Wake::Owner(None) | Wake::Host(None) | Wake::HostGone(None) => {
                 return Err(zbus::Error::Failure("le bus de session s'est fermé".into()))
             }
         }
@@ -154,6 +163,11 @@ async fn register(watcher: &WatcherProxy<'_>, name: &str) -> TrayStatus {
     if watcher.register_status_notifier_item(name).await.is_err() {
         return TrayStatus::Gone;
     }
+    host_status(watcher).await
+}
+
+/// `Shown` si le veilleur a un hôte, `Gone` sinon ou s'il ne répond pas.
+async fn host_status(watcher: &WatcherProxy<'_>) -> TrayStatus {
     match watcher.is_status_notifier_host_registered().await {
         Ok(true) => TrayStatus::Shown,
         _ => TrayStatus::Gone,
@@ -185,6 +199,9 @@ trait Watcher {
 
     #[zbus(signal)]
     fn status_notifier_host_registered(&self) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn status_notifier_host_unregistered(&self) -> zbus::Result<()>;
 }
 
 /// L'icône (`org.kde.StatusNotifierItem`).
