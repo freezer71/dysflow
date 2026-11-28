@@ -17,7 +17,7 @@ use dysflow_app::dictation::DictationRequest;
 use dysflow_app::instance::protocol::{Answer, Order};
 use dysflow_app::presence::HOST_GRACE;
 use dysflow_app::session::Session;
-use dysflow_app::shell::{AppShell, ShellInput};
+use dysflow_app::shell::{wire, AppShell, Shell, ShellInput};
 use dysflow_app::tray::{Removed, TrayAction, TrayEvent, TrayHandle, TrayItem, TrayStatus};
 use gpui::{AppContext, Entity, TestAppContext};
 
@@ -563,4 +563,75 @@ fn without_a_login_mechanism_the_reader_settings_stay_unavailable(cx: &mut TestA
         reader_login(&shell, cx),
         LoginSupport::Unavailable
     ));
+}
+
+/// Le câblage de `run` (`shell::wire`) sans garder `AppShell` : le global
+/// `Shell` le garde, et les entrées du canal l'atteignent encore après le
+/// démarrage.
+fn wired(
+    cx: &mut TestAppContext,
+    status: TrayStatus,
+) -> (async_channel::Sender<ShellInput>, Rc<Cell<usize>>) {
+    cx.update(gpui_component::init);
+    let (inputs, received) = async_channel::unbounded();
+    let opened = Rc::new(Cell::new(0));
+    let counted = Rc::clone(&opened);
+    let session = session();
+    cx.update(|cx| {
+        wire(
+            session,
+            Some(Box::new(RecordingTray::default())),
+            status,
+            None,
+            received,
+            move |_, _| counted.set(counted.get() + 1),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    (inputs, opened)
+}
+
+/// Passe `order` par le canal, comme le fil de l'instance, et rend la
+/// réponse.
+fn send_order(
+    cx: &mut TestAppContext,
+    inputs: &async_channel::Sender<ShellInput>,
+    order: Order,
+) -> Option<Answer> {
+    let (reply, answer) = std::sync::mpsc::sync_channel(1);
+    inputs
+        .try_send(ShellInput::Order(order, reply))
+        .expect("le canal est ouvert");
+    cx.run_until_parked();
+    answer.try_recv().ok()
+}
+
+#[gpui::test]
+fn the_wired_shell_outlives_the_startup(cx: &mut TestAppContext) {
+    let (inputs, opened) = wired(cx, TrayStatus::Starting);
+    inputs
+        .try_send(ShellInput::Tray(TrayEvent::Status(TrayStatus::Shown)))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        send_order(cx, &inputs, Order::Show),
+        Some(Answer::Ok),
+        "un ordre après l'icône reçoit sa réponse"
+    );
+    assert_eq!(cx.windows().len(), 1, "le lecteur est ouvert");
+    assert_eq!(opened.get(), 1, "le crochet d'ouverture a tourné");
+}
+
+#[gpui::test]
+fn the_wired_shell_quits_when_the_reader_closes_without_an_icon(cx: &mut TestAppContext) {
+    let (inputs, _) = wired(cx, TrayStatus::Unsupported);
+    assert_eq!(send_order(cx, &inputs, Order::Show), Some(Answer::Ok));
+    let shell = cx.read(|cx| cx.global::<Shell>().0.clone());
+    assert!(!quit_requested(&shell, cx));
+    close_reader(cx, &shell);
+    assert!(
+        quit_requested(&shell, cx),
+        "le Mac : fermer le lecteur quitte"
+    );
 }

@@ -35,13 +35,13 @@ use std::sync::Arc;
 use dysflow::config::{Config, Theme};
 use dysflow::reader::build::app_reader;
 use dysflow::reader::handle::ReaderHandle;
-use gpui::{App, AppContext, AssetSource, SharedString};
+use gpui::{App, AssetSource, SharedString};
 
 use crate::instance::protocol::{Answer, Order};
 use crate::instance::{Claim, Primary, Secondary, ANSWER_WAIT, SEND_TIMEOUT};
 use crate::launch::{Election, Launch, Mode};
 use crate::session::Session;
-use crate::shell::{AppShell, ShellInput};
+use crate::shell::ShellInput;
 
 // Les icônes de la barre qui ne sont pas dans le jeu par défaut de
 // gpui-component (`FolderOpen` et `Settings` y sont déjà). Le transport,
@@ -275,8 +275,10 @@ pub fn run(launch: Launch) {
     // (`ReaderHandle::spawn`), ni ceux de GPUI (`application()`), ni ceux
     // d'un téléchargement.
     std::env::set_var("ORT_DISABLE_TELEMETRY", "1");
-    // La langue de l'interface, pour les messages d'une seconde instance :
-    // la configuration est lue une fois, ici, et reservira plus bas.
+    // La configuration se lit avant l'élection (Ruling 32) : les messages
+    // d'une seconde instance sortent ainsi dans la langue choisie par
+    // l'utilisateur, et non dans celle du système. Un petit fichier lu sans
+    // fil ni écriture ; la même lecture sert ensuite au thème et au lecteur.
     let loaded = Config::load();
     dysflow::i18n::set_ui_lang(settings::ui_lang_for(&loaded.0.app.ui_language));
     let primary = match launch::start(&launch, elect()) {
@@ -362,16 +364,14 @@ pub fn run(launch: Launch) {
             // elles (le Mac), le canal se ferme et sa lecture s'arrête.
             drop(inputs);
             let (handle, status) = tray::start(tray::menu(false, false), events);
-            let shell = cx.new(|cx| {
-                let mut shell = AppShell::new(
-                    Arc::clone(&session),
-                    handle,
-                    status,
-                    autostart::for_this_system(),
-                    cx,
-                );
-                let session = Arc::clone(&session);
-                shell.set_on_reader_opened(move |main, cx| {
+            let session = Arc::clone(&session);
+            shell::wire(
+                Arc::clone(&session),
+                handle,
+                status,
+                autostart::for_this_system(),
+                received,
+                move |main, cx| {
                     // Seulement une fois le lecteur là : sans lui, télécharger
                     // un modèle de voix ne servirait à rien.
                     let reply = startup::first_launch(&session);
@@ -386,18 +386,10 @@ pub fn run(launch: Launch) {
                             )
                         });
                     });
-                });
-                shell
-            });
-            let weak = shell.downgrade();
-            cx.spawn(async move |cx| {
-                while let Ok(input) = received.recv().await {
-                    if weak.update(cx, |s, cx| s.input(input, cx)).is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
+                },
+                cx,
+            );
+            let shell = cx.global::<shell::Shell>().0.clone();
             shell.update(cx, |shell, cx| {
                 match launch.mode {
                     Mode::Window => {

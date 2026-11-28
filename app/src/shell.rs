@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, ClipboardItem, Context, Entity, QuitMode, Styled,
+    AnyWindowHandle, App, AppContext, ClipboardItem, Context, Entity, Global, QuitMode, Styled,
     Subscription, Task,
 };
 
@@ -75,6 +75,43 @@ pub enum ShellInput {
 }
 
 type ReaderHook = Box<dyn Fn(&Entity<MainWindow>, &mut App)>;
+
+/// L'`AppShell` de l'app, gardé pour toute sa vie : GPUI détruit une entité
+/// dès que sa dernière référence forte part, et la tâche qui vide le canal
+/// n'en garde qu'une faible.
+pub struct Shell(pub Entity<AppShell>);
+
+impl Global for Shell {}
+
+/// Le câblage de l'app en fond : crée `AppShell` (avec `on_reader_opened`,
+/// appelé à chaque ouverture du lecteur), le garde dans le global `Shell`,
+/// puis lui passe tout ce qui arrive par `received` (les ordres de
+/// l'instance, les événements de l'icône), jusqu'à la fermeture du canal.
+pub fn wire(
+    session: Arc<Session>,
+    tray: Option<Box<dyn TrayHandle>>,
+    status: TrayStatus,
+    login: Option<Arc<dyn LoginItem>>,
+    received: async_channel::Receiver<ShellInput>,
+    on_reader_opened: impl Fn(&Entity<MainWindow>, &mut App) + 'static,
+    cx: &mut App,
+) {
+    let shell = cx.new(|cx| {
+        let mut shell = AppShell::new(session, tray, status, login, cx);
+        shell.set_on_reader_opened(on_reader_opened);
+        shell
+    });
+    let weak = shell.downgrade();
+    cx.set_global(Shell(shell));
+    cx.spawn(async move |cx| {
+        while let Ok(input) = received.recv().await {
+            if weak.update(cx, |s, cx| s.input(input, cx)).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+}
 
 /// Le cœur de l'app en fond : le lecteur (au plus un), l'icône, la règle de
 /// présence et les demandes de dictée.
