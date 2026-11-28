@@ -7,6 +7,7 @@ pub mod fonts;
 pub mod frame;
 pub mod help;
 pub mod inputs;
+pub mod instance;
 pub mod keymap;
 pub mod kit;
 pub mod layout;
