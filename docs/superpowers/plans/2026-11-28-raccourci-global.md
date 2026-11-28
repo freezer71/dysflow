@@ -261,8 +261,14 @@ Rien à coder. Un paquet de test sur linux.me (`GLIBC_MAX=2.44 DYSFLOW_DESKTOP=1
 
 - **GNOME 48 et plus (Wayland)** : au premier lancement, la fenêtre du bureau propose Ctrl+Alt+D ; l'accepter ; Ctrl+Alt+D depuis une autre app ouvre la pilule, un second appui finit. Relancer l'app : aucune nouvelle fenêtre. Si GNOME refuse l'app (identifiant non reconnu sans fichier `.desktop` installé), la ligne montre la commande : le noter, c'est le risque connu de ce lot.
 - **KDE (Wayland)** et **Hyprland** : les mêmes gestes ; « Choisir le raccourci… » rouvre la fenêtre du bureau.
+- **Chaque bureau à portail (GNOME 48+, KDE, Hyprland)**, après avoir accepté le raccourci une fois :
+  - relancer l'app, puis Ctrl+Alt+D depuis une autre app **sans ouvrir les réglages** : la pilule s'ouvre (l'app relie le raccourci à chaque lancement ; KDE ≥ 6.7.4 n'active que les raccourcis liés dans la session en cours) ;
+  - **aucune fenêtre du bureau au second lancement** (le lien silencieux d'un raccourci déjà connu). Limite connue : KDE < 6.4 peut rouvrir sa fenêtre à chaque lancement ; le noter avec la version de KDE (`plasmashell --version`) et de `xdg-desktop-portal-kde`.
 - **X11** (session GNOME ou KDE sur Xorg) : Ctrl+Alt+D marche sans fenêtre, aussi avec Verr. Num ; Échap annule pendant la dictée et seulement pendant ; changer de raccourci dans les réglages ; une combinaison déjà prise (par exemple celle d'une autre app) affiche le message.
-- **Windows** : les mêmes gestes qu'X11.
+  - **Alt+Tab pendant l'enregistreur**, puis le raccourci dans une autre app : l'enregistreur s'est fermé, le raccourci marche.
+  - **Xfce** : Ctrl+Alt+D est déjà pris par le bureau ; noter ce que montre la ligne « Dicter » au lancement (Ruling 12 : le message n'est dit que dans les réglages).
+- **Windows** : les mêmes gestes qu'X11 (dont Alt+Tab pendant l'enregistreur).
+  - **AZERTY** : un raccourci Ctrl+Alt+E ou Ctrl+Alt+0 volerait € ou @ (AltGr = Ctrl+Alt sous Windows) ; vérifier que la frappe de € et @ dans une autre app avec un tel raccourci, et noter le comportement.
 
 ---
 
