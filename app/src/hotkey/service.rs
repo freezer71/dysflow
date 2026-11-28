@@ -87,6 +87,9 @@ pub enum ShortcutError {
     Taken,
     /// Toute autre panne ; son détail est allé sur la sortie d'erreur.
     Failed,
+    /// La nouvelle combinaison refusée, l'ancienne n'a pas pu être reprise :
+    /// rien n'est tenu ; la prochaine reprise la réessaie.
+    Lost,
 }
 
 impl ShortcutError {
@@ -97,6 +100,10 @@ impl ShortcutError {
             ShortcutError::Failed => dysflow::tr!(
                 "The shortcut couldn't be set: choose another one",
                 "Le raccourci n'a pas pu être pris : choisissez-en un autre"
+            ),
+            ShortcutError::Lost => dysflow::tr!(
+                "The previous shortcut could not be taken back: choose another one",
+                "L'ancien raccourci n'a pas pu être repris : choisissez-en un autre"
             ),
         }
     }
@@ -335,14 +342,23 @@ impl ShortcutService {
                 eprintln!(
                     "{}",
                     dysflow::tr!(
-                        en = "dysflow: the desktop shortcut stopped ({}): use the command",
-                        fr = "dysflow : le raccourci du bureau s'est arrêté ({}) : la commande reste",
+                        en = "dysflow: the desktop shortcut stopped ({})",
+                        fr = "dysflow : le raccourci du bureau s'est arrêté ({})",
                         reason
                     )
                 );
                 self.commands = None;
                 self.choosing = false;
-                self.state = ShortcutState::Command;
+                if self.grabber.is_some() {
+                    // Une session X11 : la prise directe prend le relais.
+                    self.state = ShortcutState::Grab {
+                        combo: self.combo,
+                        error: None,
+                    };
+                    self.schedule(Op::Take, cx);
+                } else {
+                    self.state = ShortcutState::Command;
+                }
             }
         }
         cx.notify();
@@ -522,7 +538,9 @@ async fn perform(this: WeakEntity<ShortcutService>, op: Op, cx: &mut AsyncApp) {
                 s.suspended = true;
                 None
             }
-            Op::Resume if !s.suspended => None,
+            // Rien à reprendre : l'enregistreur n'a rien lâché, et la
+            // combinaison est tenue (sinon, ancienne perdue : réessayée).
+            Op::Resume if !s.suspended && s.held.is_some() => None,
             Op::Resume => Some(Wanted {
                 grabber,
                 pressed,
@@ -598,9 +616,15 @@ async fn perform(this: WeakEntity<ShortcutService>, op: Op, cx: &mut AsyncApp) {
         s.suspended = false;
         match result {
             Ok(grab) => s.held = Some(grab),
-            // L'erreur de la combinaison refusée reste montrée ; l'ancienne
-            // n'est pas tenue non plus.
-            Err(error) => eprintln!("dysflow: {}", error.message()),
+            // Rien n'est tenu : la ligne le dit, et la prochaine reprise
+            // (`resume`) réessaie l'ancienne.
+            Err(error) => {
+                eprintln!("dysflow: {}", error.message());
+                s.state = ShortcutState::Grab {
+                    combo: old,
+                    error: Some(ShortcutError::Lost),
+                };
+            }
         }
         cx.notify();
     });

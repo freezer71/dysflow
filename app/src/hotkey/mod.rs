@@ -119,6 +119,11 @@ impl FakeGrabber {
         }
     }
 
+    /// L'autre app rend `combo` : les prochaines prises réussissent.
+    pub fn give_back(&self, combo: Hotkey) {
+        lock(&self.state).taken.retain(|c| *c != combo);
+    }
+
     /// Les combinaisons tenues, dans l'ordre des prises.
     pub fn active(&self) -> Vec<Hotkey> {
         lock(&self.state).live.iter().map(|(_, c, _)| *c).collect()

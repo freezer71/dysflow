@@ -121,8 +121,18 @@ fn a_grab_error_follows_the_interface_language() {
             "The shortcut couldn't be set: choose another one"
         );
     });
+    with_ui_lang(UiLang::En, || {
+        assert_eq!(
+            ShortcutError::Lost.message(),
+            "The previous shortcut could not be taken back: choose another one"
+        );
+    });
     with_ui_lang(UiLang::Fr, || {
         assert_eq!(ShortcutError::Taken.message(), taken_text());
+        assert_eq!(
+            ShortcutError::Lost.message(),
+            "L'ancien raccourci n'a pas pu être repris : choisissez-en un autre"
+        );
         assert_eq!(
             ShortcutError::Failed.message(),
             "Le raccourci n'a pas pu être pris : choisissez-en un autre"
@@ -335,6 +345,50 @@ fn recording_suspends_then_resumes_the_grab(cx: &mut TestAppContext) {
     rig.service.update(cx, |s, cx| s.resume(cx));
     cx.run_until_parked();
     assert_eq!(grabber.active(), vec![next]);
+}
+
+/// La nouvelle combinaison refusée pendant l'enregistreur, et l'ancienne
+/// prise entre-temps par une autre app : la ligne le dit, rien n'est
+/// montré comme tenu, et la reprise suivante réessaie l'ancienne.
+#[gpui::test]
+fn an_old_combo_that_cannot_come_back_is_reported_then_retried(cx: &mut TestAppContext) {
+    let grabber = FakeGrabber::new();
+    let rig = rig(cx, silent_session(), Some(&grabber), &FakePortal::absent());
+    let taken = combo("Ctrl+Alt+Space");
+    rig.service.update(cx, |s, cx| s.suspend(cx));
+    cx.run_until_parked();
+    grabber.take(taken);
+    grabber.take(ctrl_alt_d());
+    rig.service.update(cx, |s, cx| s.set_combo(taken, cx));
+    cx.run_until_parked();
+    // Les reprises de l'ancienne (Ruling 6) passent.
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert!(grabber.active().is_empty());
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Grab {
+            combo: ctrl_alt_d(),
+            error: Some(ShortcutError::Lost)
+        }
+    );
+    assert_eq!(rig.settings().dictation_shortcut, "Ctrl+Alt+D");
+
+    // L'autre app rend l'ancienne : la reprise suivante la reprend.
+    grabber.give_back(ctrl_alt_d());
+    rig.service.update(cx, |s, cx| s.resume(cx));
+    cx.run_until_parked();
+    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Grab {
+            combo: ctrl_alt_d(),
+            error: None
+        }
+    );
+    grabber.press(ctrl_alt_d());
+    cx.run_until_parked();
+    assert_eq!(rig.got(), vec![DictationRequest::Toggle]);
 }
 
 #[gpui::test]
@@ -567,6 +621,30 @@ fn a_failed_portal_falls_back_to_the_command(cx: &mut TestAppContext) {
     portal.press();
     cx.run_until_parked();
     assert!(rig.got().is_empty());
+}
+
+/// Sous X11, un portail qui tombe laisse la prise directe : la
+/// combinaison des réglages est prise, la commande n'est pas nécessaire.
+#[gpui::test]
+fn a_failed_portal_on_x11_falls_back_to_the_grab(cx: &mut TestAppContext) {
+    let grabber = FakeGrabber::new();
+    let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
+    let rig = rig(cx, silent_session(), Some(&grabber), &portal);
+    assert!(matches!(rig.state(cx), ShortcutState::Portal { .. }));
+    assert!(grabber.active().is_empty());
+    portal.fail("le portail est parti");
+    cx.run_until_parked();
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Grab {
+            combo: ctrl_alt_d(),
+            error: None
+        }
+    );
+    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+    grabber.press(ctrl_alt_d());
+    cx.run_until_parked();
+    assert_eq!(rig.got(), vec![DictationRequest::Toggle]);
 }
 
 #[gpui::test]
