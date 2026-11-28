@@ -112,6 +112,9 @@ struct FakeState {
     /// `ListShortcuts` ne rend que les raccourcis de la session (Hyprland) :
     /// `Ready` dit alors toujours `None`.
     lists_session_only: bool,
+    /// Les réponses attendent `release` : le récepteur d'une barrière que
+    /// `hold` pose (fermée par `release`).
+    gate: Option<(async_channel::Sender<()>, async_channel::Receiver<()>)>,
     /// Le canal de la session en cours, et de quoi l'arrêter.
     live: Option<(
         async_channel::Sender<PortalEvent>,
@@ -150,6 +153,23 @@ impl FakePortal {
     pub fn lists_session_only(self) -> Self {
         lock(&self.state).lists_session_only = true;
         self
+    }
+
+    /// Le bureau oublie le raccourci (retiré dans ses réglages, permissions
+    /// du portail remises à zéro) : le prochain bind rouvre sa fenêtre.
+    pub fn forget(&self) {
+        lock(&self.state).trigger = None;
+    }
+
+    /// Les commandes suivantes attendent `release` avant d'être traitées :
+    /// une fenêtre du bureau qui reste ouverte.
+    pub fn hold(&self) {
+        lock(&self.state).gate = Some(async_channel::bounded(1));
+    }
+
+    /// Les commandes retenues par `hold` sont traitées.
+    pub fn release(&self) {
+        lock(&self.state).gate = None;
     }
 
     /// Ce que rendront les prochaines fenêtres du bureau : `None` = refusée
@@ -253,6 +273,11 @@ async fn fake_session(
         let Some(command) = command else {
             return;
         };
+        // `hold` : la réponse attend `release` (la barrière se ferme).
+        let gate = lock(state).gate.as_ref().map(|(_, rx)| rx.clone());
+        if let Some(gate) = gate {
+            let _ = gate.recv().await;
+        }
         let trigger = {
             let mut s = lock(state);
             s.binds += 1;
@@ -269,12 +294,17 @@ async fn fake_session(
                         s.bound_here = true;
                     }
                 }
-                // Le raccourci gardé revient tel quel, sans fenêtre.
+                // Le raccourci gardé revient tel quel, sans fenêtre ; un
+                // raccourci oublié rouvre la fenêtre (GNOME 48, KDE ≥ 6.4),
+                // qui rend ce que dit `choose_gives`.
                 PortalCommand::Rebind { preferred } => {
                     if s.trigger.is_none() {
-                        s.trigger = Some(preferred.to_string());
+                        s.trigger = match s.gives.clone() {
+                            None => Some(preferred.to_string()),
+                            Some(given) => given,
+                        };
                     }
-                    s.bound_here = true;
+                    s.bound_here |= s.trigger.is_some();
                 }
             }
             s.trigger.clone()

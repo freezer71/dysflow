@@ -347,6 +347,38 @@ fn recording_suspends_then_resumes_the_grab(cx: &mut TestAppContext) {
     assert_eq!(grabber.active(), vec![next]);
 }
 
+/// Une combinaison jamais tenue (déjà prise au lancement, Xfce) puis
+/// l'enregistreur ouvert et fermé par Échap : « déjà pris », pas « l'ancien
+/// raccourci n'a pas pu être repris ».
+#[gpui::test]
+fn a_combo_never_held_says_taken_not_lost(cx: &mut TestAppContext) {
+    let grabber = FakeGrabber::new();
+    grabber.take(ctrl_alt_d());
+    let rig = rig(cx, silent_session(), Some(&grabber), &FakePortal::absent());
+    let taken = ShortcutState::Grab {
+        combo: ctrl_alt_d(),
+        error: Some(ShortcutError::Taken),
+    };
+    assert_eq!(rig.state(cx), taken);
+    rig.service.update(cx, |s, cx| s.suspend(cx));
+    rig.service.update(cx, |s, cx| s.resume(cx));
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert!(grabber.active().is_empty());
+    assert_eq!(rig.state(cx), taken);
+    // Une nouvelle refusée aussi : l'ancienne, jamais tenue, dit « pris ».
+    let other = combo("Ctrl+Alt+K");
+    grabber.take(other);
+    rig.service.update(cx, |s, cx| s.suspend(cx));
+    rig.service.update(cx, |s, cx| {
+        s.set_combo(other, cx);
+        s.resume(cx);
+    });
+    cx.executor().advance_clock(Duration::from_millis(1000));
+    cx.run_until_parked();
+    assert_eq!(rig.state(cx), taken);
+}
+
 /// La nouvelle combinaison refusée pendant l'enregistreur, et l'ancienne
 /// prise entre-temps par une autre app : la ligne le dit, rien n'est
 /// montré comme tenu, et la reprise suivante réessaie l'ancienne.
@@ -584,6 +616,76 @@ fn a_desktop_that_forgets_its_list_is_bound_again_from_the_config(cx: &mut TestA
     portal.press();
     cx.run_until_parked();
     assert_eq!(second.got(), vec![DictationRequest::Toggle]);
+}
+
+/// Le bureau a oublié le raccourci (retiré dans ses réglages) : le lien
+/// du lancement suivant rouvre sa fenêtre, une fois ; refusée, plus aucun
+/// lien ni fenêtre aux lancements suivants. Le bouton de la ligne reste.
+#[gpui::test]
+fn a_forgotten_shortcut_refused_again_is_not_bound_at_the_next_launch(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("portal-forgotten");
+    let config = scratch.0.join("config.toml");
+    let portal = FakePortal::with_trigger(None);
+
+    // Premier lancement : accepté.
+    let first = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!((portal.chosen(), portal.binds()), (1, 1));
+    drop(first);
+    cx.run_until_parked();
+
+    // Retiré dans le bureau ; second lancement : le lien rouvre la fenêtre,
+    // refusée.
+    portal.forget();
+    portal.choose_gives(None);
+    let second = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!((portal.chosen(), portal.binds()), (1, 2));
+    assert_eq!(second.state(cx), ShortcutState::Portal { trigger: None });
+    assert!(!second.settings().dictation_shortcut_bound);
+    assert!(second.settings().dictation_shortcut_offered);
+    drop(second);
+    cx.run_until_parked();
+
+    // Troisième lancement : rien ne s'ouvre de lui-même.
+    let third = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!(
+        portal.binds(),
+        2,
+        "pas de nouveau bind au lancement suivant"
+    );
+    assert_eq!(portal.chosen(), 1);
+    assert_eq!(third.state(cx), ShortcutState::Portal { trigger: None });
+
+    // Le bouton de la ligne rouvre la fenêtre.
+    portal.choose_gives(Some("Ctrl+Alt+D"));
+    third.service.update(cx, |s, cx| s.choose(cx));
+    cx.run_until_parked();
+    assert_eq!((portal.chosen(), portal.binds()), (2, 3));
+    assert!(third.settings().dictation_shortcut_bound);
+}
+
+/// Un clic sur « Choisir le raccourci… » pendant le lien du lancement :
+/// la fenêtre suit la réponse du lien (une demande à la fois, Ruling 9),
+/// une seule fois même après deux clics.
+#[gpui::test]
+fn a_choose_during_the_rebind_follows_it(cx: &mut TestAppContext) {
+    let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
+    portal.hold();
+    let rig = rig(cx, silent_session(), None, &portal);
+    rig.service.update(cx, |s, cx| {
+        s.choose(cx);
+        s.choose(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!((portal.chosen(), portal.binds()), (0, 0), "le lien attend");
+    portal.release();
+    cx.run_until_parked();
+    assert_eq!((portal.chosen(), portal.binds()), (1, 2));
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Portal {
+            trigger: Some("Ctrl+Alt+D".into())
+        }
+    );
 }
 
 #[gpui::test]

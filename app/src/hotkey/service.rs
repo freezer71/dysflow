@@ -109,6 +109,13 @@ impl ShortcutError {
     }
 }
 
+/// Une demande au portail qui attend sa réponse.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pending {
+    Choose,
+    Rebind,
+}
+
 /// Une opération sur la prise de la combinaison ; chacune attend la
 /// précédente.
 #[derive(Clone, Copy)]
@@ -144,6 +151,9 @@ pub struct ShortcutService {
     held: Option<Box<dyn Grab>>,
     /// L'enregistreur est ouvert : `combo` est lâchée.
     suspended: bool,
+    /// `combo` a été tenue puis lâchée sans revenir : une reprise refusée
+    /// dit `Lost` ; jamais tenue (prise au lancement), elle dit `Taken`.
+    wanted_back: bool,
     /// La prise d'Échap, pendant une dictée seulement.
     escape: Option<Box<dyn Grab>>,
     /// Une prise d'Échap en cours.
@@ -152,8 +162,12 @@ pub struct ShortcutService {
     pressed: async_channel::Sender<Hotkey>,
     /// Les demandes au portail ; `None` hors du portail ou une fois parti.
     commands: Option<async_channel::Sender<PortalCommand>>,
-    /// Une fenêtre du bureau est ouverte (Ruling 9 : une à la fois).
-    choosing: bool,
+    /// La demande au portail en attente de sa réponse (Ruling 9 : une à
+    /// la fois).
+    pending: Option<Pending>,
+    /// Un clic sur « Choisir le raccourci… » pendant un `Rebind` : la
+    /// fenêtre suit sa réponse.
+    choose_next: bool,
     /// La dernière opération sur la prise.
     work: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
@@ -209,11 +223,13 @@ impl ShortcutService {
             bound: false,
             held: None,
             suspended: false,
+            wanted_back: false,
             escape: None,
             escape_pending: false,
             pressed,
             commands: None,
-            choosing: false,
+            pending: None,
+            choose_next: false,
             work: None,
             _tasks: vec![listen, start],
             _observed: observed,
@@ -333,9 +349,20 @@ impl ShortcutService {
                 self.state = ShortcutState::Portal { trigger };
             }
             PortalEvent::Bound { trigger } => {
-                self.choosing = false;
-                self.note_bound(&trigger, cx);
+                let answered = self.pending.take();
+                if answered == Some(Pending::Rebind) && trigger.is_none() {
+                    // Le bureau avait oublié le raccourci, et sa fenêtre
+                    // est refusée : plus de lien à chaque lancement, sinon
+                    // elle reviendrait toujours. `offered` reste : rien ne
+                    // se rouvre de soi-même, le bouton de la ligne reste.
+                    self.forget_bound(cx);
+                } else {
+                    self.note_bound(&trigger, cx);
+                }
                 self.state = ShortcutState::Portal { trigger };
+                if std::mem::take(&mut self.choose_next) {
+                    self.send_choose();
+                }
             }
             PortalEvent::Pressed => self.request(DictationRequest::Toggle, cx),
             PortalEvent::Failed(reason) => {
@@ -348,7 +375,8 @@ impl ShortcutService {
                     )
                 );
                 self.commands = None;
-                self.choosing = false;
+                self.pending = None;
+                self.choose_next = false;
                 if self.grabber.is_some() {
                     // Une session X11 : la prise directe prend le relais.
                     self.state = ShortcutState::Grab {
@@ -371,16 +399,41 @@ impl ShortcutService {
     }
 
     /// Une demande au portail, une à la fois (Ruling 9) : un lien
-    /// silencieux peut, lui aussi, ouvrir une fenêtre (KDE < 6.4).
+    /// silencieux peut, lui aussi, ouvrir une fenêtre (KDE < 6.4, ou un
+    /// raccourci oublié par le bureau). Un `Choose` pendant un `Rebind`
+    /// suit sa réponse ; pendant une fenêtre ouverte, il ne fait rien.
     fn send(&mut self, command: PortalCommand) {
-        if self.choosing {
+        let kind = match command {
+            PortalCommand::Choose { .. } => Pending::Choose,
+            PortalCommand::Rebind { .. } => Pending::Rebind,
+        };
+        if let Some(pending) = self.pending {
+            if pending == Pending::Rebind && kind == Pending::Choose {
+                self.choose_next = true;
+            }
             return;
         }
         if let Some(commands) = &self.commands {
             if commands.try_send(command).is_ok() {
-                self.choosing = true;
+                self.pending = Some(kind);
             }
         }
+    }
+
+    /// Le raccourci n'est plus accepté : `dictation_shortcut_bound` repasse
+    /// à faux.
+    fn forget_bound(&mut self, cx: &mut Context<Self>) {
+        if !self.bound {
+            return;
+        }
+        self.bound = false;
+        self.save(
+            SettingsPatch {
+                dictation_shortcut_bound: Some(false),
+                ..Default::default()
+            },
+            cx,
+        );
     }
 
     /// Un raccourci lié par le bureau, vu pour la première fois :
@@ -534,7 +587,9 @@ async fn perform(this: WeakEntity<ShortcutService>, op: Op, cx: &mut AsyncApp) {
             }),
             _ if !matches!(s.state, ShortcutState::Grab { .. }) => None,
             Op::Suspend => {
-                s.held = None;
+                if s.held.take().is_some() {
+                    s.wanted_back = true;
+                }
                 s.suspended = true;
                 None
             }
@@ -582,6 +637,7 @@ async fn perform(this: WeakEntity<ShortcutService>, op: Op, cx: &mut AsyncApp) {
             Ok(grab) => {
                 // L'ancienne part ici, après la nouvelle.
                 s.held = Some(grab);
+                s.wanted_back = false;
                 s.suspended = false;
                 s.combo = combo;
                 s.state = ShortcutState::Grab { combo, error: None };
@@ -600,9 +656,9 @@ async fn perform(this: WeakEntity<ShortcutService>, op: Op, cx: &mut AsyncApp) {
                 let kind = error_kind(&error);
                 s.state = ShortcutState::Grab {
                     combo: old,
-                    // Une reprise refusée : la combinaison de la ligne
-                    // n'est plus tenue.
-                    error: Some(if matches!(op, Op::Resume) {
+                    // Une reprise refusée d'une combinaison tenue avant :
+                    // la ligne ne la montre plus comme tenue.
+                    error: Some(if matches!(op, Op::Resume) && s.wanted_back {
                         ShortcutError::Lost
                     } else {
                         kind
@@ -622,14 +678,22 @@ async fn perform(this: WeakEntity<ShortcutService>, op: Op, cx: &mut AsyncApp) {
     let _ = this.update(cx, |s, cx| {
         s.suspended = false;
         match result {
-            Ok(grab) => s.held = Some(grab),
-            // Rien n'est tenu : la ligne le dit, et la prochaine reprise
-            // (`resume`) réessaie l'ancienne.
+            Ok(grab) => {
+                s.held = Some(grab);
+                s.wanted_back = false;
+            }
+            // Rien n'est tenu : la ligne le dit (`Lost` si l'ancienne était
+            // tenue avant l'enregistreur), et la prochaine reprise
+            // (`resume`) la réessaie.
             Err(error) => {
-                eprintln!("dysflow: {}", error.message());
+                let kind = error_kind(&error);
                 s.state = ShortcutState::Grab {
                     combo: old,
-                    error: Some(ShortcutError::Lost),
+                    error: Some(if s.wanted_back {
+                        ShortcutError::Lost
+                    } else {
+                        kind
+                    }),
                 };
             }
         }
