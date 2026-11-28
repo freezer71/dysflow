@@ -446,6 +446,19 @@ fn quitting_after_the_icon_quit_does_not_remove_twice(cx: &mut TestAppContext) {
     cx.quit();
 }
 
+/// Sans fenêtre possible, `run` sort par `process::exit`, sans
+/// `on_app_quit` : il retire d'abord l'icône (`remove_icon`), une seule
+/// fois, même si la sortie de l'app suit.
+#[gpui::test]
+fn removing_the_icon_before_an_exit_without_window(cx: &mut TestAppContext) {
+    let (shell, tray) = shell(cx, TrayStatus::Shown);
+    shell.update(cx, |s, _| s.remove_icon());
+    assert!(tray.removed.get(), "l'icône part avant la sortie");
+    shell.update(cx, |s, _| s.remove_icon());
+    // `RecordingTray::remove` panique au second appel.
+    cx.quit();
+}
+
 #[gpui::test]
 fn the_hook_runs_at_each_opening_of_the_reader(cx: &mut TestAppContext) {
     let (shell, _) = shell(cx, TrayStatus::Shown);

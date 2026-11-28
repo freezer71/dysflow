@@ -400,8 +400,11 @@ pub fn run(launch: Launch) {
                         // L'absence de DirectX, elle, est une panique au
                         // démarrage (crochet plus haut). `cx.quit()` ne
                         // rendrait pas de code 1 (sous macOS, `terminate:`
-                        // sort avec 0) : on sort ici.
+                        // sort avec 0) : on sort ici, l'icône retirée
+                        // d'abord (`process::exit` ne passe pas par
+                        // `on_app_quit`).
                         if let Err(err) = shell.show_reader(launch.path.clone(), cx) {
+                            shell.remove_icon();
                             exit_without_window(&err);
                         }
                     }

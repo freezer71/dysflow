@@ -163,9 +163,7 @@ impl AppShell {
             // L'attente est synchrone : `App::shutdown` n'attend les futurs
             // rendus que `SHUTDOWN_TIMEOUT` (200 ms), et son fil est de toute
             // façon bloqué jusqu'à la fin.
-            if let Some(tray) = this.tray.take() {
-                tray.remove().wait(REMOVAL_WAIT);
-            }
+            this.remove_icon();
             async {}
         });
         let observed = cx.observe(&dictation, |this, dictation, cx| {
@@ -386,11 +384,20 @@ impl AppShell {
         self.menu = Some(items);
     }
 
-    /// L'icône part (attendue au plus `REMOVAL_WAIT`), puis l'app quitte.
-    fn quit(&mut self, cx: &mut Context<Self>) {
+    /// Retire l'icône, une seule fois, en attendant son retrait au plus
+    /// `REMOVAL_WAIT` (Rulings 13 et 28). `run` l'appelle aussi avant une
+    /// sortie par `process::exit` (aucune fenêtre possible), qui ne passe
+    /// pas par `on_app_quit` : sans lui, Windows garderait une icône
+    /// fantôme.
+    pub fn remove_icon(&mut self) {
         if let Some(tray) = self.tray.take() {
             tray.remove().wait(REMOVAL_WAIT);
         }
+    }
+
+    /// L'icône part (attendue au plus `REMOVAL_WAIT`), puis l'app quitte.
+    fn quit(&mut self, cx: &mut Context<Self>) {
+        self.remove_icon();
         self.quit_requested = true;
         self._waiting = None;
         cx.quit();
