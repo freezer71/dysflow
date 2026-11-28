@@ -37,6 +37,11 @@ pub struct AppConfig {
     /// macOS. Choisie, le son n'en sort jamais : retirée, la lecture se met
     /// en pause au lieu de passer aux haut-parleurs.
     pub output_device: String,
+    /// Le micro de la dictée (app de bureau, Linux et Windows), par son nom ;
+    /// vide : celui du système. Débranché, la dictée prend celui du système.
+    pub input_device: String,
+    /// La pilule de la dictée montre le délai et la mémoire du modèle.
+    pub dictation_stats: bool,
     /// L'apparence de l'app GPUI ; l'app Mac suit le système et l'ignore.
     pub theme: Theme,
     /// La langue de l'interface : vide, celle du système ; sinon `fr` ou `en`.
@@ -50,6 +55,8 @@ impl Default for AppConfig {
             voice_migration: 0,
             single_voice: false,
             output_device: String::new(),
+            input_device: String::new(),
+            dictation_stats: false,
             theme: Theme::System,
             ui_language: String::new(),
         }
@@ -360,6 +367,19 @@ mod tests {
         let text = toml::to_string_pretty(&config).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(config, parsed);
+    }
+
+    #[test]
+    fn an_old_config_without_input_device_reads_with_the_system_microphone() {
+        let parsed: Config = toml::from_str("[app]\noutput_device = \"Casque\"\n").unwrap();
+        assert_eq!(parsed.app.output_device, "Casque");
+        assert_eq!(parsed.app.input_device, "", "vide : le micro du système");
+        assert!(!parsed.app.dictation_stats, "le délai et la mémoire, masqués");
+        let mut config = Config::default();
+        config.app.input_device = "USB".into();
+        config.app.dictation_stats = true;
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
     }
 
     #[test]

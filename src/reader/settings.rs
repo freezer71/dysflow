@@ -44,6 +44,10 @@ pub struct SettingsView {
     pub keep_voice_minutes: i64,
     /// La sortie audio choisie ; vide : celle du système.
     pub output_device: String,
+    /// Le micro de la dictée ; vide : celui du système.
+    pub input_device: String,
+    /// La pilule de la dictée montre le délai et la mémoire.
+    pub dictation_stats: bool,
     /// `[voice.per_language]` : la voix de chaque langue (Kokoro).
     pub voices_by_language: BTreeMap<String, String>,
     // [reading], pour l'app seule
@@ -79,6 +83,8 @@ impl SettingsView {
             reading_ruler: c.reading.reading_ruler,
             keep_voice_minutes: c.app.keep_voice_minutes,
             output_device: c.app.output_device.clone(),
+            input_device: c.app.input_device.clone(),
+            dictation_stats: c.app.dictation_stats,
             voices_by_language: c.voice.per_language.clone(),
             reading_font: c.reading.font.clone(),
             reading_size: c.reading.size,
@@ -111,6 +117,8 @@ pub struct SettingsPatch {
     pub reading_ruler: Option<bool>,
     pub keep_voice_minutes: Option<i64>,
     pub output_device: Option<String>,
+    pub input_device: Option<String>,
+    pub dictation_stats: Option<bool>,
     /// La voix d'une langue : `("en", "am_fenrir")`.
     pub voice_for_language: Option<(String, String)>,
     /// Une voix pour toutes les langues du modèle (Kokoro).
@@ -147,6 +155,8 @@ impl SettingsPatch {
         set(&mut c.reading.reading_ruler, &self.reading_ruler);
         set(&mut c.app.keep_voice_minutes, &self.keep_voice_minutes);
         set(&mut c.app.output_device, &self.output_device);
+        set(&mut c.app.input_device, &self.input_device);
+        set(&mut c.app.dictation_stats, &self.dictation_stats);
         set(&mut c.reading.font, &self.reading_font);
         set(&mut c.reading.size, &self.reading_size);
         set(&mut c.app.theme, &self.theme);
@@ -992,6 +1002,8 @@ mod tests {
             reading_ruler: Some(false),
             keep_voice_minutes: Some(30),
             output_device: Some("Casque".into()),
+            input_device: Some("Micro USB".into()),
+            dictation_stats: Some(true),
             voice_for_language: Some(("en".into(), "am_fenrir".into())),
             family_voice: None,
             reading_font: Some("atkinson".into()),
@@ -1019,6 +1031,8 @@ mod tests {
             reading_ruler: false,
             keep_voice_minutes: 30,
             output_device: "Casque".into(),
+            input_device: "Micro USB".into(),
+            dictation_stats: true,
             voices_by_language: BTreeMap::from([("en".to_string(), "am_fenrir".to_string())]),
             reading_font: "atkinson".into(),
             reading_size: 30.0,
@@ -1027,6 +1041,34 @@ mod tests {
         };
         assert_eq!(r.apply_patch(&patch, Instant::now()), expected);
         assert_eq!(r.settings(), expected);
+    }
+
+    #[test]
+    fn the_microphone_and_stats_patch_like_the_output_device() {
+        let mut r = reader();
+        assert_eq!((r.settings().input_device.as_str(), r.settings().dictation_stats), ("", false));
+        let patch = SettingsPatch {
+            input_device: Some("Micro USB".into()),
+            dictation_stats: Some(true),
+            ..Default::default()
+        };
+        let applied = r.apply_patch(&patch, Instant::now());
+        assert_eq!(applied.input_device, "Micro USB");
+        assert!(applied.dictation_stats);
+        assert_eq!(r.config().app.input_device, "Micro USB");
+        assert!(r.config().app.dictation_stats);
+        // Un patch qui ne les nomme pas les laisse.
+        let other = SettingsPatch { output_device: Some("Casque".into()), ..Default::default() };
+        let kept = r.apply_patch(&other, Instant::now());
+        assert_eq!((kept.input_device.as_str(), kept.dictation_stats), ("Micro USB", true));
+        // Ni l'un ni l'autre ne recharge la voix ni ne relit le texte.
+        assert_eq!(
+            effect_of(|c| {
+                c.app.input_device = "Micro USB".into();
+                c.app.dictation_stats = true;
+            }),
+            SettingsEffect::Display
+        );
     }
 
     #[test]
