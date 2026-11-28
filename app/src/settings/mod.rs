@@ -314,6 +314,8 @@ pub struct SettingsPage {
     /// La perte du focus du champ, qui ferme l'enregistreur (dans la
     /// fenêtre de sa dernière ouverture).
     _shortcut_blur: Option<Subscription>,
+    /// La fenêtre des réglages quittée (Alt+Tab) ferme l'enregistreur.
+    _shortcut_leave: Option<Subscription>,
     _sliders: [Subscription; 2],
     _load: gpui::Task<()>,
     _inputs: gpui::Task<()>,
@@ -409,6 +411,7 @@ impl SettingsPage {
             dictation_live_fixture: false,
             _shortcut: None,
             _shortcut_blur: None,
+            _shortcut_leave: None,
             _sliders: [speed_events, size_events],
             _load: gpui::Task::ready(()),
             _inputs: gpui::Task::ready(()),
@@ -610,6 +613,15 @@ impl SettingsPage {
             window,
             |page, _, _, cx| page.stop_recording(cx),
         ));
+        // La fenêtre quittée (Alt+Tab, clic dans une autre app) annule
+        // aussi, sans attendre de rendu : la perte du focus qui la suit ne
+        // se dit qu'au rendu suivant, qu'une fenêtre cachée peut ne jamais
+        // recevoir ; la prise resterait lâchée dans les autres apps.
+        self._shortcut_leave = Some(cx.observe_window_activation(window, |page, window, cx| {
+            if !window.is_window_active() {
+                page.stop_recording(cx);
+            }
+        }));
         cx.notify();
     }
 

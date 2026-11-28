@@ -1775,6 +1775,46 @@ fn leaving_the_field_ends_the_recording_even_after_reopening(cx: &mut TestAppCon
     assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
 }
 
+/// Alt+Tab pendant l'enregistrement : la fenêtre des réglages n'est plus
+/// active, le focus y reste ; l'enregistreur se ferme quand même et la
+/// prise revient, sinon le raccourci resterait lâché dans les autres apps.
+/// La dictée montrée active par la fixture : l'essai tourne aussi sans le
+/// moteur.
+#[gpui::test]
+fn leaving_the_window_ends_the_recording(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let grabber = FakeGrabber::new();
+    let service = shortcut_service(&session, Some(&grabber), &FakePortal::absent(), cx);
+    let page = main.read_with(cx, |m, _| m.settings().clone());
+    page.update(cx, |p, cx| {
+        p.set_dictation_live_fixture(true);
+        p.set_shortcut_service(service.clone(), cx);
+    });
+    let (page, mut sw) = open_dictation(&main, &[], cx);
+    for round in 1..=2 {
+        sw.update(|window, _| window.activate_window());
+        settle(&mut sw);
+        click_on(&mut sw, "settings-shortcut-dictation");
+        assert!(recording(&page, &mut sw), "tour {round}");
+        assert!(grabber.active().is_empty(), "la prise est suspendue");
+        // Sans nouveau rendu : une fenêtre quittée n'en reçoit pas
+        // forcément (Wayland ne rend pas une fenêtre cachée), et la perte
+        // du focus, elle, ne se voit qu'au rendu suivant.
+        sw.deactivate_window();
+        assert!(
+            !recording(&page, &mut sw),
+            "la fenêtre quittée annule (tour {round})"
+        );
+        settle(&mut sw);
+        assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+        assert_eq!(field_text(&page, &mut sw), "Ctrl+Alt+D");
+    }
+}
+
 #[cfg(feature = "dictation")]
 #[gpui::test]
 fn the_portal_row_opens_the_desktop_window(cx: &mut TestAppContext) {
