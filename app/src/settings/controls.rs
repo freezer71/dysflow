@@ -434,12 +434,14 @@ const SWITCH_KNOB: (f32, f32) = (26.0, 16.0);
 /// Un interrupteur du Mac : la piste de 44 × 20 en capsule, le bouton blanc
 /// de 26 × 16 à 2 du bord, à droite allumé. Allumé, la piste est citron
 /// dans une fenêtre active, grise sinon. Espace ou Entrée le basculent ;
-/// `on_toggle` reçoit le nouvel état. Désactivé : à 45 %, sans effet.
+/// `on_toggle` reçoit le nouvel état. Désactivé : à 45 %, sans effet, et le
+/// lecteur d'écran entend `disabled_why` (rien si `None`).
 #[allow(clippy::too_many_arguments)]
 pub fn switch(
     id: &'static str,
     on: bool,
     enabled: bool,
+    disabled_why: Option<&'static str>,
     label: &'static str,
     p: &Palette,
     window: &mut Window,
@@ -483,7 +485,7 @@ pub fn switch(
         })
         .when(!enabled, |this| {
             this.opacity(kit::BUTTON_DISABLED_OPACITY)
-                .aria_description(super::not_yet_available())
+                .when_some(disabled_why, |this, why| this.aria_description(why))
         })
         .child(
             div()

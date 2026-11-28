@@ -56,7 +56,7 @@ use crate::session::Session;
 use crate::theme::{self, Palette};
 use crate::transport::ReaderBar;
 
-pub use view::{SettingsMenu, SettingsWindow, SIDEBAR_WIDTH};
+pub use view::{LoginRow, SettingsMenu, SettingsWindow, SIDEBAR_WIDTH};
 
 /// Les bornes de la vitesse, celles du cœur (`Config::normalised`).
 const SPEED_MIN: f32 = 0.5;
@@ -535,12 +535,18 @@ impl SettingsPage {
     // L'ouverture à la connexion.
 
     /// Ce que l'app peut proposer (`AppShell`, à l'ouverture du lecteur et à
-    /// chaque changement de l'icône). `Ready` relit l'état du système.
+    /// chaque changement de l'icône). Le passage à `Ready` relit l'état du
+    /// système ; `Ready` → `Ready` ne relit rien (`load` le fait à
+    /// l'ouverture des réglages).
     pub fn set_login_support(&mut self, support: LoginSupport, cx: &mut Context<Self>) {
         let ready = matches!(support, LoginSupport::Ready(_));
+        let was_ready = matches!(self.login_support, LoginSupport::Ready(_));
         self.login_support = support;
         if ready {
-            self.read_login(cx);
+            // Déjà prêt (une icône encore affichée) : l'état lu vaut toujours.
+            if !was_ready {
+                self.read_login(cx);
+            }
         } else {
             // Rien à lire ni à changer : un changement en cours ne peut plus
             // s'afficher.
@@ -560,6 +566,11 @@ impl SettingsPage {
     /// revenue.
     pub fn login_state(&self) -> Option<bool> {
         self.login
+    }
+
+    /// Ce que montre la ligne « Ouvrir Dysflow à la connexion ».
+    pub fn login_row(&self) -> LoginRow {
+        view::login_row(&self.login_support, self.login, self.system)
     }
 
     /// La dernière erreur de l'ouverture à la connexion, telle qu'affichée.

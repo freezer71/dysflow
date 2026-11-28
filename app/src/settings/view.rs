@@ -114,6 +114,18 @@ pub(super) fn setting_row(
     detail: Option<&'static str>,
     control: impl IntoElement,
 ) -> gpui::Div {
+    setting_row_with(p, first, title, detail, None, control)
+}
+
+/// `setting_row`, son détail repérable par `detail_id` (les essais).
+fn setting_row_with(
+    p: &Palette,
+    first: bool,
+    title: &'static str,
+    detail: Option<&'static str>,
+    detail_id: Option<&'static str>,
+    control: impl IntoElement,
+) -> gpui::Div {
     div()
         .relative()
         .flex()
@@ -153,6 +165,9 @@ pub(super) fn setting_row(
                 )
                 .children(detail.map(|d| {
                     div()
+                        .when_some(detail_id, |this, id| {
+                            this.debug_selector(move || id.to_string())
+                        })
                         .text_size(px(12.0))
                         .line_height(px(15.0))
                         .text_color(p.muted())
@@ -667,6 +682,7 @@ impl SettingsPage {
             "settings-ruler",
             ruler,
             true,
+            Some(super::not_yet_available()),
             tr!("Reading ruler", "Règle de lecture"),
             p,
             window,
@@ -804,6 +820,7 @@ impl SettingsPage {
             "settings-dictation-delay",
             false,
             false,
+            Some(super::not_yet_available()),
             tr!("Delay and memory", "Délai et mémoire"),
             p,
             window,
@@ -972,10 +989,7 @@ impl SettingsPage {
         vec![card.into_any_element()]
     }
 
-    /// « Ouvrir Dysflow à la connexion », selon `login_support` : actif
-    /// avec l'icône (`Ready`), grisé avec sa raison sans icône (`NoTray`),
-    /// grisé sans raison pendant que l'icône démarre (`Pending`), et la
-    /// ligne du Mac, pas encore disponible (`Unavailable`).
+    /// « Ouvrir Dysflow à la connexion », selon `login_row`.
     fn startup_section(
         &mut self,
         p: &'static Palette,
@@ -983,37 +997,32 @@ impl SettingsPage {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let title = tr!("Open Dysflow at login", "Ouvrir Dysflow à la connexion");
-        let ready = matches!(self.login_support(), LoginSupport::Ready(_));
+        let row = self.login_row();
         let page = cx.entity();
         let switch = controls::switch(
             "settings-login",
-            ready && self.login_state() == Some(true),
-            ready,
+            row.enabled && self.login_state() == Some(true),
+            row.enabled,
+            row.why,
             title,
             p,
             window,
             cx,
             move |on, _, cx| page.update(cx, |page, cx| page.set_login(on, cx)),
         );
-        let control = match self.login_support() {
-            LoginSupport::Ready(_) | LoginSupport::Pending => switch.into_any_element(),
-            LoginSupport::NoTray => {
-                controls::unavailable("settings-login-why", switch, texts::login_no_tray())
-                    .debug_selector(|| "settings-login-why".to_string())
-                    .into_any_element()
-            }
-            LoginSupport::Unavailable => {
-                controls::unavailable("settings-login-why", switch, super::not_yet_available())
-                    .debug_selector(|| "settings-login-why".to_string())
-                    .into_any_element()
-            }
+        let control = match row.why {
+            Some(why) => controls::unavailable("settings-login-why", switch, why)
+                .debug_selector(|| "settings-login-why".to_string())
+                .into_any_element(),
+            None => switch.into_any_element(),
         };
         let card = group(p)
-            .child(setting_row(
+            .child(setting_row_with(
                 p,
                 true,
                 title,
-                Some(texts::login_detail(self.system())),
+                row.detail,
+                Some("settings-login-detail"),
                 control,
             ))
             .children(self.login_error().map(|e| {
@@ -1455,6 +1464,48 @@ impl Render for SettingsWindow {
     }
 }
 
+/// Ce que montre la ligne « Ouvrir Dysflow à la connexion ».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginRow {
+    /// L'interrupteur répond au clic et au clavier.
+    pub enabled: bool,
+    /// Pourquoi il est grisé : son infobulle et ce qu'entend le lecteur
+    /// d'écran. `None` : rien n'est dit.
+    pub why: Option<&'static str>,
+    /// Le texte sous le titre.
+    pub detail: Option<&'static str>,
+}
+
+/// La ligne selon `support` et l'état lu (`state`) : `Ready` active
+/// l'interrupteur une fois l'état connu ; `Pending` le grise sans rien dire ;
+/// `NoTray` le grise avec sa raison, sans « prêt à lire » qui la
+/// contredirait ; `Unavailable` garde la ligne du Mac.
+pub fn login_row(support: &LoginSupport, state: Option<bool>, system: System) -> LoginRow {
+    let detail = Some(texts::login_detail(system));
+    match support {
+        LoginSupport::Ready(_) => LoginRow {
+            enabled: state.is_some(),
+            why: None,
+            detail,
+        },
+        LoginSupport::Pending => LoginRow {
+            enabled: false,
+            why: None,
+            detail,
+        },
+        LoginSupport::NoTray => LoginRow {
+            enabled: false,
+            why: Some(texts::login_no_tray()),
+            detail: None,
+        },
+        LoginSupport::Unavailable => LoginRow {
+            enabled: false,
+            why: Some(super::not_yet_available()),
+            detail,
+        },
+    }
+}
+
 /// Les textes qui changent avec le système : les touches du Mac (⌃⌥,
 /// Option droite, VoiceOver) et « votre Mac » ne se disent que sur le Mac.
 /// Ailleurs, les mêmes raccourcis écrits comme le système les écrit
@@ -1612,10 +1663,76 @@ pub(crate) mod texts {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use dysflow::i18n::{with_ui_lang, UiLang};
 
     use super::texts::*;
-    use super::System;
+    use super::{login_row, LoginRow, System};
+    use crate::autostart::{LoginItem, LoginSupport};
+
+    struct Off;
+    impl LoginItem for Off {
+        fn is_on(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn set(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Ce que dit la ligne, et ce qu'entend le lecteur d'écran : la raison
+    /// sans icône, rien pendant le démarrage de l'icône ni tant que l'état
+    /// n'est pas lu, « pas encore disponible » sur le Mac.
+    #[test]
+    fn login_row_says_why_only_when_it_is_true() {
+        with_ui_lang(UiLang::Fr, || {
+            let ready = LoginSupport::Ready(Arc::new(Off));
+            let other = Some(login_detail(System::Other));
+            assert_eq!(
+                login_row(&ready, Some(false), System::Other),
+                LoginRow {
+                    enabled: true,
+                    why: None,
+                    detail: other
+                }
+            );
+            assert_eq!(
+                login_row(&ready, None, System::Other),
+                LoginRow {
+                    enabled: false,
+                    why: None,
+                    detail: other
+                },
+                "état inconnu : grisé, sans description"
+            );
+            assert_eq!(
+                login_row(&LoginSupport::Pending, None, System::Other),
+                LoginRow {
+                    enabled: false,
+                    why: None,
+                    detail: other
+                }
+            );
+            assert_eq!(
+                login_row(&LoginSupport::NoTray, None, System::Other),
+                LoginRow {
+                    enabled: false,
+                    why: Some(login_no_tray()),
+                    detail: None
+                }
+            );
+            assert_eq!(
+                login_row(&LoginSupport::Unavailable, None, System::Mac),
+                LoginRow {
+                    enabled: false,
+                    why: Some("Pas encore disponible dans cette version de Dysflow"),
+                    detail: Some("Dans la barre des menus, prêt à lire"),
+                },
+                "le Mac, identique"
+            );
+        });
+    }
 
     /// Hors Mac, aucune touche ni aucun mot du Mac ; sur le Mac, ses textes
     /// d'origine. La langue est celle du fil (`with_ui_lang`).

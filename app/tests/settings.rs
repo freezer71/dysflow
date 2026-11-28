@@ -20,15 +20,17 @@ use dysflow::i18n::{set_ui_lang, ui_lang, UiLang};
 use dysflow::reader::build::silent_reader;
 use dysflow::reader::handle::{ReaderHandle, Request};
 use dysflow::reader::Reader;
+use dysflow::tr;
 use dysflow::tts::silent::SilentEngine;
 use dysflow::tts::TtsEngine;
-use dysflow_app::autostart::{LoginItem, LoginSupport};
+use dysflow_app::autostart::{login_support, LoginItem, LoginSupport};
 use dysflow_app::desktop::{self, Prefs};
 use dysflow_app::fonts;
 use dysflow_app::session::Session;
 use dysflow_app::settings::models::Table;
-use dysflow_app::settings::{Section, SettingsMenu, SettingsPage, System};
+use dysflow_app::settings::{not_yet_available, Section, SettingsMenu, SettingsPage, System};
 use dysflow_app::theme::{self, Appearance};
+use dysflow_app::tray::TrayStatus;
 use dysflow_app::window::MainWindow;
 use gpui::{
     px, size, Entity, Modifiers, PlatformTextSystem, TestAppContext, TestDispatcher,
@@ -1024,7 +1026,10 @@ fn dictation_on_the_mac_keeps_macos_dictation(cx: &mut TestAppContext) {
 struct FakeLogin {
     on: Mutex<bool>,
     fail: Option<&'static str>,
+    /// Chaque lecture échoue avec ce message.
+    read_fail: Option<&'static str>,
     calls: Mutex<Vec<bool>>,
+    reads: Mutex<usize>,
 }
 
 impl FakeLogin {
@@ -1032,18 +1037,36 @@ impl FakeLogin {
         FakeLogin {
             on: Mutex::new(on),
             fail,
+            read_fail: None,
             calls: Mutex::new(Vec::new()),
+            reads: Mutex::new(0),
+        }
+    }
+
+    /// Un faux dont l'état ne se lit pas.
+    fn unreadable(why: &'static str) -> Self {
+        FakeLogin {
+            read_fail: Some(why),
+            ..FakeLogin::new(false, None)
         }
     }
 
     fn calls(&self) -> Vec<bool> {
         self.calls.lock().unwrap().clone()
     }
+
+    fn reads(&self) -> usize {
+        *self.reads.lock().unwrap()
+    }
 }
 
 impl LoginItem for FakeLogin {
     fn is_on(&self) -> Result<bool, String> {
-        Ok(*self.on.lock().unwrap())
+        *self.reads.lock().unwrap() += 1;
+        match self.read_fail {
+            Some(why) => Err(why.to_owned()),
+            None => Ok(*self.on.lock().unwrap()),
+        }
     }
 
     fn set(&self, on: bool) -> Result<(), String> {
@@ -1097,6 +1120,9 @@ fn login_switch_reads_and_changes_the_system_state(cx: &mut TestAppContext) {
     assert!(sw.debug_bounds("settings-login").is_some());
     assert!(sw.debug_bounds("settings-login-why").is_none(), "pas grisé");
     assert!(sw.debug_bounds("settings-login-error").is_none());
+    let row = page.read_with(cx, |p, _| p.login_row());
+    assert!(row.enabled && row.why.is_none());
+    assert!(sw.debug_bounds("settings-login-detail").is_some());
 
     click_on(&mut sw, "settings-login");
     settle(&mut sw);
@@ -1143,9 +1169,15 @@ fn a_login_failure_is_said_and_the_switch_keeps_the_real_state(cx: &mut TestAppC
 #[gpui::test]
 fn login_without_an_icon_is_greyed_with_its_reason(cx: &mut TestAppContext) {
     let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
     let session = session();
     let (main, cx) = window(cx, &session);
-    let (page, mut sw) = open_startup(&main, Some(LoginSupport::NoTray), cx);
+    let fake = Arc::new(FakeLogin::new(true, None));
+    let item: Arc<dyn LoginItem> = fake.clone();
+    // Le chemin d'`AppShell` : un mécanisme, mais l'icône est partie.
+    let support = login_support(Some(&item), TrayStatus::Gone);
+    let (page, mut sw) = open_startup(&main, Some(support), cx);
     assert!(matches!(
         page.read_with(cx, |p, _| p.login_support().clone()),
         LoginSupport::NoTray
@@ -1154,16 +1186,73 @@ fn login_without_an_icon_is_greyed_with_its_reason(cx: &mut TestAppContext) {
         sw.debug_bounds("settings-login-why").is_some(),
         "grisé, avec sa raison"
     );
+    let row = page.read_with(cx, |p, _| p.login_row());
+    assert!(!row.enabled);
     assert_eq!(
-        page.read_with(cx, |p, _| p.login_state()),
-        None,
-        "rien n'est lu"
+        row.why,
+        Some("Votre bureau n'affiche pas d'icônes de notification : Dysflow ne peut pas rester en fond")
     );
-    // Aucun mécanisme donné à la page : un clic ne lit ni ne change rien.
+    assert_eq!(
+        row.detail, None,
+        "pas de « prêt à lire » sous la raison contraire"
+    );
+    assert!(sw.debug_bounds("settings-login-detail").is_none());
     click_on(&mut sw, "settings-login");
     settle(&mut sw);
+    assert_eq!(fake.reads(), 0, "jamais lu");
+    assert!(fake.calls().is_empty(), "jamais changé");
     assert_eq!(page.read_with(cx, |p, _| p.login_state()), None);
     assert!(sw.debug_bounds("settings-login-error").is_none());
+}
+
+#[gpui::test]
+fn an_unreadable_login_state_is_said_and_the_switch_waits(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let fake = Arc::new(FakeLogin::unreadable("accès refusé"));
+    let (page, mut sw) = open_startup(&main, Some(LoginSupport::Ready(fake.clone())), cx);
+    assert!(fake.reads() >= 1, "l'état a été demandé");
+    assert_eq!(page.read_with(cx, |p, _| p.login_state()), None);
+    assert_eq!(
+        page.read_with(cx, |p, _| p.login_error().map(str::to_owned)),
+        Some("Impossible de lire l'ouverture à la connexion : accès refusé".to_owned())
+    );
+    assert!(sw.debug_bounds("settings-login-error").is_some());
+    let row = page.read_with(cx, |p, _| p.login_row());
+    assert!(!row.enabled, "désactivé tant que l'état est inconnu");
+    assert_eq!(row.why, None, "sans description");
+    assert!(sw.debug_bounds("settings-login-why").is_none());
+    click_on(&mut sw, "settings-login");
+    settle(&mut sw);
+    assert!(fake.calls().is_empty(), "un état inconnu ne se change pas");
+}
+
+/// La page ne relit l'état qu'en passant à `Ready`, pas de `Ready` à
+/// `Ready` (chaque `tray_status` d'`AppShell`).
+#[gpui::test]
+fn login_is_read_again_only_when_it_becomes_ready(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let fake = Arc::new(FakeLogin::new(true, None));
+    let (page, mut sw) = open_startup(&main, Some(LoginSupport::Ready(fake.clone())), cx);
+    let reads = fake.reads();
+    assert!(reads >= 1);
+    page.update(cx, |p, cx| {
+        p.set_login_support(LoginSupport::Ready(fake.clone()), cx)
+    });
+    settle(&mut sw);
+    assert_eq!(fake.reads(), reads, "Ready → Ready : pas de lecture");
+    page.update(cx, |p, cx| p.set_login_support(LoginSupport::Pending, cx));
+    page.update(cx, |p, cx| {
+        p.set_login_support(LoginSupport::Ready(fake.clone()), cx)
+    });
+    settle(&mut sw);
+    assert_eq!(fake.reads(), reads + 1, "Pending → Ready : relu");
+    assert_eq!(page.read_with(cx, |p, _| p.login_state()), Some(true));
 }
 
 /// Pendant que l'icône démarre (`Pending`) : grisé, sans raison affichée
@@ -1183,6 +1272,9 @@ fn login_while_the_icon_starts_is_greyed_without_reason(cx: &mut TestAppContext)
         sw.debug_bounds("settings-login-why").is_none(),
         "aucune raison"
     );
+    let row = page.read_with(cx, |p, _| p.login_row());
+    assert!(!row.enabled, "grisé");
+    assert_eq!(row.why, None, "aucune annonce");
     click_on(&mut sw, "settings-login");
     settle(&mut sw);
     assert!(fake.calls().is_empty(), "aucun appel");
@@ -1220,6 +1312,21 @@ fn login_on_the_mac_stays_unavailable(cx: &mut TestAppContext) {
     assert!(
         sw.debug_bounds("settings-login-why").is_some(),
         "grisé, comme avant"
+    );
+    let row = page.read_with(cx, |p, _| p.login_row());
+    assert!(!row.enabled);
+    assert_eq!(row.why, Some(not_yet_available()), "l'annonce d'avant");
+    assert_eq!(
+        row.detail,
+        Some(tr!(
+            "In the menu bar, ready to read",
+            "Dans la barre des menus, prêt à lire"
+        )),
+        "le détail du Mac"
+    );
+    assert!(
+        sw.debug_bounds("settings-login-detail").is_some(),
+        "le détail est affiché"
     );
     click_on(&mut sw, "settings-login");
     settle(&mut sw);
