@@ -58,7 +58,7 @@ use crate::session::Session;
 use crate::theme::{self, Palette};
 use crate::transport::ReaderBar;
 
-pub use view::{LoginRow, SettingsMenu, SettingsWindow, SIDEBAR_WIDTH};
+pub use view::{dictation_command, LoginRow, SettingsMenu, SettingsWindow, SIDEBAR_WIDTH};
 
 /// Les bornes de la vitesse, celles du cœur (`Config::normalised`).
 const SPEED_MIN: f32 = 0.5;

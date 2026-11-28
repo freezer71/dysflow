@@ -1467,7 +1467,18 @@ fn the_shortcut_row_copies_the_command(cx: &mut TestAppContext) {
     );
     click_on(&mut sw, "settings-shortcut-dictation-copy");
     let copied = sw.read_from_clipboard().and_then(|item| item.text());
-    assert_eq!(copied.as_deref(), Some("dysflow-app --dicter"));
+    // Le chemin complet du binaire en cours (Ruling 16, M1).
+    let exe = std::env::current_exe().expect("le binaire de l'essai");
+    assert_eq!(
+        copied,
+        Some(dysflow_app::settings::dictation_command(
+            Some(&exe),
+            cfg!(windows)
+        ))
+    );
+    let copied = copied.unwrap();
+    assert!(copied.ends_with(" --dicter"), "{copied}");
+    assert!(copied.contains(&*exe.to_string_lossy()), "{copied}");
 }
 
 #[cfg(not(feature = "dictation"))]

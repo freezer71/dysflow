@@ -808,7 +808,11 @@ impl SettingsPage {
     ) -> gpui::Div {
         let system = self.system();
         if self.dictation_live() {
+            // Le champ montre la commande courte ; « Copier » donne le chemin
+            // complet du binaire en cours, que le bureau trouve même hors du
+            // PATH (Ruling 16, M1).
             let command = texts::DICTATION_COMMAND;
+            let copied = dictation_command(std::env::current_exe().ok().as_deref(), cfg!(windows));
             let copy = kit::button(
                 "settings-shortcut-dictation-copy",
                 kit::Kind::Secondary,
@@ -819,7 +823,7 @@ impl SettingsPage {
             .font_weight(controls::MEDIUM)
             .label(tr!("Copy the command", "Copier la commande"))
             .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.to_owned()))
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()))
             });
             let field = div()
                 .debug_selector(|| "settings-shortcut-dictation".to_string())
@@ -1699,6 +1703,33 @@ pub fn login_row(support: &LoginSupport, state: Option<bool>, system: System) ->
     }
 }
 
+/// La commande de la dictée qu'un raccourci du bureau lance : le chemin
+/// complet du binaire (`exe`), entre guillemets s'il le faut, puis
+/// `--dicter` ; sans chemin connu, `dysflow-app --dicter`. Sous Windows,
+/// des guillemets doubles autour d'un chemin qui a une espace ; ailleurs,
+/// des guillemets simples (POSIX, que lisent GNOME et KDE) autour d'un
+/// chemin qui a un caractère spécial au shell.
+pub fn dictation_command(exe: Option<&std::path::Path>, windows: bool) -> String {
+    let Some(exe) = exe.and_then(|p| p.to_str()) else {
+        return texts::DICTATION_COMMAND.to_string();
+    };
+    let quoted = if windows {
+        if exe.contains(char::is_whitespace) {
+            format!("\"{exe}\"")
+        } else {
+            exe.to_string()
+        }
+    } else if exe
+        .chars()
+        .all(|c| c.is_alphanumeric() || "/._-+@%:,=".contains(c))
+    {
+        exe.to_string()
+    } else {
+        format!("'{}'", exe.replace('\'', "'\\''"))
+    };
+    format!("{quoted} --dicter")
+}
+
 /// Les textes qui changent avec le système : les touches du Mac (⌃⌥,
 /// Option droite, VoiceOver) et « votre Mac » ne se disent que sur le Mac.
 /// Ailleurs, les mêmes raccourcis écrits comme le système les écrit
@@ -1907,7 +1938,7 @@ mod tests {
     use dysflow::i18n::{with_ui_lang, UiLang};
 
     use super::texts::*;
-    use super::{login_row, LoginRow, System};
+    use super::{dictation_command, login_row, LoginRow, System};
     use crate::autostart::{LoginItem, LoginSupport};
 
     struct Off;
@@ -1918,6 +1949,41 @@ mod tests {
         fn set(&self, _: bool) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_dictation_command_names_the_running_binary() {
+        use std::path::Path;
+        assert_eq!(dictation_command(None, false), "dysflow-app --dicter");
+        assert_eq!(
+            dictation_command(
+                Some(Path::new("/home/léa/.local/lib/dysflow/dysflow-app")),
+                false
+            ),
+            "/home/léa/.local/lib/dysflow/dysflow-app --dicter"
+        );
+        assert_eq!(
+            dictation_command(Some(Path::new("/opt/Mon Dysflow/dysflow-app")), false),
+            "'/opt/Mon Dysflow/dysflow-app' --dicter"
+        );
+        assert_eq!(
+            dictation_command(Some(Path::new("/opt/l'app/dysflow-app")), false),
+            "'/opt/l'\\''app/dysflow-app' --dicter"
+        );
+        assert_eq!(
+            dictation_command(
+                Some(Path::new(r"C:\Users\Léa\Dysflow\dysflow-app.exe")),
+                true
+            ),
+            r"C:\Users\Léa\Dysflow\dysflow-app.exe --dicter"
+        );
+        assert_eq!(
+            dictation_command(
+                Some(Path::new(r"C:\Program Files\Dysflow\dysflow-app.exe")),
+                true
+            ),
+            r#""C:\Program Files\Dysflow\dysflow-app.exe" --dicter"#
+        );
     }
 
     /// Ce que dit la ligne, et ce qu'entend le lecteur d'écran : la raison
