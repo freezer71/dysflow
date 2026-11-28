@@ -908,6 +908,8 @@ impl MainWindow {
             Action::ToggleContents => self.toggle_contents(window, cx),
             Action::Edit => self.begin_editing(window, cx),
             Action::OpenSettings => self.open_settings(window, cx),
+            // L'icône se retire à la sortie (`AppShell`, `on_app_quit`).
+            Action::Quit => cx.quit(),
         }
     }
 
@@ -963,7 +965,11 @@ impl MainWindow {
             if !with_command
                 || !matches!(
                     found,
-                    Action::Close | Action::OpenFile | Action::OpenSearch | Action::OpenSettings
+                    Action::Close
+                        | Action::OpenFile
+                        | Action::OpenSearch
+                        | Action::OpenSettings
+                        | Action::Quit
                 )
             {
                 return;

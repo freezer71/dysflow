@@ -1,0 +1,330 @@
+//! L'app en fond : le lecteur s'ouvre et se ferme sans que l'app quitte
+//! tant que l'icône de la zone de notification est là (`Presence`).
+//! `AppShell` reçoit les ordres de l'instance unique et les actions de
+//! l'icône, et passe les demandes de dictée à `DictationRequests`.
+
+use std::path::PathBuf;
+use std::sync::mpsc::SyncSender;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{
+    AnyWindowHandle, App, AppContext, ClipboardItem, Context, Entity, QuitMode, Styled,
+    Subscription, Task,
+};
+
+use crate::dictation::{DictationRequest, DictationRequests};
+use crate::instance::protocol::{Answer, Order};
+use crate::presence::{Presence, Verdict};
+use crate::session::Session;
+use crate::tray::{menu, TrayAction, TrayEvent, TrayHandle, TrayItem, TrayStatus};
+use crate::window::MainWindow;
+
+/// L'attente du retrait de l'icône avant de quitter (sans quoi Windows
+/// garde une icône fantôme jusqu'au survol).
+const REMOVAL_WAIT: Duration = Duration::from_millis(500);
+
+/// Ouvre la fenêtre du lecteur, sous la racine de gpui-component ; `path`
+/// s'ouvre aussitôt, sans bloquer l'interface (voir `MainWindow::new`).
+/// `Err` : la fenêtre n'a pas pu s'ouvrir (Metal, wgpu, Windows sans tête).
+pub fn open_reader(
+    session: Arc<Session>,
+    path: Option<PathBuf>,
+    cx: &mut App,
+) -> Result<(AnyWindowHandle, Entity<MainWindow>), String> {
+    // La partie visible de l'écran principal (sans la barre des menus ni le
+    // Dock) : la fenêtre s'y place comme sur le Mac.
+    let display = cx.primary_display().map(|d| d.visible_bounds());
+    let options = crate::frame::window_options(display);
+    let mut opened_main = None;
+    let opened = cx.open_window(options, |window, cx| {
+        let main = MainWindow::build(session, path, window, cx);
+        opened_main = Some(main.clone());
+        cx.new(|cx| {
+            let root = gpui_component::Root::new(main, window, cx);
+            // Sur le Mac, la fenêtre est transparente : seul le rectangle
+            // arrondi du lecteur se peint (`MainWindow`).
+            if cfg!(target_os = "macos") {
+                root.bg(gpui::transparent_black())
+            } else {
+                root
+            }
+        })
+    });
+    match (opened, opened_main) {
+        (Ok(handle), Some(main)) => Ok((handle.into(), main)),
+        (Err(err), _) => Err(format!("{err:#}")),
+        (Ok(_), None) => Err(dysflow::tr!(
+            "The reader window has no view",
+            "La fenêtre du lecteur n'a pas de vue"
+        )
+        .into()),
+    }
+}
+
+/// Ce qui arrive des autres fils : un ordre de l'instance unique (avec où
+/// rendre la réponse), ou un événement de l'icône.
+pub enum ShellInput {
+    Order(Order, SyncSender<Answer>),
+    Tray(TrayEvent),
+}
+
+type ReaderHook = Box<dyn Fn(&Entity<MainWindow>, &mut App)>;
+
+/// Le cœur de l'app en fond : le lecteur (au plus un), l'icône, la règle de
+/// présence et les demandes de dictée.
+pub struct AppShell {
+    session: Arc<Session>,
+    /// `None` sans hôte, ou une fois l'icône retirée (une seule fois).
+    tray: Option<Box<dyn TrayHandle>>,
+    presence: Presence,
+    reader: Option<(AnyWindowHandle, Entity<MainWindow>)>,
+    dictation: Entity<DictationRequests>,
+    on_reader_opened: Option<ReaderHook>,
+    /// Le dernier menu envoyé à l'icône.
+    menu: Option<Vec<TrayItem>>,
+    quit_requested: bool,
+    /// L'attente de l'hôte de l'icône (`Verdict::WaitUntil`).
+    _waiting: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl AppShell {
+    pub fn new(
+        session: Arc<Session>,
+        tray: Option<Box<dyn TrayHandle>>,
+        status: TrayStatus,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Hors du Mac, GPUI quitte de lui-même à la dernière fenêtre fermée
+        // (`QuitMode::Default`) : ici, seule la présence décide.
+        cx.set_quit_mode(QuitMode::Explicit);
+        let dictation = cx.new(|_| DictationRequests::new());
+        let shell = cx.weak_entity();
+        let closed = cx.on_window_closed(move |cx, _| {
+            let _ = shell.update(cx, |this, cx| this.window_closed(cx));
+        });
+        let quit = cx.on_app_quit(|this, cx| {
+            // ⌘Q dans le lecteur, ou une sortie par le système : l'icône
+            // part si ce n'est déjà fait.
+            let removed = this.tray.take().map(|tray| tray.remove());
+            cx.background_executor().spawn(async move {
+                if let Some(removed) = removed {
+                    removed.wait(REMOVAL_WAIT);
+                }
+            })
+        });
+        let observed = cx.observe(&dictation, |this, dictation, cx| {
+            let active = dictation.read(cx).active();
+            this.presence.set_dictating(active);
+            this.refresh_menu(cx);
+            this.evaluate(cx);
+        });
+        let now = cx.background_executor().now();
+        let mut this = Self {
+            session,
+            tray,
+            presence: Presence::new(status, now),
+            reader: None,
+            dictation,
+            on_reader_opened: None,
+            menu: None,
+            quit_requested: false,
+            _waiting: None,
+            _subscriptions: vec![closed, quit, observed],
+        };
+        this.refresh_menu(cx);
+        this
+    }
+
+    /// Appelé à chaque ouverture du lecteur (pas à son simple retour devant).
+    pub fn set_on_reader_opened(&mut self, hook: impl Fn(&Entity<MainWindow>, &mut App) + 'static) {
+        self.on_reader_opened = Some(Box::new(hook));
+    }
+
+    pub fn input(&mut self, input: ShellInput, cx: &mut Context<Self>) {
+        match input {
+            ShellInput::Order(order, reply) => {
+                let answer = self.order(order, cx);
+                // Le client a pu partir (délai passé) : la réponse se perd.
+                let _ = reply.send(answer);
+            }
+            ShellInput::Tray(TrayEvent::Action(action)) => self.tray_action(action, cx),
+            ShellInput::Tray(TrayEvent::Status(status)) => self.tray_status(status, cx),
+        }
+    }
+
+    pub fn order(&mut self, order: Order, cx: &mut Context<Self>) -> Answer {
+        let answer = match order {
+            Order::Show => answer_of(self.show_reader(None, cx)),
+            Order::Open(path) => answer_of(self.show_reader(Some(path), cx)),
+            Order::Dictate => {
+                let available = self.request(DictationRequest::Toggle, cx);
+                if available {
+                    Answer::Ok
+                } else {
+                    Answer::Unavailable
+                }
+            }
+            Order::CancelDictation => {
+                self.request(DictationRequest::Cancel, cx);
+                Answer::Ok
+            }
+        };
+        self.evaluate(cx);
+        answer
+    }
+
+    pub fn tray_action(&mut self, action: TrayAction, cx: &mut Context<Self>) {
+        match action {
+            TrayAction::ShowReader => {
+                // Personne à qui répondre : l'erreur ne peut que se perdre.
+                let _ = self.show_reader(None, cx);
+            }
+            TrayAction::Dictate => {
+                self.request(DictationRequest::Toggle, cx);
+            }
+            TrayAction::CopyLastDictation => {
+                if let Some(text) = self.dictation.read(cx).last_dictation() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                }
+            }
+            TrayAction::Settings => {
+                // Les réglages appartiennent au lecteur.
+                if let Ok(main) = self.show_reader(None, cx) {
+                    if let Some((handle, _)) = &self.reader {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            main.update(cx, |m, cx| m.open_settings(window, cx))
+                        });
+                    }
+                }
+            }
+            TrayAction::Quit => {
+                self.quit(cx);
+                return;
+            }
+        }
+        self.evaluate(cx);
+    }
+
+    pub fn tray_status(&mut self, status: TrayStatus, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        self.presence.set_tray(status, now);
+        self.evaluate(cx);
+    }
+
+    /// Ramène le lecteur devant, ou l'ouvre ; `path` s'y ouvre ensuite.
+    pub fn show_reader(
+        &mut self,
+        path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<MainWindow>, String> {
+        let alive = self.reader.as_ref().and_then(|(handle, main)| {
+            handle
+                .update(cx, |_, window, _| window.activate_window())
+                .ok()
+                .map(|_| main.clone())
+        });
+        let main = match alive {
+            Some(main) => main,
+            None => {
+                let (handle, main) = open_reader(Arc::clone(&self.session), None, cx)?;
+                self.reader = Some((handle, main.clone()));
+                if let Some(hook) = &self.on_reader_opened {
+                    hook(&main, cx);
+                }
+                self.presence.set_reader_open(true);
+                main
+            }
+        };
+        cx.activate(true);
+        if let Some(path) = path {
+            main.update(cx, |m, cx| m.open(path, cx));
+        }
+        Ok(main)
+    }
+
+    /// Applique la règle de présence à l'instant de l'exécuteur : quitter,
+    /// attendre l'hôte de l'icône (puis réévaluer), ou rester.
+    pub fn evaluate(&mut self, cx: &mut Context<Self>) {
+        if self.quit_requested {
+            return;
+        }
+        let now = cx.background_executor().now();
+        match self.presence.verdict(now) {
+            Verdict::Quit => self.quit(cx),
+            Verdict::WaitUntil(deadline) => {
+                let wait = deadline.saturating_duration_since(now);
+                self._waiting = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |this, cx| this.evaluate(cx));
+                }));
+            }
+            Verdict::Stay => self._waiting = None,
+        }
+    }
+
+    pub fn reader(&self) -> Option<&Entity<MainWindow>> {
+        self.reader.as_ref().map(|(_, main)| main)
+    }
+
+    pub fn dictation(&self) -> &Entity<DictationRequests> {
+        &self.dictation
+    }
+
+    /// L'icône est affichée : l'app peut vivre sans fenêtre.
+    pub fn resident(&self) -> bool {
+        self.presence.resident()
+    }
+
+    pub fn quit_requested(&self) -> bool {
+        self.quit_requested
+    }
+
+    fn request(&mut self, request: DictationRequest, cx: &mut Context<Self>) -> bool {
+        self.dictation.update(cx, |d, cx| d.request(request, cx))
+    }
+
+    /// Une fenêtre s'est fermée : si c'est le lecteur, il est oublié.
+    fn window_closed(&mut self, cx: &mut Context<Self>) {
+        let Some((handle, _)) = &self.reader else {
+            return;
+        };
+        if cx.windows().contains(handle) {
+            return;
+        }
+        self.reader = None;
+        self.presence.set_reader_open(false);
+        self.evaluate(cx);
+    }
+
+    /// Le menu suit l'état de la dictée ; il ne part que s'il a changé.
+    fn refresh_menu(&mut self, cx: &mut Context<Self>) {
+        let dictation = self.dictation.read(cx);
+        let items = menu(dictation.available(), dictation.last_dictation().is_some());
+        if self.menu.as_ref() == Some(&items) {
+            return;
+        }
+        if let Some(tray) = &self.tray {
+            tray.set_menu(items.clone());
+        }
+        self.menu = Some(items);
+    }
+
+    /// L'icône part (attendue au plus `REMOVAL_WAIT`), puis l'app quitte.
+    fn quit(&mut self, cx: &mut Context<Self>) {
+        if let Some(tray) = self.tray.take() {
+            tray.remove().wait(REMOVAL_WAIT);
+        }
+        self.quit_requested = true;
+        self._waiting = None;
+        cx.quit();
+    }
+}
+
+fn answer_of(shown: Result<Entity<MainWindow>, String>) -> Answer {
+    match shown {
+        Ok(_) => Answer::Ok,
+        Err(message) => Answer::Error(message),
+    }
+}

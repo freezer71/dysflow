@@ -143,6 +143,12 @@ pub trait TrayHandle {
 pub struct Removed(Option<Receiver<()>>);
 
 impl Removed {
+    /// Rien à attendre : une icône sans fil d'hôte (les essais), ou déjà
+    /// retirée.
+    pub fn none() -> Self {
+        Removed(None)
+    }
+
     /// Vrai si l'icône est partie, ou s'il n'y a rien à attendre ; faux si
     /// `limit` passe avant.
     pub fn wait(self, limit: Duration) -> bool {
@@ -251,7 +257,7 @@ mod tests {
 
     #[test]
     fn removed_waits_for_the_host_to_let_go() {
-        assert!(Removed(None).wait(Duration::ZERO), "rien à attendre");
+        assert!(Removed::none().wait(Duration::ZERO), "rien à attendre");
 
         let (gone, waited) = std::sync::mpsc::channel::<()>();
         drop(gone);

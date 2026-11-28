@@ -130,6 +130,11 @@ pub fn rows(modifier: Modifier) -> Vec<HelpRow> {
             vec![c("w")],
         ),
         row(
+            cmd("q"),
+            tr!("Quit Dysflow", "Quitter Dysflow"),
+            vec![c("q")],
+        ),
+        row(
             tr!("Esc", "Échap").into(),
             tr!(
                 "Close help, search, contents or settings",

@@ -42,6 +42,8 @@ pub enum Action {
     ToggleContents,
     ShowHelp,
     OpenSettings,
+    /// ⌘Q (Ctrl+Q ailleurs) : l'app quitte, même en fond.
+    Quit,
     Edit,
     Follow,
 }
@@ -74,6 +76,7 @@ fn command_action(key: &str) -> Option<Action> {
         "f" => Some(Action::OpenSearch),
         "w" => Some(Action::Close),
         "," => Some(Action::OpenSettings),
+        "q" => Some(Action::Quit),
         _ => None,
     }
 }
@@ -231,6 +234,7 @@ mod tests {
             ("f", Action::OpenSearch),
             ("w", Action::Close),
             (",", Action::OpenSettings),
+            ("q", Action::Quit),
         ];
         for (key, expected) in table {
             assert_eq!(

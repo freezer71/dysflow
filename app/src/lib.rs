@@ -3,6 +3,7 @@
 pub mod autostart;
 pub mod contents;
 pub mod desktop;
+pub mod dictation;
 pub mod editor;
 pub mod fonts;
 pub mod frame;
@@ -19,27 +20,25 @@ pub mod reading;
 pub mod search;
 pub mod session;
 pub mod settings;
+pub mod shell;
 pub mod startup;
 pub mod theme;
 pub mod timeline;
-pub mod tray;
 pub mod transport;
+pub mod tray;
 pub mod window;
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use dysflow::config::{Config, Theme};
 use dysflow::reader::build::app_reader;
 use dysflow::reader::handle::ReaderHandle;
-use gpui::{App, AppContext, AssetSource, Entity, SharedString, Styled};
+use gpui::{App, AssetSource, SharedString};
 
 use crate::session::Session;
-use crate::window::MainWindow;
 
 // Les icônes de la barre qui ne sont pas dans le jeu par défaut de
 // gpui-component (`FolderOpen` et `Settings` y sont déjà). Le transport,
@@ -262,49 +261,28 @@ pub fn run(path: Option<PathBuf>) {
                 }
             })
             .detach();
-            // La partie visible de l'écran principal (sans la barre des
-            // menus ni le Dock) : la fenêtre s'y place comme sur le Mac.
-            let display = cx.primary_display().map(|d| d.visible_bounds());
-            let options = frame::window_options(display);
-            let slot: Rc<RefCell<Option<Entity<MainWindow>>>> = Rc::default();
-            let out = Rc::clone(&slot);
-            let shared = Arc::clone(&session);
-            let opened = cx.open_window(options, move |window, cx| {
-                let main = MainWindow::build(shared, path, window, cx);
-                *out.borrow_mut() = Some(main.clone());
-                cx.new(|cx| {
-                    let root = gpui_component::Root::new(main, window, cx);
-                    // Sur le Mac, la fenêtre est transparente : seul le
-                    // rectangle arrondi du lecteur se peint (`MainWindow`).
-                    if cfg!(target_os = "macos") {
-                        root.bg(gpui::transparent_black())
-                    } else {
-                        root
-                    }
-                })
-            });
+            let opened = shell::open_reader(Arc::clone(&session), path, cx);
             // Ici, l'échec de la fenêtre est une erreur rendue : Metal
             // (« accessing a compatible Metal device »), wgpu sous Linux,
             // Windows démarré sans tête (par SSH : « cannot open windows
             // while headless »). L'absence de DirectX, elle, est une panique
             // au démarrage (crochet plus haut). `cx.quit()` ne rendrait pas
             // de code 1 (sous macOS, `terminate:` sort avec 0) : on sort ici.
-            if let Err(err) = opened {
-                exit_without_window(&format!("{err:#}"));
-            }
+            let main = match opened {
+                Ok((_, main)) => main,
+                Err(err) => exit_without_window(&err),
+            };
             // Seulement une fois la fenêtre là : sans elle, télécharger un
             // modèle de voix ne servirait à rien.
             let reply = startup::first_launch(&session);
-            if let Some(main) = slot.borrow().clone() {
-                main.update(cx, |m, cx| {
-                    m.watch_voice_setup(reply, cx);
-                    // Les vraies sorties audio : ici seulement, les essais
-                    // n'en énumèrent jamais.
-                    m.bar().clone().update(cx, |bar, cx| {
-                        bar.set_output_source(Arc::new(dysflow::audio::player::output_devices), cx)
-                    });
+            main.update(cx, |m, cx| {
+                m.watch_voice_setup(reply, cx);
+                // Les vraies sorties audio : ici seulement, les essais
+                // n'en énumèrent jamais.
+                m.bar().clone().update(cx, |bar, cx| {
+                    bar.set_output_source(Arc::new(dysflow::audio::player::output_devices), cx)
                 });
-            }
+            });
             cx.activate(true);
         });
 }
