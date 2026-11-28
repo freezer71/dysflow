@@ -264,6 +264,26 @@ jobs:
         # Kokoro se charge. DYSFLOW_DESKTOP=1 : avec l'app de bureau, comme le
         # paquet publié (bin/dysflow-app, licences OFL des polices).
         run: DYSFLOW_DESKTOP=1 PREFIX="$RUNNER_TEMP/prefix" ./scripts/install.sh
+      - name: L'app livrée démarre sans LD_LIBRARY_PATH (Linux)
+        # dysflow-app lié à sherpa-onnx (feature dictation) : son RUNPATH
+        # $ORIGIN (app/build.rs) trouve libsherpa-onnx-c-api.so à côté de
+        # lui. Vérifié sur le binaire installé, par le lien
+        # $PREFIX/bin/dysflow-app ($ORIGIN y est le vrai dossier), depuis /
+        # et dans un environnement vide : aucune bibliothèque introuvable,
+        # puis --dicter-annuler, qui passe le chargeur dynamique et sort
+        # (code 0) avant GPUI, sans fenêtre ni icône quand aucune instance
+        # ne tourne.
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          app="$RUNNER_TEMP/prefix/bin/dysflow-app"
+          readelf -d "$(readlink -f "$app")" | tee /dev/stderr | grep -E '\((RUNPATH|RPATH)\).*\$ORIGIN'
+          manque=$(cd / && env -i PATH=/usr/bin:/bin ldd "$app" | grep 'not found' || true)
+          if [ -n "$manque" ]; then
+            echo "::error::dysflow-app ne trouve pas ses bibliothèques : $manque" >&2
+            exit 1
+          fi
+          ( cd / && env -i HOME="$HOME" PATH=/usr/bin:/bin "$app" --dicter-annuler )
       - name: Mise à jour depuis la dernière publication (Linux x86_64)
         # install.sh de la racine installe la dernière version publiée sur
         # GitHub, puis met à jour vers le paquet de dist/ (servi en local,
@@ -316,6 +336,11 @@ jobs:
               ( cd / && env -u DYSFLOW_ORT_LIB -u DYSFLOW_ESPEAK -u DYSFLOW_ESPEAK_DATA \
                   PATH="/c/Windows/System32:/c/Windows" "$dest/dysflow.exe" "$option" )
             done
+            # dysflow-app.exe (dictée : sherpa-onnx-c-api.dll) démarre aussi :
+            # --dicter-annuler passe le chargeur et sort (code 0) avant GPUI,
+            # sans fenêtre ni icône quand aucune instance ne tourne.
+            ( cd / && env -u DYSFLOW_ORT_LIB -u DYSFLOW_ESPEAK -u DYSFLOW_ESPEAK_DATA \
+                PATH="/c/Windows/System32:/c/Windows" "$dest/dysflow-app.exe" --dicter-annuler )
           done
       - name: Imports des binaires (Windows)
         # Chaque DLL qu'importent dysflow.exe, onnxruntime.dll,
