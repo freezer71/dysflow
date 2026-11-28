@@ -401,3 +401,19 @@ fn quitting_after_the_icon_quit_does_not_remove_twice(cx: &mut TestAppContext) {
     // `RecordingTray::remove` panique au second appel.
     cx.quit();
 }
+
+#[gpui::test]
+fn the_hook_runs_at_each_opening_of_the_reader(cx: &mut TestAppContext) {
+    let (shell, _) = shell(cx, TrayStatus::Shown);
+    let opened = Rc::new(Cell::new(0));
+    let count = opened.clone();
+    shell.update(cx, |s, _| {
+        s.set_on_reader_opened(move |_, _| count.set(count.get() + 1))
+    });
+    shell.update(cx, |s, cx| s.show_reader(None, cx)).unwrap();
+    shell.update(cx, |s, cx| s.show_reader(None, cx)).unwrap();
+    assert_eq!(opened.get(), 1, "ramener le lecteur devant ne l'ouvre pas");
+    close_reader(cx, &shell);
+    shell.update(cx, |s, cx| s.show_reader(None, cx)).unwrap();
+    assert_eq!(opened.get(), 2, "rouvert après sa fermeture");
+}
