@@ -10,7 +10,6 @@
 //! Windows, dans `tray` et `tray::icon`.
 
 use std::cell::{Cell, RefCell};
-use std::panic::AssertUnwindSafe;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -325,13 +324,12 @@ fn on_callback(hwnd: HWND, state: &State, wparam: WPARAM, lparam: LPARAM) {
     }
 }
 
-/// Un appel à `events` : une panique de l'app ne traverse pas `window_proc`
-/// (une panique dans une fonction `extern "system"` arrête le processus).
+/// Un appel à `events`, sans rien rattraper (Ruling 33) : une panique
+/// arrête le processus. En release, `panic = "abort"` ; et, même en debug,
+/// une panique ne traverse jamais une fonction `extern "system"` : appelée
+/// depuis `window_proc`, Rust arrête le processus à sa frontière.
 fn notify(events: &TrayEvents, event: TrayEvent) {
-    let call = std::panic::catch_unwind(AssertUnwindSafe(|| events(event)));
-    if call.is_err() {
-        eprintln!("dysflow: l'événement de l'icône de notification a paniqué");
-    }
+    events(event);
 }
 
 fn cursor() -> Option<(i32, i32)> {
