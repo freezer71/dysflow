@@ -1,4 +1,266 @@
 //! L'instance unique de l'app : une seule app tourne par utilisateur, et les
 //! lancements suivants lui passent leurs ordres au lieu de s'ouvrir.
+//!
+//! L'élection, la même sur chaque système : le dossier du point de
+//! rendez-vous est créé (privé sous Unix), puis `app.lock` est verrouillé
+//! sans attendre. Le verrou obtenu, cette instance est la principale ; refusé,
+//! une instance vit et celle-ci est seconde. Le noyau libère le verrou à la
+//! mort du processus : une socket orpheline ne bloque donc jamais.
 
 pub mod protocol;
+
+#[cfg(unix)]
+mod unix;
+
+use std::ffi::OsString;
+use std::fs::{File, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use protocol::{Answer, Order};
+
+/// L'attente de la seconde instance : se connecter, écrire, lire la réponse.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// L'attente de GPUI par le fil d'écoute, pour un ordre.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(2);
+
+/// Le point de rendez-vous des instances : un dossier propre à l'utilisateur.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    dir: PathBuf,
+}
+
+impl Endpoint {
+    pub fn in_dir(dir: PathBuf) -> Endpoint {
+        Endpoint { dir }
+    }
+
+    /// Le point de rendez-vous de l'utilisateur ; `None` sans dossier possible.
+    pub fn for_user() -> Option<Endpoint> {
+        user_dir(|k| std::env::var_os(k), dysflow::paths::cache_dir()).map(Endpoint::in_dir)
+    }
+
+    pub fn lock_path(&self) -> PathBuf {
+        self.dir.join("app.lock")
+    }
+
+    pub fn socket_path(&self) -> PathBuf {
+        self.dir.join("app.sock")
+    }
+
+    pub fn pipe_name(&self) -> String {
+        pipe_name(&self.dir)
+    }
+}
+
+/// `$XDG_RUNTIME_DIR/dysflow` si la variable est un chemin absolu, sinon
+/// `cache`, qui est déjà le dossier de Dysflow.
+pub fn user_dir(env: impl Fn(&str) -> Option<OsString>, cache: Option<PathBuf>) -> Option<PathBuf> {
+    match env("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        Some(runtime) if runtime.is_absolute() => Some(runtime.join("dysflow")),
+        _ => cache,
+    }
+}
+
+/// Le nom du tube nommé Windows : `\\.\pipe\dysflow-app-` puis le FNV-1a
+/// 64 bits, en 16 chiffres hexadécimaux, du dossier en minuscules. Propre à
+/// chaque utilisateur (le dossier contient son nom) et à chaque dossier.
+pub fn pipe_name(dir: &Path) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in dir.to_string_lossy().to_lowercase().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!(r"\\.\pipe\dysflow-app-{hash:016x}")
+}
+
+/// Le résultat de l'élection.
+#[derive(Debug)]
+pub enum Claim {
+    /// Aucune autre instance : celle-ci reçoit les ordres.
+    Primary(Primary),
+    /// Une instance vit : celle-ci lui passe ses ordres.
+    Secondary(Secondary),
+}
+
+/// L'instance principale : elle tient le verrou et le transport ouvert.
+#[derive(Debug)]
+pub struct Primary {
+    lock: File,
+    server: Server,
+}
+
+/// La seconde instance : elle sait joindre la principale.
+#[derive(Debug)]
+pub struct Secondary(Client);
+
+#[cfg(unix)]
+use unix::{Client, Server};
+
+#[cfg(not(unix))]
+use unsupported::{Client, Server};
+
+/// L'élection : le dossier, puis le verrou de `app.lock`. Sous Unix,
+/// `ErrorKind::InvalidInput` si le chemin de la socket ne tient pas dans
+/// `sun_path` ; sans transport pour ce système, `ErrorKind::Unsupported`.
+pub fn claim(endpoint: &Endpoint) -> io::Result<Claim> {
+    #[cfg(unix)]
+    unix::check(endpoint)?;
+    #[cfg(not(unix))]
+    unsupported::check(endpoint)?;
+
+    create_dir(&endpoint.dir)?;
+    let lock = open_lock(&endpoint.lock_path())?;
+    match lock.try_lock() {
+        Ok(()) => {
+            let server = Server::bind(endpoint)?;
+            Ok(Claim::Primary(Primary { lock, server }))
+        }
+        Err(TryLockError::WouldBlock) => Ok(Claim::Secondary(Secondary(Client::new(endpoint)?))),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+impl Primary {
+    /// Lance le fil `dysflow-instance`, qui répond aux ordres par `sink` et
+    /// garde le verrou jusqu'à la fin du processus.
+    pub fn serve(self, sink: impl Fn(Order) -> Answer + Send + 'static) -> io::Result<()> {
+        let Primary { lock, server } = self;
+        std::thread::Builder::new()
+            .name("dysflow-instance".into())
+            .spawn(move || {
+                let _lock = lock;
+                server.run(sink)
+            })
+            .map(drop)
+    }
+}
+
+impl Secondary {
+    /// Passe l'ordre à la principale et rend sa réponse, en `timeout` au plus.
+    pub fn send(&self, order: &Order, timeout: Duration) -> io::Result<Answer> {
+        let line = protocol::encode_order(order)
+            .map_err(|text| io::Error::new(io::ErrorKind::InvalidInput, text))?;
+        self.0.send(&line, timeout)
+    }
+}
+
+#[cfg(unix)]
+fn create_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    // Un dossier déjà là (le cache de Dysflow) devient privé lui aussi.
+    let mode = std::fs::metadata(dir)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)
+}
+
+fn open_lock(path: &Path) -> io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Un système sans transport : `check` refuse avant toute élection, et les
+/// types n'ont aucune valeur.
+#[cfg(not(unix))]
+mod unsupported {
+    use std::io;
+    use std::time::Duration;
+
+    use super::protocol::{Answer, Order};
+    use super::Endpoint;
+
+    pub fn check(_: &Endpoint) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    #[derive(Debug)]
+    pub enum Server {}
+
+    impl Server {
+        pub fn bind(_: &Endpoint) -> io::Result<Server> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+
+        pub fn run(self, _: impl Fn(Order) -> Answer) {
+            match self {}
+        }
+    }
+
+    #[derive(Debug)]
+    pub enum Client {}
+
+    impl Client {
+        pub fn new(_: &Endpoint) -> io::Result<Client> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+
+        pub fn send(&self, _: &str, _: Duration) -> io::Result<Answer> {
+            match *self {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    /// Un dossier d'exécution absolu pour le système qui exécute le test.
+    #[cfg(windows)]
+    const RUNTIME: &str = r"C:\run\user\1000";
+    #[cfg(not(windows))]
+    const RUNTIME: &str = "/run/user/1000";
+
+    #[test]
+    fn user_dir_prefers_an_absolute_runtime_dir() {
+        let env = |v: Option<&'static str>| {
+            move |k: &str| {
+                (k == "XDG_RUNTIME_DIR")
+                    .then(|| v.map(OsString::from))
+                    .flatten()
+            }
+        };
+        let cache = Some(PathBuf::from("/home/u/.cache/dysflow"));
+        assert_eq!(
+            user_dir(env(Some(RUNTIME)), cache.clone()),
+            Some(Path::new(RUNTIME).join("dysflow"))
+        );
+        assert_eq!(user_dir(env(Some("relatif")), cache.clone()), cache);
+        assert_eq!(user_dir(env(None), cache.clone()), cache);
+        assert_eq!(user_dir(env(None), None), None);
+    }
+
+    #[test]
+    fn pipe_names_are_stable_and_distinct() {
+        let a = pipe_name(Path::new(r"C:\Users\Ana\AppData\Local\dysflow"));
+        assert!(
+            a.starts_with(r"\\.\pipe\dysflow-app-")
+                && a.len() == r"\\.\pipe\dysflow-app-".len() + 16
+        );
+        assert_eq!(
+            a,
+            pipe_name(Path::new(r"c:\users\ana\appdata\local\dysflow"))
+        );
+        assert_ne!(
+            a,
+            pipe_name(Path::new(r"C:\Users\Bea\AppData\Local\dysflow"))
+        );
+    }
+}
