@@ -13,6 +13,7 @@ pub mod kit;
 pub mod launch;
 pub mod layout;
 pub mod motion;
+pub mod presence;
 pub mod reading;
 pub mod search;
 pub mod session;
