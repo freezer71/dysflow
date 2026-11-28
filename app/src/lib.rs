@@ -10,6 +10,7 @@ pub mod inputs;
 pub mod instance;
 pub mod keymap;
 pub mod kit;
+pub mod launch;
 pub mod layout;
 pub mod motion;
 pub mod reading;
