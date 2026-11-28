@@ -18,6 +18,9 @@ use crate::dictation::controller::{DictationController, PillPlatform};
 use crate::dictation::engine::DictationEngine;
 use crate::dictation::mic::Microphone;
 use crate::dictation::{DictationRequest, DictationRequests};
+use crate::hotkey::portal::ShortcutPortal;
+use crate::hotkey::service::ShortcutService;
+use crate::hotkey::Grabber;
 use crate::instance::protocol::{Answer, Order};
 use crate::presence::{Presence, Verdict};
 use crate::session::Session;
@@ -146,6 +149,9 @@ pub struct AppShell {
     /// La dictée elle-même (`start_dictation`) ; `None` : les demandes ne
     /// vont nulle part (les essais, le Mac).
     controller: Option<Entity<DictationController>>,
+    /// Le raccourci de la dictée (`start_shortcut`) ; `None` : les essais,
+    /// le Mac.
+    shortcut: Option<Entity<ShortcutService>>,
     on_reader_opened: Option<ReaderHook>,
     /// Le dernier menu envoyé à l'icône.
     menu: Option<Vec<TrayItem>>,
@@ -204,6 +210,7 @@ impl AppShell {
             reader: None,
             dictation,
             controller: None,
+            shortcut: None,
             on_reader_opened: None,
             menu: None,
             quit_requested: false,
@@ -235,6 +242,24 @@ impl AppShell {
 
     pub fn dictation_controller(&self) -> Option<&Entity<DictationController>> {
         self.controller.as_ref()
+    }
+
+    /// Branche le raccourci global sur les demandes de dictée : la prise
+    /// directe et le portail de ce système (`run`), ou leurs doublures.
+    pub fn start_shortcut(
+        &mut self,
+        grabber: Option<Arc<dyn Grabber>>,
+        portal: Arc<dyn ShortcutPortal>,
+        cx: &mut Context<Self>,
+    ) {
+        let requests = self.dictation.clone();
+        let session = Arc::clone(&self.session);
+        self.shortcut =
+            Some(cx.new(|cx| ShortcutService::new(requests, session, grabber, portal, cx)));
+    }
+
+    pub fn shortcut(&self) -> Option<&Entity<ShortcutService>> {
+        self.shortcut.as_ref()
     }
 
     /// Appelé à chaque ouverture du lecteur (pas à son simple retour devant).

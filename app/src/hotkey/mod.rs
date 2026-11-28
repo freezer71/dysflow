@@ -3,10 +3,12 @@
 //! publique des essais ; les vrais moyens (`windows`, `x11`) ne compilent
 //! que sur leur système. Sous Wayland, le bureau garde le raccourci :
 //! `portal` (le trait `ShortcutPortal`, sa doublure `FakePortal`, et le
-//! vrai portail `Ashpd` sous Linux).
+//! vrai portail `Ashpd` sous Linux). `service` choisit le moyen, prend la
+//! combinaison des réglages et bascule la dictée à chaque appui.
 
 pub mod combo;
 pub mod portal;
+pub mod service;
 #[cfg(windows)]
 pub mod windows;
 #[cfg(target_os = "linux")]
@@ -44,11 +46,7 @@ impl GrabError {
     /// Le texte à montrer, qui dit quoi faire.
     pub fn message(&self) -> String {
         match self {
-            GrabError::Taken => dysflow::tr!(
-                "This shortcut is already used by another app: choose another one",
-                "Ce raccourci est déjà pris par une autre app : choisissez-en un autre"
-            )
-            .to_string(),
+            GrabError::Taken => taken_text().to_string(),
             GrabError::Failed(reason) => dysflow::tr!(
                 en = "The shortcut couldn't be set: {}",
                 fr = "Le raccourci n'a pas pu être pris : {}",
@@ -56,6 +54,14 @@ impl GrabError {
             ),
         }
     }
+}
+
+/// Le texte d'une combinaison déjà prise par une autre app.
+pub fn taken_text() -> &'static str {
+    dysflow::tr!(
+        "This shortcut is already used by another app: choose another one",
+        "Ce raccourci est déjà pris par une autre app : choisissez-en un autre"
+    )
 }
 
 /// `ERROR_HOTKEY_ALREADY_REGISTERED` de `WinError.h`.

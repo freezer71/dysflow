@@ -1,0 +1,482 @@
+//! Le service du raccourci de la dictée, en headless : la plateforme de
+//! test de GPUI, la prise factice (`FakeGrabber`), le portail factice
+//! (`FakePortal`), un vrai lecteur muet. Aucune touche du système n'est
+//! prise, aucun bus, aucune fenêtre.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dysflow::audio::Player;
+use dysflow::config::Config;
+use dysflow::i18n::{set_ui_lang, UiLang};
+use dysflow::reader::build::silent_reader;
+use dysflow::reader::handle::ReaderHandle;
+use dysflow::reader::settings::{SettingsPatch, SettingsView};
+use dysflow::reader::Reader;
+use dysflow::tts::silent::SilentEngine;
+use dysflow::tts::TtsEngine;
+use dysflow_app::dictation::{DictationRequest, DictationRequests};
+use dysflow_app::hotkey::portal::FakePortal;
+use dysflow_app::hotkey::service::{choose_means, Means, ShortcutService, ShortcutState};
+use dysflow_app::hotkey::{FakeGrabber, Grabber, Hotkey};
+use dysflow_app::session::Session;
+use gpui::{AppContext, Entity, Subscription, TestAppContext};
+
+fn combo(text: &str) -> Hotkey {
+    Hotkey::parse(text).unwrap()
+}
+
+fn ctrl_alt_d() -> Hotkey {
+    combo("Ctrl+Alt+D")
+}
+
+fn silent_session() -> Arc<Session> {
+    Arc::new(Session::new(ReaderHandle::spawn(silent_reader)))
+}
+
+struct Rig {
+    service: Entity<ShortcutService>,
+    requests: Entity<DictationRequests>,
+    session: Arc<Session>,
+    /// Les demandes reçues par l'abonné de `DictationRequests`.
+    got: Rc<RefCell<Vec<DictationRequest>>>,
+    _subscription: Subscription,
+}
+
+/// Le service sur `session`, avec `grabber` (la prise directe, `None` sous
+/// Wayland) et `portal`, puis l'attente de son lancement.
+fn rig(
+    cx: &mut TestAppContext,
+    session: Arc<Session>,
+    grabber: Option<&FakeGrabber>,
+    portal: &FakePortal,
+) -> Rig {
+    set_ui_lang(UiLang::Fr);
+    // Le lecteur répond depuis son propre fil : `allow_parking` accepte ce
+    // fil réel (comme `tests/dictation.rs`).
+    cx.executor().allow_parking();
+    let requests = cx.new(|_| DictationRequests::new());
+    let got = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&got);
+    let subscription = cx.update(|cx| {
+        cx.subscribe(&requests, move |_, r: &DictationRequest, _| {
+            seen.borrow_mut().push(*r)
+        })
+    });
+    let grabber = grabber.map(|g| Arc::new(g.clone()) as Arc<dyn Grabber>);
+    let portal = Arc::new(portal.clone());
+    let (given_requests, given_session) = (requests.clone(), Arc::clone(&session));
+    let service =
+        cx.new(|cx| ShortcutService::new(given_requests, given_session, grabber, portal, cx));
+    cx.run_until_parked();
+    Rig {
+        service,
+        requests,
+        session,
+        got,
+        _subscription: subscription,
+    }
+}
+
+impl Rig {
+    fn state(&self, cx: &mut TestAppContext) -> ShortcutState {
+        self.service.read_with(cx, |s, _| s.state().clone())
+    }
+
+    fn set_active(&self, on: bool, cx: &mut TestAppContext) {
+        self.requests.update(cx, |r, cx| r.set_active(on, cx));
+        cx.run_until_parked();
+    }
+
+    fn settings(&self) -> SettingsView {
+        self.session.settings().expect("le lecteur répond")
+    }
+
+    fn got(&self) -> Vec<DictationRequest> {
+        self.got.borrow().clone()
+    }
+}
+
+fn taken_text() -> &'static str {
+    "Ce raccourci est déjà pris par une autre app : choisissez-en un autre"
+}
+
+#[test]
+fn choose_means_prefers_the_portal_then_x11_then_the_command() {
+    // Windows : toujours la prise directe.
+    assert_eq!(choose_means(true, false, false), Means::Grab);
+    assert_eq!(choose_means(true, true, true), Means::Grab);
+    // Linux : le portail d'abord, même sous X11.
+    assert_eq!(choose_means(false, true, true), Means::Portal);
+    assert_eq!(choose_means(false, true, false), Means::Portal);
+    // Puis X11.
+    assert_eq!(choose_means(false, false, true), Means::Grab);
+    // Rien : la commande.
+    assert_eq!(choose_means(false, false, false), Means::Command);
+}
+
+#[gpui::test]
+fn the_default_combo_is_grabbed_without_asking(cx: &mut TestAppContext) {
+    let grabber = FakeGrabber::new();
+    let portal = FakePortal::absent();
+    let rig = rig(cx, silent_session(), Some(&grabber), &portal);
+    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Grab {
+            combo: ctrl_alt_d(),
+            error: None
+        }
+    );
+    assert_eq!(portal.chosen(), 0, "aucune fenêtre du bureau");
+}
+
+#[gpui::test]
+fn an_unreadable_combo_falls_back_to_ctrl_alt_d(cx: &mut TestAppContext) {
+    let session = silent_session();
+    let patch = SettingsPatch {
+        dictation_shortcut: Some("Ctrl+Pomme".into()),
+        ..Default::default()
+    };
+    session
+        .post(move |r| r.update_settings(&patch, Instant::now()).is_ok())
+        .wait();
+    let grabber = FakeGrabber::new();
+    let rig = rig(cx, session, Some(&grabber), &FakePortal::absent());
+    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Grab {
+            combo: ctrl_alt_d(),
+            error: None
+        }
+    );
+}
+
+#[gpui::test]
+fn a_press_toggles_the_dictation(cx: &mut TestAppContext) {
+    let grabber = FakeGrabber::new();
+    let rig = rig(cx, silent_session(), Some(&grabber), &FakePortal::absent());
+    assert!(rig.got().is_empty());
+    grabber.press(ctrl_alt_d());
+    cx.run_until_parked();
+    assert_eq!(rig.got(), vec![DictationRequest::Toggle]);
+    grabber.press(ctrl_alt_d());
+    cx.run_until_parked();
+    assert_eq!(
+        rig.got(),
+        vec![DictationRequest::Toggle, DictationRequest::Toggle]
+    );
+}
+
+#[gpui::test]
+fn escape_is_held_only_during_a_dictation(cx: &mut TestAppContext) {
+    let grabber = FakeGrabber::new();
+    let rig = rig(cx, silent_session(), Some(&grabber), &FakePortal::absent());
+    assert_eq!(grabber.active(), vec![ctrl_alt_d()], "pas d'Échap au repos");
+    // Un Échap au repos ne va nulle part.
+    grabber.press(Hotkey::escape());
+    cx.run_until_parked();
+    assert!(rig.got().is_empty());
+
+    rig.set_active(true, cx);
+    assert_eq!(grabber.active(), vec![ctrl_alt_d(), Hotkey::escape()]);
+    grabber.press(Hotkey::escape());
+    cx.run_until_parked();
+    assert_eq!(rig.got(), vec![DictationRequest::Cancel]);
+
+    rig.set_active(false, cx);
+    assert_eq!(
+        grabber.active(),
+        vec![ctrl_alt_d()],
+        "Échap revient aux autres apps"
+    );
+
+    // Une seconde dictée le reprend, une fin le rend encore.
+    rig.set_active(true, cx);
+    assert_eq!(grabber.active(), vec![ctrl_alt_d(), Hotkey::escape()]);
+    rig.set_active(false, cx);
+    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+}
+
+#[gpui::test]
+fn a_refused_escape_says_nothing(cx: &mut TestAppContext) {
+    let grabber = FakeGrabber::new();
+    grabber.take(Hotkey::escape());
+    let rig = rig(cx, silent_session(), Some(&grabber), &FakePortal::absent());
+    rig.set_active(true, cx);
+    // Les reprises d'Échap (Ruling 6) passent.
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Grab {
+            combo: ctrl_alt_d(),
+            error: None
+        }
+    );
+}
+
+#[gpui::test]
+fn a_taken_combo_keeps_the_old_one(cx: &mut TestAppContext) {
+    let grabber = FakeGrabber::new();
+    let rig = rig(cx, silent_session(), Some(&grabber), &FakePortal::absent());
+    let taken = combo("Ctrl+Shift+Space");
+    grabber.take(taken);
+    rig.service.update(cx, |s, cx| s.set_combo(taken, cx));
+    cx.run_until_parked();
+    assert_eq!(grabber.active(), vec![ctrl_alt_d()], "l'ancien reste pris");
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Grab {
+            combo: ctrl_alt_d(),
+            error: Some(taken_text())
+        }
+    );
+    assert_eq!(rig.settings().dictation_shortcut, "Ctrl+Alt+D");
+    // L'ancien marche toujours.
+    grabber.press(ctrl_alt_d());
+    cx.run_until_parked();
+    assert_eq!(rig.got(), vec![DictationRequest::Toggle]);
+
+    // Une combinaison libre remplace l'ancienne, qui est lâchée, et
+    // s'enregistre.
+    let free = combo("Ctrl+Alt+K");
+    rig.service.update(cx, |s, cx| s.set_combo(free, cx));
+    cx.run_until_parked();
+    assert_eq!(grabber.active(), vec![free]);
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Grab {
+            combo: free,
+            error: None
+        }
+    );
+    assert_eq!(rig.settings().dictation_shortcut, "Ctrl+Alt+K");
+}
+
+#[gpui::test]
+fn recording_suspends_then_resumes_the_grab(cx: &mut TestAppContext) {
+    let grabber = FakeGrabber::new();
+    let rig = rig(cx, silent_session(), Some(&grabber), &FakePortal::absent());
+
+    // L'enregistreur s'ouvre puis s'annule : la prise revient.
+    rig.service.update(cx, |s, cx| s.suspend(cx));
+    cx.run_until_parked();
+    assert!(grabber.active().is_empty(), "l'appui va au champ");
+    grabber.press(ctrl_alt_d());
+    cx.run_until_parked();
+    assert!(rig.got().is_empty());
+    rig.service.update(cx, |s, cx| s.resume(cx));
+    cx.run_until_parked();
+    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+
+    // Enregistrer la même combinaison : reprise, sans erreur.
+    rig.service.update(cx, |s, cx| s.suspend(cx));
+    rig.service
+        .update(cx, |s, cx| s.set_combo(ctrl_alt_d(), cx));
+    cx.run_until_parked();
+    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+
+    // Enregistrer une nouvelle combinaison : elle seule est prise.
+    let next = combo("Ctrl+Shift+K");
+    rig.service.update(cx, |s, cx| s.suspend(cx));
+    rig.service.update(cx, |s, cx| s.set_combo(next, cx));
+    cx.run_until_parked();
+    assert_eq!(grabber.active(), vec![next]);
+    assert_eq!(rig.settings().dictation_shortcut, "Ctrl+Shift+K");
+
+    // Une combinaison prise pendant l'enregistrement : l'ancienne revient.
+    let taken = combo("Ctrl+Alt+Space");
+    grabber.take(taken);
+    rig.service.update(cx, |s, cx| s.suspend(cx));
+    rig.service.update(cx, |s, cx| s.set_combo(taken, cx));
+    cx.run_until_parked();
+    assert_eq!(grabber.active(), vec![next]);
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Grab {
+            combo: next,
+            error: Some(taken_text())
+        }
+    );
+
+    // Hors de l'enregistreur, une reprise ne prend rien de plus.
+    rig.service.update(cx, |s, cx| s.resume(cx));
+    cx.run_until_parked();
+    assert_eq!(grabber.active(), vec![next]);
+}
+
+#[gpui::test]
+fn a_combo_still_taken_after_the_retries_is_reported(cx: &mut TestAppContext) {
+    let grabber = FakeGrabber::new();
+    let rig = rig(cx, silent_session(), Some(&grabber), &FakePortal::absent());
+    rig.service.update(cx, |s, cx| s.suspend(cx));
+    cx.run_until_parked();
+    // Une autre app prend la combinaison pendant l'enregistrement.
+    grabber.take(ctrl_alt_d());
+    rig.service.update(cx, |s, cx| s.resume(cx));
+    cx.run_until_parked();
+    // Les reprises (3, à 100 ms d'écart) attendent leur minuteur.
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Grab {
+            combo: ctrl_alt_d(),
+            error: None
+        }
+    );
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert!(grabber.active().is_empty());
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Grab {
+            combo: ctrl_alt_d(),
+            error: Some(taken_text())
+        }
+    );
+}
+
+/// Un dossier temporaire propre au test, retiré à la fin.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "dysflow-app-shortcut-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dossier temporaire");
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Un lecteur muet qui lit et écrit `config` (un lancement de l'app).
+fn launch_on(config: PathBuf) -> Arc<Session> {
+    Arc::new(Session::new(ReaderHandle::spawn(move || {
+        let read = if config.exists() {
+            Config::read_from(&config).expect("config.toml lisible")
+        } else {
+            Config::default()
+        };
+        let mut reader = Reader::new(
+            read,
+            Box::new(|_| Arc::new(SilentEngine) as Arc<dyn TtsEngine>),
+            Box::new(|_: &str| Player::silent()),
+            Instant::now(),
+        );
+        reader.set_persistent(true);
+        reader.set_config_path(Some(config));
+        reader
+    })))
+}
+
+#[gpui::test]
+fn the_portal_window_opens_once_in_the_config_life(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("portal-once");
+    let config = scratch.0.join("config.toml");
+    let portal = FakePortal::with_trigger(None);
+    // La fenêtre sera refusée.
+    portal.choose_gives(None);
+
+    // Premier lancement : la fenêtre s'ouvre, une fois.
+    let first = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!(portal.chosen(), 1);
+    assert_eq!(first.state(cx), ShortcutState::Portal { trigger: None });
+    assert!(first.settings().dictation_shortcut_offered);
+    drop(first);
+    cx.run_until_parked();
+
+    // Second lancement sur la même config : plus de fenêtre.
+    let second = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!(portal.chosen(), 1, "pas de fenêtre à chaque lancement");
+    assert_eq!(second.state(cx), ShortcutState::Portal { trigger: None });
+
+    // Le bouton de la ligne la rouvre ; un second clic pendant qu'elle est
+    // ouverte ne fait rien (Ruling 9).
+    portal.choose_gives(Some("Ctrl+Alt+D"));
+    second.service.update(cx, |s, cx| {
+        s.choose(cx);
+        s.choose(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(portal.chosen(), 2);
+    assert_eq!(
+        second.state(cx),
+        ShortcutState::Portal {
+            trigger: Some("Ctrl+Alt+D".into())
+        }
+    );
+}
+
+#[gpui::test]
+fn a_portal_press_toggles_the_dictation(cx: &mut TestAppContext) {
+    let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
+    let rig = rig(cx, silent_session(), None, &portal);
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Portal {
+            trigger: Some("Ctrl+Alt+D".into())
+        }
+    );
+    assert_eq!(portal.chosen(), 0, "déjà lié : aucune fenêtre");
+    portal.press();
+    cx.run_until_parked();
+    assert_eq!(rig.got(), vec![DictationRequest::Toggle]);
+}
+
+#[gpui::test]
+fn with_the_portal_on_x11_escape_still_uses_the_grab(cx: &mut TestAppContext) {
+    let grabber = FakeGrabber::new();
+    let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
+    let rig = rig(cx, silent_session(), Some(&grabber), &portal);
+    assert!(
+        matches!(rig.state(cx), ShortcutState::Portal { .. }),
+        "le portail d'abord"
+    );
+    assert!(
+        grabber.active().is_empty(),
+        "le bureau garde la combinaison"
+    );
+    rig.set_active(true, cx);
+    assert_eq!(grabber.active(), vec![Hotkey::escape()]);
+    grabber.press(Hotkey::escape());
+    cx.run_until_parked();
+    assert_eq!(rig.got(), vec![DictationRequest::Cancel]);
+    rig.set_active(false, cx);
+    assert!(grabber.active().is_empty());
+}
+
+#[gpui::test]
+fn a_failed_portal_falls_back_to_the_command(cx: &mut TestAppContext) {
+    let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
+    let rig = rig(cx, silent_session(), None, &portal);
+    assert!(matches!(rig.state(cx), ShortcutState::Portal { .. }));
+    portal.fail("le portail est parti");
+    cx.run_until_parked();
+    assert_eq!(rig.state(cx), ShortcutState::Command);
+    // Plus rien ne vient du portail parti.
+    portal.press();
+    cx.run_until_parked();
+    assert!(rig.got().is_empty());
+}
+
+#[gpui::test]
+fn without_portal_nor_grab_the_command_remains(cx: &mut TestAppContext) {
+    let portal = FakePortal::absent();
+    let rig = rig(cx, silent_session(), None, &portal);
+    assert_eq!(rig.state(cx), ShortcutState::Command);
+    rig.set_active(true, cx);
+    assert_eq!(rig.state(cx), ShortcutState::Command);
+}

@@ -406,6 +406,15 @@ pub fn run(launch: Launch) {
                         cx,
                     );
                 }
+                // Le raccourci global (le portail du bureau, la prise
+                // directe de Windows et de X11) : ici seulement, les essais
+                // passent des doublures ; le Mac ne change pas.
+                #[cfg(any(target_os = "linux", windows))]
+                shell.start_shortcut(
+                    hotkey::service::system_grabber(),
+                    hotkey::service::system_portal(),
+                    cx,
+                );
                 match launch.mode {
                     Mode::Window => {
                         // Ici, l'échec de la fenêtre est une erreur rendue :

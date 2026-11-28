@@ -1394,6 +1394,12 @@ fn preview_patch(values: &mut SettingsView, patch: &SettingsPatch) {
     if let Some(on) = patch.dictation_stats {
         values.dictation_stats = on;
     }
+    if let Some(combo) = &patch.dictation_shortcut {
+        values.dictation_shortcut = combo.clone();
+    }
+    if let Some(offered) = patch.dictation_shortcut_offered {
+        values.dictation_shortcut_offered = offered;
+    }
     if let Some((language, voice)) = &patch.voice_for_language {
         values
             .voices_by_language
@@ -1419,6 +1425,23 @@ pub const TITLEBAR_INSET: f32 = 44.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Le raccourci de la dictée se montre avant la réponse du lecteur,
+    /// comme les autres réglages (Ruling 3).
+    #[test]
+    fn the_preview_shows_the_dictation_shortcut() {
+        let mut values = SettingsView::default();
+        preview_patch(
+            &mut values,
+            &SettingsPatch {
+                dictation_shortcut: Some("Ctrl+Shift+K".into()),
+                dictation_shortcut_offered: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(values.dictation_shortcut, "Ctrl+Shift+K");
+        assert!(values.dictation_shortcut_offered);
+    }
 
     /// La Dictée est montrée sur chaque système, même là où l'app ne dicte
     /// pas encore.

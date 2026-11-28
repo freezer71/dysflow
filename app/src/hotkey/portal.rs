@@ -221,6 +221,25 @@ async fn fake_session(
     }
 }
 
+/// Aucun portail (Windows) : `available` rend faux, `run` rend la main
+/// tout de suite.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct NoPortal;
+
+impl ShortcutPortal for NoPortal {
+    fn available(&self) -> BoxFuture<bool> {
+        Box::pin(async { false })
+    }
+
+    fn run(
+        &self,
+        _events: async_channel::Sender<PortalEvent>,
+        _commands: async_channel::Receiver<PortalCommand>,
+    ) -> BoxFuture<()> {
+        Box::pin(async {})
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::Ashpd;
 
