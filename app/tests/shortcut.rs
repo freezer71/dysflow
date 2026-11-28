@@ -427,6 +427,7 @@ fn the_portal_window_opens_once_in_the_config_life(cx: &mut TestAppContext) {
     // Second lancement sur la même config : plus de fenêtre.
     let second = rig(cx, launch_on(config.clone()), None, &portal);
     assert_eq!(portal.chosen(), 1, "pas de fenêtre à chaque lancement");
+    assert_eq!(portal.binds(), 1, "rien d'accepté : rien à relier");
     assert_eq!(second.state(cx), ShortcutState::Portal { trigger: None });
 
     // Le bouton de la ligne la rouvre ; un second clic pendant qu'elle est
@@ -446,6 +447,75 @@ fn the_portal_window_opens_once_in_the_config_life(cx: &mut TestAppContext) {
     );
 }
 
+/// KDE ≥ 6.7.4 n'active que les raccourcis liés dans la session en cours :
+/// au second lancement, le raccourci accepté la première fois est relié
+/// sans nouvelle fenêtre, et ses appuis basculent la dictée.
+#[gpui::test]
+fn a_second_launch_binds_again_without_a_window(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("portal-rebind");
+    let config = scratch.0.join("config.toml");
+    let portal = FakePortal::with_trigger(None);
+
+    // Premier lancement : la fenêtre, acceptée.
+    let first = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!((portal.chosen(), portal.binds()), (1, 1));
+    assert_eq!(
+        first.state(cx),
+        ShortcutState::Portal {
+            trigger: Some("Ctrl+Alt+D".into())
+        }
+    );
+    assert!(first.settings().dictation_shortcut_bound);
+    drop(first);
+    cx.run_until_parked();
+
+    // Second lancement : un lien silencieux, aucune fenêtre de plus.
+    let second = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!(portal.binds(), 2, "un bind dans la nouvelle session");
+    assert_eq!(portal.chosen(), 1, "pas de nouvelle fenêtre");
+    assert_eq!(
+        second.state(cx),
+        ShortcutState::Portal {
+            trigger: Some("Ctrl+Alt+D".into())
+        }
+    );
+    portal.press();
+    cx.run_until_parked();
+    assert_eq!(second.got(), vec![DictationRequest::Toggle]);
+    portal.press();
+    cx.run_until_parked();
+    assert_eq!(
+        second.got(),
+        vec![DictationRequest::Toggle, DictationRequest::Toggle]
+    );
+}
+
+/// Hyprland ne liste que les raccourcis de la session : c'est la
+/// configuration (`dictation_shortcut_bound`) qui dit de relier.
+#[gpui::test]
+fn a_desktop_that_forgets_its_list_is_bound_again_from_the_config(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("portal-session-only");
+    let config = scratch.0.join("config.toml");
+    let portal = FakePortal::with_trigger(None).lists_session_only();
+
+    let first = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!((portal.chosen(), portal.binds()), (1, 1));
+    drop(first);
+    cx.run_until_parked();
+
+    let second = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!((portal.chosen(), portal.binds()), (1, 2));
+    assert_eq!(
+        second.state(cx),
+        ShortcutState::Portal {
+            trigger: Some("Ctrl+Alt+D".into())
+        }
+    );
+    portal.press();
+    cx.run_until_parked();
+    assert_eq!(second.got(), vec![DictationRequest::Toggle]);
+}
+
 #[gpui::test]
 fn a_portal_press_toggles_the_dictation(cx: &mut TestAppContext) {
     let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
@@ -457,6 +527,7 @@ fn a_portal_press_toggles_the_dictation(cx: &mut TestAppContext) {
         }
     );
     assert_eq!(portal.chosen(), 0, "déjà lié : aucune fenêtre");
+    assert_eq!(portal.binds(), 1, "mais relié dans cette session");
     portal.press();
     cx.run_until_parked();
     assert_eq!(rig.got(), vec![DictationRequest::Toggle]);

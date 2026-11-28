@@ -127,8 +127,12 @@ pub struct ShortcutService {
     state: ShortcutState,
     /// La combinaison des réglages (ou celle par défaut).
     combo: Hotkey,
-    /// La fenêtre du portail a déjà été proposée une fois.
+    /// La fenêtre du portail a déjà été proposée une fois (la première
+    /// proposition, jamais refaite d'elle-même).
     offered: bool,
+    /// Le portail a déjà accepté le raccourci une fois : chaque session le
+    /// relie sans fenêtre (`PortalCommand::Rebind`).
+    bound: bool,
     /// La prise de `combo`.
     held: Option<Box<dyn Grab>>,
     /// L'enregistreur est ouvert : `combo` est lâchée.
@@ -195,6 +199,7 @@ impl ShortcutService {
             state: ShortcutState::Starting,
             combo: default_combo(),
             offered: false,
+            bound: false,
             held: None,
             suspended: false,
             escape: None,
@@ -245,17 +250,20 @@ impl ShortcutService {
     }
 
     fn started(&mut self, settings: Option<SettingsView>, available: bool, cx: &mut Context<Self>) {
-        let (combo, offered) = match settings {
+        let (combo, offered, bound) = match settings {
             Some(s) => (
                 Hotkey::parse(&s.dictation_shortcut).unwrap_or_else(|_| default_combo()),
                 s.dictation_shortcut_offered,
+                s.dictation_shortcut_bound,
             ),
             // Le lecteur n'a pas répondu : aucune fenêtre du bureau sans
-            // savoir si elle a déjà été proposée.
-            None => (default_combo(), true),
+            // savoir si elle a déjà été proposée ; le lien suivra alors ce
+            // que le bureau liste.
+            None => (default_combo(), true, false),
         };
         self.combo = combo;
         self.offered = offered;
+        self.bound = bound;
         let means = match choose_means(cfg!(windows), available, self.grabber.is_some()) {
             Means::Grab if self.grabber.is_none() => Means::Command,
             means => means,
@@ -293,9 +301,17 @@ impl ShortcutService {
     fn portal_event(&mut self, event: PortalEvent, cx: &mut Context<Self>) {
         match event {
             PortalEvent::Ready { trigger } => {
-                // Rien de lié, et jamais proposé : la fenêtre du bureau, une
-                // fois dans la vie de la config.
-                if trigger.is_none() && !self.offered {
+                if trigger.is_some() || self.bound {
+                    // Déjà accepté une fois (listé par le bureau, ou dit
+                    // par la config quand le bureau ne liste que la
+                    // session) : relié sans fenêtre, sinon KDE ≥ 6.7.4 le
+                    // garde inactif dans cette session.
+                    self.send(PortalCommand::Rebind {
+                        preferred: self.combo,
+                    });
+                } else if !self.offered {
+                    // Rien de lié, et jamais proposé : la fenêtre du
+                    // bureau, une fois dans la vie de la config.
                     self.offered = true;
                     self.send_choose();
                     self.save(
@@ -306,10 +322,12 @@ impl ShortcutService {
                         cx,
                     );
                 }
+                self.note_bound(&trigger, cx);
                 self.state = ShortcutState::Portal { trigger };
             }
             PortalEvent::Bound { trigger } => {
                 self.choosing = false;
+                self.note_bound(&trigger, cx);
                 self.state = ShortcutState::Portal { trigger };
             }
             PortalEvent::Pressed => self.request(DictationRequest::Toggle, cx),
@@ -331,18 +349,39 @@ impl ShortcutService {
     }
 
     fn send_choose(&mut self) {
+        self.send(PortalCommand::Choose {
+            preferred: self.combo,
+        });
+    }
+
+    /// Une demande au portail, une à la fois (Ruling 9) : un lien
+    /// silencieux peut, lui aussi, ouvrir une fenêtre (KDE < 6.4).
+    fn send(&mut self, command: PortalCommand) {
         if self.choosing {
             return;
         }
         if let Some(commands) = &self.commands {
-            let preferred = self.combo;
-            if commands
-                .try_send(PortalCommand::Choose { preferred })
-                .is_ok()
-            {
+            if commands.try_send(command).is_ok() {
                 self.choosing = true;
             }
         }
+    }
+
+    /// Un raccourci lié par le bureau, vu pour la première fois :
+    /// `dictation_shortcut_bound` enregistré, pour le relier à chaque
+    /// lancement.
+    fn note_bound(&mut self, trigger: &Option<String>, cx: &mut Context<Self>) {
+        if trigger.is_none() || self.bound {
+            return;
+        }
+        self.bound = true;
+        self.save(
+            SettingsPatch {
+                dictation_shortcut_bound: Some(true),
+                ..Default::default()
+            },
+            cx,
+        );
     }
 
     /// Enregistre `patch` sans attendre ; un refus d'écrire va sur la
