@@ -1468,9 +1468,24 @@ impl SettingsPage {
             .child(filters)
             .child(self.sheet_list(&focus, rows, tr!("No model matches these filters.", "Aucun modèle ne correspond à ces filtres."), true, p, cx))
             .child(Self::status_line(self.table_error().map(|e| (e.to_string(), true)), p))
-            // La dictée de l'app GPUI n'existe pas encore : rien à utiliser.
-            .child(Self::sheet_footer(p, chosen, false, Some(super::not_yet_available()), cx))
+            // Rien à choisir : sans le moteur, la dictée n'existe pas encore ;
+            // avec lui, Parakeet est le seul modèle, utilisé dès qu'il est là.
+            .child(Self::sheet_footer(p, chosen, false, Some(self.dictation_use_why()), cx))
             .into_any_element()
+    }
+}
+
+impl SettingsPage {
+    /// Pourquoi « Utiliser » reste grisé dans la bibliothèque de la dictée.
+    fn dictation_use_why(&self) -> &'static str {
+        if self.dictation_live() {
+            tr!(
+                "The only dictation model here: it is used as soon as it is installed.",
+                "Le seul modèle de dictée ici : il est utilisé dès qu'il est installé."
+            )
+        } else {
+            super::not_yet_available()
+        }
     }
 }
 
@@ -1483,6 +1498,7 @@ pub fn developer(m: &VoiceModel) -> String {
         models::Maker::Logo("mistral") => "Mistral".into(),
         models::Maker::Logo("qwen") => "Qwen".into(),
         models::Maker::Logo("cohere") => "Cohere".into(),
+        models::Maker::Initial(i) if i == "E" && m.system => "espeak-ng".into(),
         models::Maker::Initial(i) if i == "F" => "Fermion Research".into(),
         models::Maker::Initial(i) if i == "K" => "hexgrad".into(),
         _ => m.name.split_whitespace().next().unwrap_or("").to_string(),

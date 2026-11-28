@@ -74,8 +74,14 @@ pub enum Maker {
 
 /// L'éditeur d'après le début de l'identifiant (`ModelTable.maker`).
 pub fn maker(row: &VoiceModel) -> Maker {
+    // Les lignes du système : celles du Mac (la voix et la dictée de macOS)
+    // portent le logo d'Apple ; ailleurs, la voix du système est espeak-ng.
     if row.system {
-        return Maker::Logo("apple");
+        return if row.licenses.contains("espeak-ng") {
+            Maker::Initial("E".into())
+        } else {
+            Maker::Logo("apple")
+        };
     }
     const PREFIXES: [(&str, &str); 8] = [
         ("parakeet", "nvidia"),
@@ -802,6 +808,20 @@ impl SettingsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_mac_system_rows_carry_the_apple_logo() {
+        let mut mac = row("system", "speech", true, true);
+        mac.licenses = "Apple".into();
+        assert_eq!(maker(&mac), Maker::Logo("apple"));
+        let dictation = row(SYSTEM_DICTATION, "dictation", true, true);
+        assert_eq!(maker(&dictation), Maker::Logo("apple"));
+        // Linux et Windows : la voix du système est espeak-ng.
+        let mut other = row("system", "speech", true, true);
+        other.licenses = "GPL-3.0 (espeak-ng)".into();
+        assert_eq!(maker(&other), Maker::Initial("E".into()));
+        assert_eq!(crate::settings::sheets::developer(&other), "espeak-ng");
+    }
 
     #[test]
     fn sizes_are_written_like_the_mac() {
