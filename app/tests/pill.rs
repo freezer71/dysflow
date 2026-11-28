@@ -74,7 +74,11 @@ fn the_empty_pill_invites_to_speak(cx: &mut TestAppContext) {
     assert_eq!(line.text, "Parlez, le texte s'écrit ici.");
     assert!(line.centered, "l'invitation est centrée");
     let p = cx.update(|_, cx| theme::colors(cx).clone());
-    assert_eq!(line.color_at(0), p.chrome().opacity(0.7));
+    assert_eq!(
+        line.color_at(0),
+        p.chrome().opacity(0.8),
+        "0,8 sur la page claire (WCAG AA)"
+    );
 }
 
 #[gpui::test]
@@ -160,6 +164,11 @@ fn the_cross_emits_close_and_is_named_for_screen_readers(cx: &mut TestAppContext
     }
     set(&view, cx, Phase::Listening, Transcript::default());
     let close = cx.debug_bounds("pill-close").expect("la croix");
+    assert_eq!(
+        (f32::from(close.size.width), f32::from(close.size.height)),
+        (24.0, 24.0),
+        "la zone de clic de la croix fait 24 × 24 (WCAG 2.5.8)"
+    );
     cx.simulate_click(close.center(), Modifiers::none());
     cx.run_until_parked();
     assert_eq!(*events.borrow(), [PillEvent::Close]);

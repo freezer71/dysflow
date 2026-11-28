@@ -20,6 +20,7 @@ use gpui::{
     div, prelude::*, px, size, App, Context, EventEmitter, Font, HighlightStyle, Hsla,
     IndentAdjustment, LineFragment, Pixels, SharedString, Size, StyledText, Task, Window,
 };
+use gpui_component::button::{ButtonCustomVariant, ButtonVariants};
 use gpui_component::{ActiveTheme, Icon, Sizable};
 use gpui_kit_assets::IconName;
 
@@ -73,6 +74,10 @@ const SIDE: f32 = (CARD_W - 2.0 * PADDING - SPAN) / 2.0 - 6.0;
 
 /// 60 images par seconde au plus.
 const FRAME: Duration = Duration::from_micros(16_667);
+/// La marge d'une image mesurée un peu courte.
+const FRAME_SLACK: Duration = Duration::from_millis(2);
+/// La zone de clic de la croix (WCAG 2.5.8), autour de son dessin de 16.
+const CLOSE_TARGET: f32 = 24.0;
 /// Le compteur du chargement se relit tous les dixièmes de seconde.
 const LOADING_TICK: Duration = Duration::from_millis(100);
 
@@ -353,6 +358,26 @@ fn end_of_words(count: usize, text: &str) -> usize {
     text.chars().count()
 }
 
+/// L'attente avant l'image suivante : aucune si la dernière date d'une
+/// image (à `FRAME_SLACK` près : un écran à 60 Hz mesure parfois un peu
+/// moins de 16,67 ms, et attendre le ferait tomber à l'image d'après, vers
+/// 30 i/s) ; le reste de l'intervalle quand les images viennent plus vite
+/// (écran à 120 Hz).
+fn frame_wait(since: Option<Duration>) -> Option<Duration> {
+    let since = since?;
+    (since + FRAME_SLACK < FRAME).then(|| FRAME - since)
+}
+
+/// L'invitation : `chrome` à 0,7 comme le Mac, 0,8 sur la page claire, où
+/// 0,7 resterait sous 4,5:1 (WCAG AA ; Ruling 12).
+fn placeholder_alpha(p: &Palette) -> f32 {
+    if p.name == crate::theme::LIGHT.name {
+        0.8
+    } else {
+        0.7
+    }
+}
+
 /// L'octet de la lettre `chars` de `text`.
 fn byte_of(text: &str, chars: usize) -> usize {
     text.char_indices()
@@ -566,10 +591,10 @@ impl PillView {
     /// Une image de plus, à 60 i/s au plus : tout de suite si la dernière
     /// date d'au moins une image, sinon après le reste de l'intervalle.
     fn next_frame(&mut self, since: Option<Duration>, window: &mut Window, cx: &mut Context<Self>) {
-        match since {
-            Some(since) if since < FRAME => {
+        match frame_wait(since) {
+            Some(wait) => {
                 if self.tick.is_none() {
-                    let timer = cx.background_executor().timer(FRAME - since);
+                    let timer = cx.background_executor().timer(wait);
                     self.tick = Some(cx.spawn(async move |this, cx| {
                         timer.await;
                         let _ = this.update(cx, |view, cx| {
@@ -579,7 +604,7 @@ impl PillView {
                     }));
                 }
             }
-            _ => window.request_animation_frame(),
+            None => window.request_animation_frame(),
         }
     }
 
@@ -645,7 +670,10 @@ impl PillView {
             );
             self.line = PillLine {
                 text: placeholder.to_string(),
-                runs: vec![(0..placeholder.len(), p.chrome().opacity(0.7))],
+                runs: vec![(
+                    0..placeholder.len(),
+                    p.chrome().opacity(placeholder_alpha(p)),
+                )],
                 centered: true,
             };
             return false;
@@ -801,21 +829,47 @@ impl PillView {
                     .text_color(p.chrome().opacity(0.8))
                     .child(text)
             });
-        let close = div().debug_selector(|| "pill-close".to_string()).child(
-            kit::bar_button("pill-close", false, cx)
-                .size(px(ROW))
-                .min_w(px(ROW))
-                .h(px(ROW))
-                .px_0()
-                .rounded(px(4.0))
-                .accessibility_label(Self::close_label())
-                .child(
-                    Icon::new(IconName::X)
-                        .with_size(px(10.0))
-                        .text_color(p.chrome()),
-                )
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(PillEvent::Close))),
-        );
+        // La cible fait 24 × 24, le dessin (et son fond de survol) 16 × 16 au
+        // centre ; les marges négatives gardent le dessin à sa place.
+        let colors = kit::bar_colors(p);
+        let inset = (CLOSE_TARGET - ROW) / 2.0;
+        let close = div()
+            .group("pill-close")
+            .flex_none()
+            .mx(px(-inset))
+            .debug_selector(|| "pill-close".to_string())
+            .child(
+                kit::bar_button("pill-close", false, cx)
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(gpui::transparent_black())
+                            .foreground(colors.foreground)
+                            .hover(gpui::transparent_black())
+                            .active(gpui::transparent_black()),
+                    )
+                    .size(px(CLOSE_TARGET))
+                    .min_w(px(CLOSE_TARGET))
+                    .h(px(CLOSE_TARGET))
+                    .px_0()
+                    .accessibility_label(Self::close_label())
+                    .child(
+                        div()
+                            .id("pill-close-glyph")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(ROW))
+                            .rounded(px(4.0))
+                            .group_hover("pill-close", |s| s.bg(colors.hover))
+                            .group_active("pill-close", |s| s.bg(colors.pressed))
+                            .child(
+                                Icon::new(IconName::X)
+                                    .with_size(px(10.0))
+                                    .text_color(p.chrome()),
+                            ),
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PillEvent::Close))),
+            );
         div()
             .absolute()
             .right_0()
@@ -1002,6 +1056,34 @@ mod tests {
         dysflow::i18n::with_ui_lang(dysflow::i18n::UiLang::En, || {
             assert_eq!(duration_text(Duration::from_millis(1400)), "1.4 s");
         });
+    }
+
+    #[test]
+    fn frames_are_capped_at_60_per_second_without_halving_a_60_hz_screen() {
+        let ms = |v: f64| Some(Duration::from_secs_f64(v / 1000.0));
+        assert_eq!(frame_wait(None), None, "la première image, tout de suite");
+        assert_eq!(frame_wait(ms(16.5)), None, "60 Hz mesuré un peu court");
+        assert_eq!(frame_wait(ms(16.7)), None);
+        let wait = frame_wait(ms(8.3)).expect("120 Hz : on attend");
+        assert!(
+            (wait.as_secs_f64() * 1000.0 - 8.367).abs() < 0.01,
+            "{wait:?}"
+        );
+    }
+
+    #[test]
+    fn the_invitation_reads_at_aa_contrast() {
+        use crate::theme::{contrast, Tint, CONTRAST, DARK, LIGHT};
+        for p in [&LIGHT, &DARK, &CONTRAST] {
+            let ink = Tint {
+                color: p.chrome,
+                alpha: placeholder_alpha(p),
+            }
+            .over(p.background);
+            let ratio = contrast(ink, p.background);
+            assert!(ratio >= 4.5, "{} : {ratio:.2}:1", p.name);
+        }
+        assert_eq!(placeholder_alpha(&DARK), 0.7, "0,7 du Mac gardé en sombre");
     }
 
     #[test]
