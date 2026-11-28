@@ -1,9 +1,12 @@
 //! Le raccourci global de la dictée : la combinaison de touches et ce qui
 //! la prend auprès du système (`Grabber`). `FakeGrabber` est la doublure
 //! publique des essais ; les vrais moyens (`windows`, `x11`) ne compilent
-//! que sur leur système.
+//! que sur leur système. Sous Wayland, le bureau garde le raccourci :
+//! `portal` (le trait `ShortcutPortal`, sa doublure `FakePortal`, et le
+//! vrai portail `Ashpd` sous Linux).
 
 pub mod combo;
+pub mod portal;
 #[cfg(windows)]
 pub mod windows;
 #[cfg(target_os = "linux")]

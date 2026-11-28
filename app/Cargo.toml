@@ -36,6 +36,10 @@ resvg = { version = "=0.46.0", default-features = false }
 # Les commandes envoyées aux fils des hôtes de l'icône (`tray::sni`), puis le
 # canal des fils vers GPUI. Déjà dans Cargo.lock par gpui.
 async-channel = "=2.5.0"
+# Les futures des portails (`hotkey::portal` : `Boxed`, la fusion des flux du
+# portail des raccourcis ; `desktop` : celle du portail des réglages), et
+# `block_on` des essais. Déjà dans Cargo.lock par gpui (smol, async-io).
+futures-lite = "=2.6.1"
 
 # « Augmenter le contraste » et « Réduire les animations » (`desktop`) :
 # NSWorkspace. Déjà dans Cargo.lock par gpui.
@@ -68,9 +72,9 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_W
 # Le portail des réglages (`desktop`) : contraste, animations, police du
 # bureau, par D-Bus. Déjà dans Cargo.lock par gpui.
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings"] }
-# La fusion des flux de changements du portail. Déjà dans Cargo.lock par gpui.
-futures-lite = "=2.6.1"
+# Le raccourci de la dictée par le portail GlobalShortcuts (`hotkey::portal`) :
+# la feature `global_shortcuts`.
+ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings", "global_shortcuts"] }
 # L'icône de la zone de notification (`tray::sni`) : StatusNotifierItem et
 # `com.canonical.dbusmenu`. Déjà dans Cargo.lock par ashpd.
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io"] }

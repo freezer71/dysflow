@@ -1,0 +1,620 @@
+//! Le raccourci par le portail `GlobalShortcuts` du bureau (KDE, GNOME ≥ 48,
+//! Hyprland) : sous Wayland, c'est le bureau qui garde la combinaison. Le
+//! service demande `available`, puis lance `run` sur l'exécuteur
+//! d'arrière-plan ; `run` parle par deux canaux et rend la main quand le
+//! portail s'en va (après un seul `Failed`) ou quand le service est parti.
+//! `FakePortal` est la doublure publique des essais (tous systèmes) ;
+//! `Ashpd`, le vrai portail, ne compile que sous Linux.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use super::Hotkey;
+
+/// L'identifiant du raccourci de la dictée auprès du portail.
+pub const SHORTCUT_ID: &str = "dicter";
+/// L'identifiant de l'app, enregistré auprès du portail hors Flatpak.
+pub const APP_ID: &str = "org.koumalabs.Dysflow";
+
+/// Une future en boîte, envoyable entre fils : celle de `futures_lite`
+/// (`Pin<Box<dyn Future<Output = T> + Send + 'static>>`, la même que
+/// `futures::future::BoxFuture<'static, T>`), déjà dans les dépendances.
+pub type BoxFuture<T> = futures_lite::future::Boxed<T>;
+
+/// Ce que le portail dit au service.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PortalEvent {
+    /// La session est prête ; `trigger` est le `trigger_description` du
+    /// bureau (« Ctrl+Alt+D »), `None` si rien n'est lié.
+    Ready { trigger: Option<String> },
+    /// Le raccourci a changé (fenêtre du bureau, réglages du bureau) ; une
+    /// fenêtre refusée rend l'ancien.
+    Bound { trigger: Option<String> },
+    /// Un appui sur le raccourci.
+    Pressed,
+    /// Le portail ne sert plus ; `run` rend la main juste après.
+    Failed(String),
+}
+
+/// Ce que le service demande au portail.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PortalCommand {
+    /// Ouvrir la fenêtre du bureau qui lie (ou change) le raccourci, avec
+    /// `preferred` comme proposition.
+    Choose { preferred: Hotkey },
+}
+
+/// Le portail des raccourcis du bureau.
+pub trait ShortcutPortal: Send + Sync {
+    /// Le bureau offre-t-il le portail ? Faux sans l'interface (GNOME < 48,
+    /// Sway…) ou sans bus.
+    fn available(&self) -> BoxFuture<bool>;
+
+    /// La session : `Ready` d'abord, puis les appuis et les changements sur
+    /// `events`, les demandes du service sur `commands`. Rend la main quand
+    /// le portail s'en va (après un seul `Failed`, sans reprise), ou quand
+    /// le récepteur d'`events` est parti. `events` vient
+    /// d'`async_channel::unbounded`.
+    fn run(
+        &self,
+        events: async_channel::Sender<PortalEvent>,
+        commands: async_channel::Receiver<PortalCommand>,
+    ) -> BoxFuture<()>;
+}
+
+/// Le déclencheur du raccourci de la dictée parmi les raccourcis
+/// `(id, trigger_description)` du bureau ; un texte vide veut dire rien
+/// de lié.
+pub fn trigger_of<'a>(shortcuts: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<String> {
+    shortcuts
+        .into_iter()
+        .find(|(id, _)| *id == SHORTCUT_ID)
+        .map(|(_, trigger)| trigger)
+        .filter(|trigger| !trigger.is_empty())
+        .map(str::to_owned)
+}
+
+/// Le texte du `Failed` quand le portail quitte le bus.
+pub fn gone_message() -> String {
+    dysflow::tr!(
+        "The desktop no longer keeps the shortcut",
+        "Le bureau ne garde plus le raccourci"
+    )
+    .to_string()
+}
+
+#[derive(Default)]
+struct FakeState {
+    absent: bool,
+    trigger: Option<String>,
+    /// Ce que rendra la fenêtre : `None` = pas dit (le bureau prend la
+    /// combinaison proposée), `Some(None)` = refusée.
+    gives: Option<Option<String>>,
+    chosen: usize,
+    /// Le canal de la session en cours, et de quoi l'arrêter.
+    live: Option<(
+        async_channel::Sender<PortalEvent>,
+        async_channel::Sender<()>,
+    )>,
+}
+
+/// La doublure des essais : aucun bus, aucun bureau. Ses clones partagent
+/// le même état (l'un pour le service, l'autre pour l'essai).
+#[derive(Clone, Default)]
+pub struct FakePortal {
+    state: Arc<Mutex<FakeState>>,
+}
+
+fn lock(state: &Mutex<FakeState>) -> MutexGuard<'_, FakeState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl FakePortal {
+    /// Un bureau sans le portail : `available` rend faux.
+    pub fn absent() -> Self {
+        let portal = Self::default();
+        lock(&portal.state).absent = true;
+        portal
+    }
+
+    /// Un bureau avec le portail, où `trigger` est déjà lié (ou rien).
+    pub fn with_trigger(trigger: Option<&str>) -> Self {
+        let portal = Self::default();
+        lock(&portal.state).trigger = trigger.map(str::to_owned);
+        portal
+    }
+
+    /// Ce que rendront les prochaines fenêtres du bureau : `None` = refusée
+    /// (l'ancien raccourci reste). Sans cet appel, le bureau prend la
+    /// combinaison proposée.
+    pub fn choose_gives(&self, trigger: Option<&str>) {
+        lock(&self.state).gives = Some(trigger.map(str::to_owned));
+    }
+
+    /// Un appui sur le raccourci : il part vers la session en cours, sinon
+    /// nulle part. Un récepteur parti est ignoré ; un canal plein (borné,
+    /// contre le contrat de `run`) fait paniquer l'essai.
+    pub fn press(&self) {
+        let state = lock(&self.state);
+        if let Some((events, _)) = &state.live {
+            if let Err(async_channel::TrySendError::Full(_)) = events.try_send(PortalEvent::Pressed)
+            {
+                drop(state);
+                panic!("la doublure a perdu un appui : canal plein");
+            }
+        }
+    }
+
+    /// Le portail quitte le bus : `Failed(reason)`, puis la session en
+    /// cours rend la main.
+    pub fn fail(&self, reason: &str) {
+        let state = lock(&self.state);
+        if let Some((events, stop)) = &state.live {
+            let _ = events.try_send(PortalEvent::Failed(reason.to_owned()));
+            let _ = stop.try_send(());
+        }
+    }
+
+    /// Les fenêtres du bureau ouvertes (une par `Choose`).
+    pub fn chosen(&self) -> usize {
+        lock(&self.state).chosen
+    }
+}
+
+impl ShortcutPortal for FakePortal {
+    fn available(&self) -> BoxFuture<bool> {
+        let available = !lock(&self.state).absent;
+        Box::pin(async move { available })
+    }
+
+    fn run(
+        &self,
+        events: async_channel::Sender<PortalEvent>,
+        commands: async_channel::Receiver<PortalCommand>,
+    ) -> BoxFuture<()> {
+        let state = self.state.clone();
+        Box::pin(async move {
+            let (stop, stopped) = async_channel::bounded(1);
+            let trigger = {
+                let mut s = lock(&state);
+                s.live = Some((events.clone(), stop));
+                s.trigger.clone()
+            };
+            fake_session(&state, &events, &commands, &stopped, trigger).await;
+            lock(&state).live = None;
+        })
+    }
+}
+
+async fn fake_session(
+    state: &Mutex<FakeState>,
+    events: &async_channel::Sender<PortalEvent>,
+    commands: &async_channel::Receiver<PortalCommand>,
+    stopped: &async_channel::Receiver<()>,
+    trigger: Option<String>,
+) {
+    if events.send(PortalEvent::Ready { trigger }).await.is_err() {
+        return;
+    }
+    loop {
+        let command = futures_lite::future::or(async { commands.recv().await.ok() }, async {
+            let _ = stopped.recv().await;
+            None
+        })
+        .await;
+        // Commandes closes ou `fail` : la session finit.
+        let Some(PortalCommand::Choose { preferred }) = command else {
+            return;
+        };
+        let trigger = {
+            let mut s = lock(state);
+            s.chosen += 1;
+            match s.gives.clone() {
+                None => s.trigger = Some(preferred.to_string()),
+                Some(Some(given)) => s.trigger = Some(given),
+                Some(None) => {}
+            }
+            s.trigger.clone()
+        };
+        if events.send(PortalEvent::Bound { trigger }).await.is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::Ashpd;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use ashpd::desktop::global_shortcuts::{
+        BindShortcutsOptions, ConfigureShortcutsOptions, GlobalShortcuts, ListShortcutsOptions,
+        NewShortcut, Shortcut,
+    };
+    use ashpd::desktop::{CreateSessionOptions, ResponseError, Session};
+    use ashpd::{AppID, Error};
+    use futures_lite::stream::{self, StreamExt};
+
+    use super::{
+        gone_message, trigger_of, BoxFuture, Hotkey, PortalCommand, PortalEvent, ShortcutPortal,
+        APP_ID, SHORTCUT_ID,
+    };
+
+    /// Le vrai portail, par D-Bus (ashpd). Chaque appel ouvre sa propre
+    /// connexion de session, qui ne sert qu'au raccourci : l'enregistrement
+    /// de l'app doit y être le premier appel.
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct Ashpd;
+
+    /// Une connexion neuve, l'app enregistrée dessus, puis le portail.
+    /// L'enregistrement peut échouer sans rien arrêter (KDE et Hyprland
+    /// s'en passent) : une ligne sur la sortie d'erreur.
+    async fn connect() -> Result<GlobalShortcuts, Error> {
+        let connection = zbus::Connection::session().await?;
+        let registered = match AppID::try_from(APP_ID) {
+            Ok(app_id) => {
+                ashpd::register_host_app_with_connection(connection.clone(), app_id).await
+            }
+            Err(err) => Err(err),
+        };
+        if let Err(err) = registered {
+            eprintln!(
+                "{}",
+                dysflow::tr!(
+                    en = "dysflow: the app couldn't register with the desktop portal ({}): carrying on",
+                    fr = "dysflow: l'app n'a pas pu s'enregistrer auprès du portail du bureau ({}) : on continue",
+                    err
+                )
+            );
+        }
+        GlobalShortcuts::with_connection(connection).await
+    }
+
+    fn trigger_in(shortcuts: &[Shortcut]) -> Option<String> {
+        trigger_of(shortcuts.iter().map(|s| (s.id(), s.trigger_description())))
+    }
+
+    /// Ce qui réveille la boucle de la session. Chaque flux finit par sa
+    /// marque de fin, puis ne rend plus rien : la fusion ne finit jamais
+    /// d'elle-même et chaque fin se voit.
+    enum Signal {
+        Activated(String),
+        Changed(Option<String>),
+        Command(PortalCommand),
+        CommandsClosed,
+        Gone,
+    }
+
+    impl ShortcutPortal for Ashpd {
+        fn available(&self) -> BoxFuture<bool> {
+            Box::pin(async {
+                match connect().await {
+                    Ok(portal) => portal.version() >= 1,
+                    // GNOME < 48, Sway… : l'interface manque, rien à dire.
+                    Err(Error::PortalNotFound(_)) => false,
+                    Err(err) => {
+                        eprintln!(
+                            "{}",
+                            dysflow::tr!(
+                                en = "dysflow: desktop shortcut portal unreachable ({})",
+                                fr = "dysflow: portail des raccourcis du bureau injoignable ({})",
+                                err
+                            )
+                        );
+                        false
+                    }
+                }
+            })
+        }
+
+        fn run(
+            &self,
+            events: async_channel::Sender<PortalEvent>,
+            commands: async_channel::Receiver<PortalCommand>,
+        ) -> BoxFuture<()> {
+            Box::pin(async move {
+                if let Err(reason) = session(&events, commands).await {
+                    let _ = events.send(PortalEvent::Failed(reason)).await;
+                }
+            })
+        }
+    }
+
+    /// La session entière. `Ok` : le service est parti, rien à dire ;
+    /// `Err` : le texte du seul `Failed`.
+    async fn session(
+        events: &async_channel::Sender<PortalEvent>,
+        commands: async_channel::Receiver<PortalCommand>,
+    ) -> Result<(), String> {
+        let failed = |err: Error| err.to_string();
+        let portal = connect().await.map_err(failed)?;
+        let session = portal
+            .create_session(CreateSessionOptions::default())
+            .await
+            .map_err(failed)?;
+        // Les abonnements avant la liste : aucun changement ne se perd entre
+        // les deux.
+        let activated = portal.receive_activated().await.map_err(failed)?;
+        let changed = portal.receive_shortcuts_changed().await.map_err(failed)?;
+        let owner = portal
+            .receive_owner_changed()
+            .await
+            .map_err(|e| e.to_string())?;
+        let closed = session.receive_closed().await.map_err(failed)?;
+        let listed = portal
+            .list_shortcuts(&session, ListShortcutsOptions::default())
+            .await
+            .and_then(|request| request.response())
+            .map_err(failed)?;
+        let mut current = trigger_in(listed.shortcuts());
+        if events
+            .send(PortalEvent::Ready {
+                trigger: current.clone(),
+            })
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
+
+        let ended = |last: Signal| stream::once(last).chain(stream::pending());
+        let activated = activated
+            .map(|a| Signal::Activated(a.shortcut_id().to_owned()))
+            .chain(ended(Signal::Gone));
+        let changed = changed
+            .map(|c| Signal::Changed(trigger_in(c.shortcuts())))
+            .chain(ended(Signal::Gone));
+        // Le portail quitte le bus (propriétaire du nom perdu) ou ferme la
+        // session : les flux de signaux, eux, ne finissent qu'avec la
+        // connexion.
+        let owner = owner
+            .filter_map(|owner| owner.is_none().then_some(Signal::Gone))
+            .chain(ended(Signal::Gone));
+        let closed = closed.map(|_| Signal::Gone).chain(ended(Signal::Gone));
+        let commands = commands
+            .map(Signal::Command)
+            .chain(ended(Signal::CommandsClosed));
+        let all = stream::or(
+            stream::or(activated, changed),
+            stream::or(owner, stream::or(closed, commands)),
+        );
+        futures_lite::pin!(all);
+
+        // La fusion ne finit jamais : `next` rend toujours `Some`.
+        while let Some(signal) = all.next().await {
+            let event = match signal {
+                Signal::Activated(id) if id == SHORTCUT_ID => PortalEvent::Pressed,
+                Signal::Activated(_) => continue,
+                Signal::Changed(trigger) => {
+                    current = trigger;
+                    PortalEvent::Bound {
+                        trigger: current.clone(),
+                    }
+                }
+                Signal::Command(PortalCommand::Choose { preferred }) => {
+                    current = choose(&portal, &session, preferred, current)
+                        .await
+                        .map_err(failed)?;
+                    PortalEvent::Bound {
+                        trigger: current.clone(),
+                    }
+                }
+                Signal::CommandsClosed if events.is_closed() => return Ok(()),
+                Signal::CommandsClosed => continue,
+                Signal::Gone => return Err(gone_message()),
+            };
+            if events.send(event).await.is_err() {
+                return Ok(());
+            }
+        }
+        Err(gone_message())
+    }
+
+    /// La fenêtre du bureau : `bind_shortcuts` la première fois ;
+    /// `configure_shortcuts` (version ≥ 2) quand un raccourci est déjà lié.
+    /// Rend le raccourci lié ; une fenêtre refusée rend `current`.
+    async fn choose(
+        portal: &GlobalShortcuts,
+        session: &Session<GlobalShortcuts>,
+        preferred: Hotkey,
+        current: Option<String>,
+    ) -> Result<Option<String>, Error> {
+        if portal.version() >= 2 && current.is_some() {
+            // Pas de réponse : le nouveau raccourci arrive par
+            // `ShortcutsChanged`. D'ici là, l'ancien reste.
+            portal
+                .configure_shortcuts(session, None, ConfigureShortcutsOptions::default())
+                .await?;
+            return Ok(current);
+        }
+        let trigger = preferred.portal_trigger();
+        let shortcut = NewShortcut::new(SHORTCUT_ID, dysflow::tr!("Dictate", "Dicter"))
+            .preferred_trigger(trigger.as_str());
+        let answer = portal
+            .bind_shortcuts(session, &[shortcut], None, BindShortcutsOptions::default())
+            .await
+            .and_then(|request| request.response());
+        match answer {
+            Ok(bound) => Ok(trigger_in(bound.shortcuts())),
+            Err(Error::Response(ResponseError::Cancelled)) => Ok(current),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_lite::future::block_on;
+
+    fn ctrl_alt_d() -> Hotkey {
+        Hotkey::parse("Ctrl+Alt+D").unwrap()
+    }
+
+    #[test]
+    fn an_absent_portal_is_not_available() {
+        assert!(!block_on(FakePortal::absent().available()));
+        assert!(block_on(FakePortal::with_trigger(None).available()));
+    }
+
+    #[test]
+    fn a_ready_portal_says_its_trigger() {
+        let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
+        let (events, received) = async_channel::unbounded();
+        let (commands, waiting) = async_channel::unbounded::<PortalCommand>();
+        drop(commands);
+        block_on(portal.run(events, waiting));
+        assert_eq!(
+            received.try_recv().unwrap(),
+            PortalEvent::Ready {
+                trigger: Some("Ctrl+Alt+D".into())
+            }
+        );
+        assert!(received.try_recv().is_err());
+        assert_eq!(portal.chosen(), 0);
+    }
+
+    #[test]
+    fn choosing_opens_the_desktop_window_once() {
+        let portal = FakePortal::with_trigger(None);
+        portal.choose_gives(Some("Ctrl+Alt+D"));
+        let (events, received) = async_channel::unbounded();
+        let (commands, waiting) = async_channel::unbounded();
+        commands
+            .try_send(PortalCommand::Choose {
+                preferred: ctrl_alt_d(),
+            })
+            .unwrap();
+        drop(commands);
+        block_on(portal.run(events, waiting));
+        assert_eq!(
+            received.try_recv().unwrap(),
+            PortalEvent::Ready { trigger: None }
+        );
+        assert_eq!(
+            received.try_recv().unwrap(),
+            PortalEvent::Bound {
+                trigger: Some("Ctrl+Alt+D".into())
+            }
+        );
+        assert!(received.try_recv().is_err());
+        assert_eq!(portal.chosen(), 1);
+    }
+
+    #[test]
+    fn a_refused_window_keeps_the_previous_trigger() {
+        let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
+        portal.choose_gives(None);
+        let (events, received) = async_channel::unbounded();
+        let (commands, waiting) = async_channel::unbounded();
+        commands
+            .try_send(PortalCommand::Choose {
+                preferred: Hotkey::parse("Ctrl+Alt+F7").unwrap(),
+            })
+            .unwrap();
+        drop(commands);
+        block_on(portal.run(events, waiting));
+        received.try_recv().unwrap();
+        assert_eq!(
+            received.try_recv().unwrap(),
+            PortalEvent::Bound {
+                trigger: Some("Ctrl+Alt+D".into())
+            }
+        );
+        assert_eq!(portal.chosen(), 1);
+    }
+
+    #[test]
+    fn without_an_answer_the_desktop_takes_the_preferred_combo() {
+        let portal = FakePortal::with_trigger(None);
+        let (events, received) = async_channel::unbounded();
+        let (commands, waiting) = async_channel::unbounded();
+        commands
+            .try_send(PortalCommand::Choose {
+                preferred: Hotkey::parse("Ctrl+Alt+F7").unwrap(),
+            })
+            .unwrap();
+        drop(commands);
+        block_on(portal.run(events, waiting));
+        received.try_recv().unwrap();
+        assert_eq!(
+            received.try_recv().unwrap(),
+            PortalEvent::Bound {
+                trigger: Some("Ctrl+Alt+F7".into())
+            }
+        );
+    }
+
+    #[test]
+    fn a_press_reaches_the_running_portal_only() {
+        let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
+        // Avant `run` : l'appui ne va nulle part.
+        portal.press();
+        let (events, received) = async_channel::unbounded();
+        let (commands, waiting) = async_channel::unbounded::<PortalCommand>();
+        let running = portal.clone();
+        let thread = std::thread::spawn(move || block_on(running.run(events, waiting)));
+        assert!(matches!(
+            received.recv_blocking().unwrap(),
+            PortalEvent::Ready { .. }
+        ));
+        portal.press();
+        assert_eq!(received.recv_blocking().unwrap(), PortalEvent::Pressed);
+        drop(commands);
+        thread.join().unwrap();
+        // `run` a rendu la main : l'appui ne va plus nulle part.
+        portal.press();
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_failure_ends_the_run() {
+        let portal = FakePortal::with_trigger(None);
+        let (events, received) = async_channel::unbounded();
+        let (_commands, waiting) = async_channel::unbounded::<PortalCommand>();
+        let running = portal.clone();
+        let thread = std::thread::spawn(move || block_on(running.run(events, waiting)));
+        received.recv_blocking().unwrap();
+        portal.fail("parti");
+        assert_eq!(
+            received.recv_blocking().unwrap(),
+            PortalEvent::Failed("parti".into())
+        );
+        // La future rend la main alors que les commandes restent ouvertes.
+        thread.join().unwrap();
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_run_ends_when_the_service_is_gone() {
+        let portal = FakePortal::with_trigger(None);
+        let (events, received) = async_channel::unbounded();
+        let (_commands, waiting) = async_channel::unbounded::<PortalCommand>();
+        drop(received);
+        // Les commandes restent ouvertes : seul le récepteur parti l'arrête.
+        block_on(portal.run(events, waiting));
+    }
+
+    #[test]
+    fn the_trigger_is_the_one_of_the_dictation_shortcut() {
+        assert_eq!(
+            trigger_of([("autre", "Ctrl+X"), (SHORTCUT_ID, "Ctrl+Alt+D")]),
+            Some("Ctrl+Alt+D".into())
+        );
+        assert_eq!(trigger_of([("autre", "Ctrl+X")]), None);
+        // Un raccourci sans touche liée : rien n'est lié.
+        assert_eq!(trigger_of([(SHORTCUT_ID, "")]), None);
+        assert_eq!(trigger_of([]), None);
+    }
+
+    #[test]
+    fn the_desktop_gone_message_is_translated() {
+        dysflow::i18n::with_ui_lang(dysflow::i18n::UiLang::Fr, || {
+            assert_eq!(gone_message(), "Le bureau ne garde plus le raccourci");
+        });
+        dysflow::i18n::with_ui_lang(dysflow::i18n::UiLang::En, || {
+            assert_eq!(gone_message(), "The desktop no longer keeps the shortcut");
+        });
+        assert_eq!(SHORTCUT_ID, "dicter");
+        assert_eq!(APP_ID, "org.koumalabs.Dysflow");
+    }
+}
