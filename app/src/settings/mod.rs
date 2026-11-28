@@ -54,6 +54,9 @@ use gpui_component::slider::{SliderEvent, SliderState};
 use crate::autostart::LoginSupport;
 use crate::dictation::consent::{self, Consent};
 use crate::dictation::mic::Microphone;
+use crate::hotkey::combo::ComboError;
+use crate::hotkey::service::{ShortcutService, ShortcutState};
+use crate::hotkey::Hotkey;
 use crate::session::Session;
 use crate::theme::{self, Palette};
 use crate::transport::ReaderBar;
@@ -296,6 +299,20 @@ pub struct SettingsPage {
     microphones: Vec<String>,
     /// L'autorisation du micro que Windows donne à l'app.
     consent: Consent,
+    /// Le raccourci de la dictée (`None` : jamais donné ; `run` donne le
+    /// vrai, les essais une doublure). La ligne « Dicter » le suit.
+    shortcut: Option<Entity<ShortcutService>>,
+    /// Le champ enregistreur de la ligne « Dicter ».
+    shortcut_focus: FocusHandle,
+    /// L'enregistreur est ouvert : la frappe suivante est la combinaison.
+    recording: bool,
+    /// La dernière frappe refusée par l'enregistreur.
+    combo_error: Option<ComboError>,
+    /// Le banc de captures montre la dictée active sans le moteur.
+    dictation_live_fixture: bool,
+    _shortcut: Option<Subscription>,
+    /// La perte du focus du champ, qui ferme l'enregistreur.
+    _shortcut_blur: Option<Subscription>,
     _sliders: [Subscription; 2],
     _load: gpui::Task<()>,
     _inputs: gpui::Task<()>,
@@ -384,6 +401,13 @@ impl SettingsPage {
             microphone: None,
             microphones: Vec::new(),
             consent: Consent::Unknown,
+            shortcut: None,
+            shortcut_focus: cx.focus_handle().tab_stop(true),
+            recording: false,
+            combo_error: None,
+            dictation_live_fixture: false,
+            _shortcut: None,
+            _shortcut_blur: None,
             _sliders: [speed_events, size_events],
             _load: gpui::Task::ready(()),
             _inputs: gpui::Task::ready(()),
@@ -492,7 +516,149 @@ impl SettingsPage {
     /// La dictée de cette app est active : avec le moteur (`dictation`), sous
     /// Linux et Windows. Sinon la section reste montrée, grisée.
     pub fn dictation_live(&self) -> bool {
-        cfg!(feature = "dictation") && self.system == System::Other
+        (cfg!(feature = "dictation") || self.dictation_live_fixture) && self.system == System::Other
+    }
+
+    /// La dictée se montre active sans le moteur : pour le banc de
+    /// captures du Mac, qui ne lie pas sherpa.
+    #[doc(hidden)]
+    pub fn set_dictation_live_fixture(&mut self, on: bool) {
+        self.dictation_live_fixture = on;
+    }
+
+    /// La ligne « Dicter » suit `service` : ici seulement (`run`, par
+    /// l'`AppShell`), les essais donnent une doublure.
+    pub fn set_shortcut_service(
+        &mut self,
+        service: Entity<ShortcutService>,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_recording(cx);
+        self._shortcut = Some(cx.observe(&service, |_, _, cx| cx.notify()));
+        self.shortcut = Some(service);
+        cx.notify();
+    }
+
+    /// Ce que la ligne « Dicter » montre : `None`, la ligne d'aujourd'hui
+    /// (sans le moteur, sans service, ou avec la commande).
+    pub(crate) fn shortcut_state(&self, cx: &App) -> Option<ShortcutState> {
+        if !self.dictation_live() {
+            return None;
+        }
+        match self.shortcut.as_ref()?.read(cx).state() {
+            ShortcutState::Starting | ShortcutState::Command => None,
+            state => Some(state.clone()),
+        }
+    }
+
+    /// Le texte du champ de la ligne « Dicter ».
+    pub fn shortcut_field_text(&self, cx: &App) -> String {
+        match self.shortcut_state(cx) {
+            Some(ShortcutState::Grab { .. }) if self.recording => {
+                tr!("Type the shortcut…", "Tapez le raccourci…").into()
+            }
+            Some(ShortcutState::Grab { combo, .. }) => combo.to_string(),
+            Some(ShortcutState::Portal { trigger }) => {
+                trigger.unwrap_or_else(|| tr!("None", "Aucun").into())
+            }
+            _ if self.dictation_live() => view::texts::DICTATION_COMMAND.into(),
+            _ => view::texts::dictation_shortcut(self.system).into(),
+        }
+    }
+
+    /// L'erreur sous la ligne « Dicter », dans la langue du moment : la
+    /// frappe refusée pendant l'enregistreur, sinon la prise refusée.
+    pub fn shortcut_error_text(&self, cx: &App) -> Option<&'static str> {
+        let Some(ShortcutState::Grab { error, .. }) = self.shortcut_state(cx) else {
+            return None;
+        };
+        if self.recording {
+            return self.combo_error.as_ref().map(ComboError::message);
+        }
+        error.map(|e| e.message())
+    }
+
+    /// L'enregistreur de la ligne « Dicter » est ouvert.
+    pub fn recording_shortcut(&self) -> bool {
+        self.recording
+    }
+
+    /// Le champ enregistreur (un arrêt de Tab).
+    pub fn shortcut_focus(&self) -> &FocusHandle {
+        &self.shortcut_focus
+    }
+
+    /// Ouvre l'enregistreur : la prise est lâchée le temps de la frappe
+    /// (sinon l'appui partirait au système, pas au champ).
+    pub(crate) fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recording || !matches!(self.shortcut_state(cx), Some(ShortcutState::Grab { .. })) {
+            return;
+        }
+        let Some(service) = self.shortcut.clone() else {
+            return;
+        };
+        self.recording = true;
+        self.combo_error = None;
+        service.update(cx, |s, cx| s.suspend(cx));
+        self.shortcut_focus.focus(window, cx);
+        // La perte du focus annule ; posée une fois pour toutes.
+        if self._shortcut_blur.is_none() {
+            self._shortcut_blur = Some(cx.on_focus_out(
+                &self.shortcut_focus,
+                window,
+                |page, _, _, cx| page.stop_recording(cx),
+            ));
+        }
+        cx.notify();
+    }
+
+    /// Une frappe pendant l'enregistreur : Échap seul annule, une touche
+    /// avec Ctrl, Alt ou Super devient le raccourci, une autre est refusée
+    /// (l'enregistreur reste ouvert).
+    pub(crate) fn record_keystroke(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) {
+        if !self.recording {
+            return;
+        }
+        if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+            self.stop_recording(cx);
+            return;
+        }
+        match Hotkey::from_keystroke(keystroke) {
+            Ok(combo) => {
+                self.recording = false;
+                self.combo_error = None;
+                if let Some(service) = self.shortcut.clone() {
+                    // `resume` après : la prise revient si la nouvelle n'a
+                    // pas tenu (une reprise sans effet sinon).
+                    service.update(cx, |s, cx| {
+                        s.set_combo(combo, cx);
+                        s.resume(cx);
+                    });
+                }
+            }
+            Err(error) => self.combo_error = Some(error),
+        }
+        cx.notify();
+    }
+
+    /// Ferme l'enregistreur sans rien enregistrer : la prise revient.
+    pub(crate) fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        if !self.recording {
+            return;
+        }
+        self.recording = false;
+        self.combo_error = None;
+        if let Some(service) = self.shortcut.clone() {
+            service.update(cx, |s, cx| s.resume(cx));
+        }
+        cx.notify();
+    }
+
+    /// « Choisir le raccourci… » : la fenêtre du bureau.
+    pub(crate) fn choose_shortcut(&mut self, cx: &mut Context<Self>) {
+        if let Some(service) = self.shortcut.clone() {
+            service.update(cx, |s, cx| s.choose(cx));
+        }
     }
 
     /// Les micros se lisent sur `source` : ici seulement, les essais ne
@@ -1328,6 +1494,7 @@ impl SettingsPage {
     /// La fenêtre se ferme : la feuille aussi, et la page oublie son
     /// aperçu.
     pub fn closed(&mut self, cx: &mut Context<Self>) {
+        self.stop_recording(cx);
         self.close_sheet(cx);
         self.confirming = None;
         self.dragging = false;

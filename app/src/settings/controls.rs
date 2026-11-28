@@ -709,6 +709,74 @@ pub fn shortcut_field(
         )
 }
 
+/// Le champ enregistreur d'un raccourci, actif (la ligne « Dicter » avec la
+/// prise directe) : l'allure de `shortcut_field`, sans la croix (un
+/// raccourci de la dictée est toujours posé). Au survol `hover` ; ouvert,
+/// sur `selected`, l'encre gardée ; l'anneau de focus au clavier. Rôle
+/// bouton, un arrêt de Tab (`focus`) ; l'appelant donne le clic et les
+/// touches.
+#[allow(clippy::too_many_arguments)]
+pub fn shortcut_recorder(
+    id: &'static str,
+    text: SharedString,
+    recording: bool,
+    label: &'static str,
+    detail: &'static str,
+    focus: &FocusHandle,
+    p: &Palette,
+    window: &Window,
+) -> Stateful<gpui::Div> {
+    let focused = focus.is_focused(window);
+    let hover = p.hover();
+    shortcut_box(id, text.clone(), p)
+        .relative()
+        .bg(if recording { p.selected() } else { p.control() })
+        .when(!recording, |this| this.hover(move |style| style.bg(hover)))
+        .cursor_pointer()
+        .track_focus(focus)
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_value(text)
+        .aria_description(detail)
+        .when(focused, |this| this.child(focus_ring(p, 10.0)))
+}
+
+/// Un raccourci montré sans être réglable ici (celui que garde le bureau) :
+/// l'allure de `shortcut_field`, sans la croix ni le focus.
+pub fn shortcut_value(
+    id: &'static str,
+    text: SharedString,
+    label: &'static str,
+    p: &Palette,
+) -> Stateful<gpui::Div> {
+    shortcut_box(id, text.clone(), p)
+        .bg(p.control())
+        .aria_label(label)
+        .aria_value(text)
+}
+
+/// La boîte d'un champ de raccourci : 13 medium, 150 au moins, marges 14,
+/// 32 de haut, rayon 10, le texte centré.
+fn shortcut_box(id: &'static str, text: SharedString, p: &Palette) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .min_w(px(150.0))
+        .h(px(32.0))
+        .px(px(14.0))
+        .rounded(px(10.0))
+        .text_size(px(13.0))
+        .line_height(px(16.0))
+        .font_weight(MEDIUM)
+        .text_color(p.ink())
+        .whitespace_nowrap()
+        .child(text)
+}
+
 /// Un contrôle sans fonction dans l'app GPUI, enveloppé pour garder sa
 /// bulle d'aide (un bouton désactivé n'en montre pas) : elle dit pourquoi.
 pub fn unavailable(

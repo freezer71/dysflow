@@ -256,6 +256,7 @@ impl AppShell {
         let session = Arc::clone(&self.session);
         self.shortcut =
             Some(cx.new(|cx| ShortcutService::new(requests, session, grabber, portal, cx)));
+        self.give_shortcut(cx);
     }
 
     pub fn shortcut(&self) -> Option<&Entity<ShortcutService>> {
@@ -368,6 +369,7 @@ impl AppShell {
                 let (handle, main) = open_reader(Arc::clone(&self.session), None, cx)?;
                 self.reader = Some((handle, main.clone()));
                 self.give_login_support(cx);
+                self.give_shortcut(cx);
                 if let Some(hook) = &self.on_reader_opened {
                     hook(&main, cx);
                 }
@@ -432,6 +434,16 @@ impl AppShell {
         let support = autostart::login_support(self.login.as_ref(), self.presence.tray());
         let page = main.read(cx).settings().clone();
         page.update(cx, |p, cx| p.set_login_support(support, cx));
+    }
+
+    /// Les réglages du lecteur ouvert suivent le raccourci de la dictée,
+    /// s'il y en a un (`start_shortcut`, par `run` seulement).
+    fn give_shortcut(&mut self, cx: &mut Context<Self>) {
+        let (Some(main), Some(service)) = (self.reader(), self.shortcut.clone()) else {
+            return;
+        };
+        let page = main.read(cx).settings().clone();
+        page.update(cx, |p, cx| p.set_shortcut_service(service, cx));
     }
 
     /// Une fenêtre s'est fermée : si c'est le lecteur, il est oublié.

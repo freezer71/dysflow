@@ -73,10 +73,33 @@ pub enum ShortcutState {
     /// a échoué (`combo` reste alors celle d'avant, ou n'est pas tenue).
     Grab {
         combo: Hotkey,
-        error: Option<&'static str>,
+        error: Option<ShortcutError>,
     },
     /// Ni portail ni prise : la commande.
     Command,
+}
+
+/// Pourquoi la dernière prise a échoué : son genre, traduit à chaque
+/// rendu (`message`), dans la langue de l'interface du moment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShortcutError {
+    /// Une autre app tient déjà la combinaison.
+    Taken,
+    /// Toute autre panne ; son détail est allé sur la sortie d'erreur.
+    Failed,
+}
+
+impl ShortcutError {
+    /// Le texte de la ligne, qui dit quoi faire.
+    pub fn message(self) -> &'static str {
+        match self {
+            ShortcutError::Taken => taken_text(),
+            ShortcutError::Failed => dysflow::tr!(
+                "The shortcut couldn't be set: choose another one",
+                "Le raccourci n'a pas pu être pris : choisissez-en un autre"
+            ),
+        }
+    }
 }
 
 /// Une opération sur la prise de la combinaison ; chacune attend la
@@ -392,17 +415,14 @@ fn default_combo() -> Hotkey {
     Hotkey::parse(DEFAULT_COMBO).expect("la combinaison par défaut se lit")
 }
 
-/// Le texte d'une prise refusée, pour la ligne. Le détail d'une panne va
+/// Le genre d'une prise refusée, pour la ligne. Le détail d'une panne va
 /// sur la sortie d'erreur.
-fn error_text(error: &GrabError) -> &'static str {
+fn error_kind(error: &GrabError) -> ShortcutError {
     match error {
-        GrabError::Taken => taken_text(),
+        GrabError::Taken => ShortcutError::Taken,
         GrabError::Failed(_) => {
             eprintln!("dysflow: {}", error.message());
-            dysflow::tr!(
-                "The shortcut couldn't be set: choose another one",
-                "Le raccourci n'a pas pu être pris : choisissez-en un autre"
-            )
+            ShortcutError::Failed
         }
     }
 }
@@ -522,7 +542,7 @@ async fn perform(this: WeakEntity<ShortcutService>, op: Op, cx: &mut AsyncApp) {
             Err(error) => {
                 s.state = ShortcutState::Grab {
                     combo: old,
-                    error: Some(error_text(&error)),
+                    error: Some(error_kind(&error)),
                 };
                 // Refusée pendant l'enregistreur : l'ancienne revient.
                 setting && suspended && combo != old

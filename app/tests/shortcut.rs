@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use dysflow::audio::Player;
 use dysflow::config::Config;
-use dysflow::i18n::{set_ui_lang, UiLang};
+use dysflow::i18n::{set_ui_lang, with_ui_lang, UiLang};
 use dysflow::reader::build::silent_reader;
 use dysflow::reader::handle::ReaderHandle;
 use dysflow::reader::settings::{SettingsPatch, SettingsView};
@@ -20,7 +20,9 @@ use dysflow::tts::silent::SilentEngine;
 use dysflow::tts::TtsEngine;
 use dysflow_app::dictation::{DictationRequest, DictationRequests};
 use dysflow_app::hotkey::portal::FakePortal;
-use dysflow_app::hotkey::service::{choose_means, Means, ShortcutService, ShortcutState};
+use dysflow_app::hotkey::service::{
+    choose_means, Means, ShortcutError, ShortcutService, ShortcutState,
+};
 use dysflow_app::hotkey::{FakeGrabber, Grabber, Hotkey};
 use dysflow_app::session::Session;
 use gpui::{AppContext, Entity, Subscription, TestAppContext};
@@ -102,6 +104,30 @@ impl Rig {
 
 fn taken_text() -> &'static str {
     "Ce raccourci est déjà pris par une autre app : choisissez-en un autre"
+}
+
+/// L'erreur gardée est son genre, traduit à chaque rendu : la ligne suit
+/// la langue de l'interface, même changée après l'échec.
+#[test]
+fn a_grab_error_follows_the_interface_language() {
+    // La langue propre à ce fil : les autres essais fixent la globale.
+    with_ui_lang(UiLang::En, || {
+        assert_eq!(
+            ShortcutError::Taken.message(),
+            "This shortcut is already used by another app: choose another one"
+        );
+        assert_eq!(
+            ShortcutError::Failed.message(),
+            "The shortcut couldn't be set: choose another one"
+        );
+    });
+    with_ui_lang(UiLang::Fr, || {
+        assert_eq!(ShortcutError::Taken.message(), taken_text());
+        assert_eq!(
+            ShortcutError::Failed.message(),
+            "Le raccourci n'a pas pu être pris : choisissez-en un autre"
+        );
+    });
 }
 
 #[test]
@@ -234,7 +260,7 @@ fn a_taken_combo_keeps_the_old_one(cx: &mut TestAppContext) {
         rig.state(cx),
         ShortcutState::Grab {
             combo: ctrl_alt_d(),
-            error: Some(taken_text())
+            error: Some(ShortcutError::Taken)
         }
     );
     assert_eq!(rig.settings().dictation_shortcut, "Ctrl+Alt+D");
@@ -301,7 +327,7 @@ fn recording_suspends_then_resumes_the_grab(cx: &mut TestAppContext) {
         rig.state(cx),
         ShortcutState::Grab {
             combo: next,
-            error: Some(taken_text())
+            error: Some(ShortcutError::Taken)
         }
     );
 
@@ -336,7 +362,7 @@ fn a_combo_still_taken_after_the_retries_is_reported(cx: &mut TestAppContext) {
         rig.state(cx),
         ShortcutState::Grab {
             combo: ctrl_alt_d(),
-            error: Some(taken_text())
+            error: Some(ShortcutError::Taken)
         }
     );
 }

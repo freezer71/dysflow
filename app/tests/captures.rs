@@ -45,9 +45,13 @@ mod banc {
     use dysflow_app::desktop::{self, Prefs};
     use dysflow_app::dictation::flow::{Phase, Transcript};
     use dysflow_app::dictation::pill::{self, PillStats, PillView};
+    use dysflow_app::dictation::DictationRequests;
+    use dysflow_app::hotkey::portal::FakePortal;
+    use dysflow_app::hotkey::service::ShortcutService;
+    use dysflow_app::hotkey::{FakeGrabber, Grabber};
     use dysflow_app::session::Session;
     use dysflow_app::settings::sheets::SheetKind;
-    use dysflow_app::settings::{Catalog, Section, SettingsPage, SettingsWindow};
+    use dysflow_app::settings::{Catalog, Section, SettingsPage, SettingsWindow, System};
     use dysflow_app::window::MainWindow;
     use gpui::{
         px, size, AnyWindowHandle, AppContext, Entity, HeadlessAppContext, Keystroke, Pixels, Size,
@@ -125,6 +129,10 @@ mod banc {
         Reglages(Section),
         /// Une feuille des réglages seule.
         Feuille(SheetKind),
+        /// La section Dictée de Linux et de Windows, la ligne « Dicter »
+        /// sur la prise directe de `Ctrl+Alt+D` (GPUI seulement : le Mac
+        /// garde sa ligne).
+        ReglagesDicteeRaccourci,
         /// La pilule de la dictée seule, à la taille de sa fenêtre : en
         /// écoute (le texte arrêté et le provisoire), pendant l'installation
         /// de la langue, et le texte gardé avec « Copier » (GPUI seulement :
@@ -148,6 +156,7 @@ mod banc {
             all.extend(Section::ALL.into_iter().map(Scene::Reglages));
             all.push(Scene::Feuille(SheetKind::Voices));
             all.push(Scene::Feuille(SheetKind::Models));
+            all.push(Scene::ReglagesDicteeRaccourci);
             all.extend([
                 Scene::DicteeEcoute,
                 Scene::DicteeInstallation,
@@ -168,6 +177,7 @@ mod banc {
                 Scene::Reglages(section) => format!("reglages-{}", section.id()),
                 Scene::Feuille(SheetKind::Voices) => "reglages-bibliotheque-voix".into(),
                 Scene::Feuille(SheetKind::Models) => "reglages-bibliotheque-modeles".into(),
+                Scene::ReglagesDicteeRaccourci => "reglages-dictee-raccourci".into(),
                 Scene::DicteeEcoute => "dictee-ecoute".into(),
                 Scene::DicteeInstallation => "dictee-installation".into(),
                 Scene::DicteeCopier => "dictee-copier".into(),
@@ -179,7 +189,7 @@ mod banc {
                 return pill::WINDOW;
             }
             let (w, h) = match self {
-                Scene::Reglages(_) => SETTINGS,
+                Scene::Reglages(_) | Scene::ReglagesDicteeRaccourci => SETTINGS,
                 Scene::Feuille(_) => SHEET,
                 _ => READER,
             };
@@ -482,7 +492,7 @@ mod banc {
             );
         });
 
-        if let Scene::Reglages(_) | Scene::Feuille(_) = scene {
+        if let Scene::Reglages(_) | Scene::Feuille(_) | Scene::ReglagesDicteeRaccourci = scene {
             return capture_settings(&mut cx, scene, session, path);
         }
         if scene.is_dictation() {
@@ -537,11 +547,31 @@ mod banc {
     ) -> anyhow::Result<()> {
         let page = cx.update(|cx| {
             cx.new(|cx| {
-                let mut page = SettingsPage::new(session, None, cx);
+                let mut page = SettingsPage::new(Arc::clone(&session), None, cx);
                 page.set_catalog_source(catalog);
                 page.set_library_fixture(library());
                 if let Scene::Reglages(section) = scene {
                     page.select(section, cx);
+                }
+                if let Scene::ReglagesDicteeRaccourci = scene {
+                    // Linux et Windows, la dictée active sans lier sherpa,
+                    // la prise directe d'une doublure.
+                    page.set_system(System::Other);
+                    page.set_dictation_live_fixture(true);
+                    page.select(Section::Dictee, cx);
+                    let grabber = Arc::new(FakeGrabber::new()) as Arc<dyn Grabber>;
+                    let requests = cx.new(|_| DictationRequests::new());
+                    let service_session = Arc::clone(&session);
+                    let service = cx.new(|cx| {
+                        ShortcutService::new(
+                            requests,
+                            service_session,
+                            Some(grabber),
+                            Arc::new(FakePortal::absent()),
+                            cx,
+                        )
+                    });
+                    page.set_shortcut_service(service, cx);
                 }
                 page.set_sheet_only(matches!(scene, Scene::Feuille(_)));
                 page.load(cx);

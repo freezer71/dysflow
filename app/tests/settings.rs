@@ -25,7 +25,11 @@ use dysflow::tts::silent::SilentEngine;
 use dysflow::tts::TtsEngine;
 use dysflow_app::autostart::{login_support, LoginItem, LoginSupport};
 use dysflow_app::desktop::{self, Prefs};
+use dysflow_app::dictation::DictationRequests;
 use dysflow_app::fonts;
+use dysflow_app::hotkey::portal::FakePortal;
+use dysflow_app::hotkey::service::ShortcutService;
+use dysflow_app::hotkey::{FakeGrabber, Grabber, Hotkey};
 use dysflow_app::session::Session;
 use dysflow_app::settings::models::Table;
 use dysflow_app::settings::{not_yet_available, Section, SettingsMenu, SettingsPage, System};
@@ -33,8 +37,8 @@ use dysflow_app::theme::{self, Appearance};
 use dysflow_app::tray::TrayStatus;
 use dysflow_app::window::MainWindow;
 use gpui::{
-    px, size, Entity, Modifiers, PlatformTextSystem, TestAppContext, TestDispatcher,
-    VisualTestContext, WindowAppearance,
+    px, size, AppContext as _, Entity, Modifiers, PlatformTextSystem, TestAppContext,
+    TestDispatcher, VisualTestContext, WindowAppearance,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -1500,4 +1504,314 @@ fn without_the_engine_the_section_stays_unavailable(cx: &mut TestAppContext) {
     click_on(&mut sw, "settings-dictation-delay");
     assert!(!page.read_with(cx, |p, _| p.values().unwrap().dictation_stats));
     assert_eq!(session.ask(|r| r.settings().dictation_stats), Some(false));
+}
+
+// La ligne « Dicter » et le service du raccourci (`ShortcutService`), avec
+// ses doublures : aucune touche du système n'est prise, aucun bus.
+
+/// Le service du raccourci sur `session`, avec `grabber` (la prise
+/// directe, `None` sous Wayland) et `portal`, lancé.
+fn shortcut_service(
+    session: &Arc<Session>,
+    grabber: Option<&FakeGrabber>,
+    portal: &FakePortal,
+    cx: &mut VisualTestContext,
+) -> Entity<ShortcutService> {
+    // Le service lit les réglages sur le fil du lecteur.
+    cx.executor().allow_parking();
+    let grabber = grabber.map(|g| Arc::new(g.clone()) as Arc<dyn Grabber>);
+    let portal = Arc::new(portal.clone());
+    let session = Arc::clone(session);
+    let service = cx.update(|_, cx| {
+        let requests = cx.new(|_| DictationRequests::new());
+        cx.new(|cx| ShortcutService::new(requests, session, grabber, portal, cx))
+    });
+    cx.run_until_parked();
+    service
+}
+
+#[cfg(feature = "dictation")]
+/// La section Dictée de `System::Other`, la ligne « Dicter » menée par
+/// `service`.
+fn open_dictation_with(
+    main: &Entity<MainWindow>,
+    service: &Entity<ShortcutService>,
+    cx: &mut VisualTestContext,
+) -> (Entity<SettingsPage>, VisualTestContext) {
+    let page = main.read_with(cx, |m, _| m.settings().clone());
+    let service = service.clone();
+    page.update(cx, |p, cx| p.set_shortcut_service(service, cx));
+    open_dictation(main, &[], cx)
+}
+
+fn field_text(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> String {
+    page.read_with(cx, |p, cx| p.shortcut_field_text(cx))
+}
+
+#[cfg(feature = "dictation")]
+fn row_error(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> Option<&'static str> {
+    page.read_with(cx, |p, cx| p.shortcut_error_text(cx))
+}
+
+fn recording(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> bool {
+    page.read_with(cx, |p, _| p.recording_shortcut())
+}
+
+fn hotkey(text: &str) -> Hotkey {
+    Hotkey::parse(text).unwrap()
+}
+
+#[cfg(feature = "dictation")]
+#[gpui::test]
+fn the_shortcut_field_records_a_new_combo(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let grabber = FakeGrabber::new();
+    let service = shortcut_service(&session, Some(&grabber), &FakePortal::absent(), cx);
+    let (page, mut sw) = open_dictation_with(&main, &service, cx);
+    assert_eq!(field_text(&page, &mut sw), "Ctrl+Alt+D");
+    assert!(sw
+        .debug_bounds("settings-shortcut-dictation-copy")
+        .is_none());
+    assert!(sw
+        .debug_bounds("settings-shortcut-dictation-choose")
+        .is_none());
+
+    // Le clic ouvre l'enregistreur : la prise est lâchée, l'appui va au
+    // champ et non au système.
+    click_on(&mut sw, "settings-shortcut-dictation");
+    assert!(recording(&page, &mut sw));
+    assert_eq!(field_text(&page, &mut sw), "Tapez le raccourci…");
+    assert!(grabber.active().is_empty(), "la prise est suspendue");
+
+    sw.simulate_keystrokes("ctrl-shift-space");
+    settle(&mut sw);
+    assert!(!recording(&page, &mut sw));
+    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Shift+Space")]);
+    assert_eq!(field_text(&page, &mut sw), "Ctrl+Shift+Space");
+    assert_eq!(row_error(&page, &mut sw), None);
+    assert_eq!(
+        session.ask(|r| r.settings().dictation_shortcut).as_deref(),
+        Some("Ctrl+Shift+Space"),
+        "la config la garde"
+    );
+    assert!(settings_open(&main, cx), "la frappe ne ferme rien");
+}
+
+#[cfg(feature = "dictation")]
+#[gpui::test]
+fn a_combo_without_modifier_is_refused_in_the_row(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let grabber = FakeGrabber::new();
+    let service = shortcut_service(&session, Some(&grabber), &FakePortal::absent(), cx);
+    let (page, mut sw) = open_dictation_with(&main, &service, cx);
+
+    // Une touche seule (Maj ne compte pas) : refusée, l'enregistreur reste
+    // ouvert pour une autre.
+    click_on(&mut sw, "settings-shortcut-dictation");
+    sw.simulate_keystrokes("shift-k");
+    settle(&mut sw);
+    assert!(recording(&page, &mut sw));
+    assert_eq!(
+        row_error(&page, &mut sw),
+        Some("Ajoutez Ctrl, Alt ou Super à la touche")
+    );
+    assert!(sw
+        .debug_bounds("settings-shortcut-dictation-error")
+        .is_some());
+    assert!(grabber.active().is_empty());
+    assert_eq!(
+        session.ask(|r| r.settings().dictation_shortcut).as_deref(),
+        Some("Ctrl+Alt+D")
+    );
+
+    // Échap : l'ancienne revient, l'erreur part.
+    sw.simulate_keystrokes("escape");
+    settle(&mut sw);
+    assert!(!recording(&page, &mut sw));
+    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+    assert_eq!(row_error(&page, &mut sw), None);
+
+    // Une combinaison prise par une autre app : le message dans la ligne,
+    // l'ancienne reste active.
+    let taken = hotkey("Ctrl+Alt+K");
+    grabber.take(taken);
+    click_on(&mut sw, "settings-shortcut-dictation");
+    sw.simulate_keystrokes("ctrl-alt-k");
+    settle(&mut sw);
+    assert!(!recording(&page, &mut sw));
+    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+    assert_eq!(field_text(&page, &mut sw), "Ctrl+Alt+D");
+    assert_eq!(
+        row_error(&page, &mut sw),
+        Some("Ce raccourci est déjà pris par une autre app : choisissez-en un autre")
+    );
+    assert!(sw
+        .debug_bounds("settings-shortcut-dictation-error")
+        .is_some());
+    // Dans la langue du moment, pas dans celle de l'échec.
+    set_ui_lang(UiLang::En);
+    assert_eq!(
+        row_error(&page, &mut sw),
+        Some("This shortcut is already used by another app: choose another one")
+    );
+}
+
+#[cfg(feature = "dictation")]
+#[gpui::test]
+fn escape_cancels_the_recording(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let grabber = FakeGrabber::new();
+    let service = shortcut_service(&session, Some(&grabber), &FakePortal::absent(), cx);
+    let (page, mut sw) = open_dictation_with(&main, &service, cx);
+    // La fenêtre des réglages au premier plan, comme quand on y tape : GPUI
+    // ne dit la perte du focus que d'une fenêtre active.
+    sw.update(|window, _| window.activate_window());
+    settle(&mut sw);
+
+    // Tab atteint le champ, Entrée ouvre l'enregistreur.
+    let focus = page.read_with(&sw, |p, _| p.shortcut_focus().clone());
+    let mut reached = false;
+    for _ in 0..40 {
+        if sw.update(|window, _| focus.is_focused(window)) {
+            reached = true;
+            break;
+        }
+        sw.simulate_keystrokes("tab");
+        draw(&mut sw);
+    }
+    assert!(reached, "Tab atteint le champ du raccourci");
+    sw.simulate_keystrokes("enter");
+    settle(&mut sw);
+    assert!(recording(&page, &mut sw), "Entrée ouvre l'enregistreur");
+    assert!(grabber.active().is_empty());
+
+    // Échap annule, sans fermer la fenêtre : rien ne change.
+    sw.simulate_keystrokes("escape");
+    settle(&mut sw);
+    assert!(!recording(&page, &mut sw));
+    assert!(settings_open(&main, cx), "Échap ne ferme pas les réglages");
+    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+    assert_eq!(field_text(&page, &mut sw), "Ctrl+Alt+D");
+    assert_eq!(
+        session.ask(|r| r.settings().dictation_shortcut).as_deref(),
+        Some("Ctrl+Alt+D")
+    );
+
+    // Espace l'ouvre aussi ; la perte du focus l'annule.
+    sw.simulate_keystrokes("space");
+    settle(&mut sw);
+    assert!(recording(&page, &mut sw), "Espace ouvre l'enregistreur");
+    assert!(grabber.active().is_empty());
+    let sidebar = page.read_with(&sw, |p, _| p.sidebar_focus().clone());
+    sw.update(|window, cx| sidebar.focus(window, cx));
+    settle(&mut sw);
+    assert!(!recording(&page, &mut sw), "la perte du focus annule");
+    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+}
+
+#[cfg(feature = "dictation")]
+#[gpui::test]
+fn the_portal_row_opens_the_desktop_window(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    // Rien de lié : la fenêtre du bureau s'est ouverte une fois au
+    // lancement, refusée ; la ligne dit « Aucun ».
+    let portal = FakePortal::with_trigger(None);
+    portal.choose_gives(None);
+    let service = shortcut_service(&session, None, &portal, cx);
+    let (page, mut sw) = open_dictation_with(&main, &service, cx);
+    assert_eq!(portal.chosen(), 1);
+    assert_eq!(field_text(&page, &mut sw), "Aucun");
+    assert!(sw
+        .debug_bounds("settings-shortcut-dictation-copy")
+        .is_none());
+
+    // Le bouton la rouvre ; refusée encore, rien ne change.
+    click_on(&mut sw, "settings-shortcut-dictation-choose");
+    assert_eq!(portal.chosen(), 2);
+    assert_eq!(field_text(&page, &mut sw), "Aucun");
+    // Acceptée : le raccourci que le bureau a lié.
+    portal.choose_gives(Some("Ctrl+Alt+K"));
+    click_on(&mut sw, "settings-shortcut-dictation-choose");
+    assert_eq!(portal.chosen(), 3);
+    assert_eq!(field_text(&page, &mut sw), "Ctrl+Alt+K");
+    // Le champ ne s'enregistre pas : c'est le bureau qui garde le raccourci.
+    click_on(&mut sw, "settings-shortcut-dictation");
+    assert!(!recording(&page, &mut sw));
+}
+
+/// Sans service (le Mac, les essais), ou avec la commande, la ligne
+/// d'aujourd'hui : la commande à copier avec le moteur, grisée sans lui.
+#[gpui::test]
+fn without_the_service_the_row_keeps_the_command(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let (page, mut sw) = open_dictation(&main, &[], cx);
+    let live = cfg!(feature = "dictation");
+    assert_eq!(
+        sw.debug_bounds("settings-shortcut-dictation-copy")
+            .is_some(),
+        live
+    );
+    assert!(sw.debug_bounds("settings-shortcut-dictation").is_some());
+    assert!(sw
+        .debug_bounds("settings-shortcut-dictation-choose")
+        .is_none());
+    assert_eq!(
+        field_text(&page, &mut sw),
+        if live {
+            "dysflow-app --dicter"
+        } else {
+            "Ctrl+Alt+D"
+        }
+    );
+    click_on(&mut sw, "settings-shortcut-dictation");
+    assert!(!recording(&page, &mut sw));
+
+    // Avec le service de la commande (ni portail ni prise) : la même ligne.
+    let service = shortcut_service(&session, None, &FakePortal::absent(), &mut sw);
+    page.update(&mut sw, |p, cx| p.set_shortcut_service(service, cx));
+    settle(&mut sw);
+    assert_eq!(
+        sw.debug_bounds("settings-shortcut-dictation-copy")
+            .is_some(),
+        live
+    );
+    assert!(sw
+        .debug_bounds("settings-shortcut-dictation-choose")
+        .is_none());
+
+    // Sans le moteur, même la prise directe laisse la ligne grisée : le
+    // champ ne s'ouvre pas, la prise reste.
+    if !live {
+        let grabber = FakeGrabber::new();
+        let service = shortcut_service(&session, Some(&grabber), &FakePortal::absent(), &mut sw);
+        page.update(&mut sw, |p, cx| p.set_shortcut_service(service, cx));
+        settle(&mut sw);
+        assert!(sw
+            .debug_bounds("settings-shortcut-dictation-copy")
+            .is_none());
+        assert_eq!(field_text(&page, &mut sw), "Ctrl+Alt+D");
+        click_on(&mut sw, "settings-shortcut-dictation");
+        assert!(!recording(&page, &mut sw));
+        assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+    }
 }
