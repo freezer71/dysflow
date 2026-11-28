@@ -226,12 +226,16 @@ pub use linux::Ashpd;
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use ashpd::desktop::global_shortcuts::{
         BindShortcutsOptions, ConfigureShortcutsOptions, GlobalShortcuts, ListShortcutsOptions,
         NewShortcut, Shortcut,
     };
     use ashpd::desktop::{CreateSessionOptions, ResponseError, Session};
     use ashpd::{AppID, Error};
+    use futures_lite::future;
     use futures_lite::stream::{self, StreamExt};
 
     use super::{
@@ -239,16 +243,30 @@ mod linux {
         APP_ID, SHORTCUT_ID,
     };
 
+    const DESKTOP_DESTINATION: &str = "org.freedesktop.portal.Desktop";
+    const DESKTOP_PATH: &str = "/org/freedesktop/portal/desktop";
+    const INTERFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
+
     /// Le vrai portail, par D-Bus (ashpd). Chaque appel ouvre sa propre
     /// connexion de session, qui ne sert qu'au raccourci : l'enregistrement
     /// de l'app doit y être le premier appel.
     #[derive(Clone, Copy, Default, Debug)]
     pub struct Ashpd;
 
-    /// Une connexion neuve, l'app enregistrée dessus, puis le portail.
-    /// L'enregistrement peut échouer sans rien arrêter (KDE et Hyprland
-    /// s'en passent) : une ligne sur la sortie d'erreur.
-    async fn connect() -> Result<GlobalShortcuts, Error> {
+    /// La lecture de la propriété `version` de l'interface dit-elle le
+    /// portail présent ? Toute erreur dit non : pas de portail sur le bus
+    /// (`ServiceUnknown` : i3, Openbox…), interface absente (`InvalidArgs`,
+    /// `UnknownInterface` : GNOME < 48, Sway…). Une version 0 aussi.
+    pub fn version_says_available(version: Result<u32, zbus::fdo::Error>) -> bool {
+        matches!(version, Ok(v) if v >= 1)
+    }
+
+    /// Une connexion neuve, l'app enregistrée dessus (premier appel de la
+    /// connexion). L'enregistrement peut échouer sans rien arrêter (KDE et
+    /// Hyprland s'en passent) : une ligne sur la sortie d'erreur, une seule
+    /// fois par lancement (`available` puis `run` enregistrent chacun).
+    async fn open() -> Result<zbus::Connection, Error> {
+        static REPORTED: AtomicBool = AtomicBool::new(false);
         let connection = zbus::Connection::session().await?;
         let registered = match AppID::try_from(APP_ID) {
             Ok(app_id) => {
@@ -257,16 +275,34 @@ mod linux {
             Err(err) => Err(err),
         };
         if let Err(err) = registered {
-            eprintln!(
-                "{}",
-                dysflow::tr!(
-                    en = "dysflow: the app couldn't register with the desktop portal ({}): carrying on",
-                    fr = "dysflow: l'app n'a pas pu s'enregistrer auprès du portail du bureau ({}) : on continue",
-                    err
-                )
-            );
+            if !REPORTED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "{}",
+                    dysflow::tr!(
+                        en = "dysflow: the app couldn't register with the desktop portal ({}): carrying on",
+                        fr = "dysflow: l'app n'a pas pu s'enregistrer auprès du portail du bureau ({}) : on continue",
+                        err
+                    )
+                );
+            }
         }
-        GlobalShortcuts::with_connection(connection).await
+        Ok(connection)
+    }
+
+    /// La version de l'interface, lue sans cache ni repli : ashpd rend 1
+    /// pour toute erreur qu'il ne reconnaît pas (dont l'absence de portail).
+    async fn read_version(connection: &zbus::Connection) -> Result<u32, zbus::fdo::Error> {
+        let proxy: zbus::Proxy = zbus::proxy::Builder::new(connection)
+            .destination(DESKTOP_DESTINATION)?
+            .path(DESKTOP_PATH)?
+            .interface(INTERFACE)?
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await?;
+        proxy
+            .get_property::<u32>("version")
+            .await
+            .map_err(zbus::fdo::Error::from)
     }
 
     fn trigger_in(shortcuts: &[Shortcut]) -> Option<String> {
@@ -287,10 +323,8 @@ mod linux {
     impl ShortcutPortal for Ashpd {
         fn available(&self) -> BoxFuture<bool> {
             Box::pin(async {
-                match connect().await {
-                    Ok(portal) => portal.version() >= 1,
-                    // GNOME < 48, Sway… : l'interface manque, rien à dire.
-                    Err(Error::PortalNotFound(_)) => false,
+                match open().await {
+                    Ok(connection) => version_says_available(read_version(&connection).await),
                     Err(err) => {
                         eprintln!(
                             "{}",
@@ -326,7 +360,10 @@ mod linux {
         commands: async_channel::Receiver<PortalCommand>,
     ) -> Result<(), String> {
         let failed = |err: Error| err.to_string();
-        let portal = connect().await.map_err(failed)?;
+        let connection = open().await.map_err(failed)?;
+        let portal = GlobalShortcuts::with_connection(connection)
+            .await
+            .map_err(failed)?;
         let session = portal
             .create_session(CreateSessionOptions::default())
             .await
@@ -338,7 +375,8 @@ mod linux {
         let owner = portal
             .receive_owner_changed()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(Error::from)
+            .map_err(failed)?;
         let closed = session.receive_closed().await.map_err(failed)?;
         let listed = portal
             .list_shortcuts(&session, ListShortcutsOptions::default())
@@ -378,9 +416,16 @@ mod linux {
             stream::or(owner, stream::or(closed, commands)),
         );
         futures_lite::pin!(all);
+        // Ce qui est arrivé pendant qu'une fenêtre du bureau était ouverte,
+        // rendu ensuite dans l'ordre.
+        let mut waiting: VecDeque<Signal> = VecDeque::new();
 
-        // La fusion ne finit jamais : `next` rend toujours `Some`.
-        while let Some(signal) = all.next().await {
+        loop {
+            let signal = match waiting.pop_front() {
+                Some(signal) => signal,
+                // La fusion ne finit jamais : `None` ne se voit pas.
+                None => all.next().await.unwrap_or(Signal::Gone),
+            };
             let event = match signal {
                 Signal::Activated(id) if id == SHORTCUT_ID => PortalEvent::Pressed,
                 Signal::Activated(_) => continue,
@@ -391,9 +436,33 @@ mod linux {
                     }
                 }
                 Signal::Command(PortalCommand::Choose { preferred }) => {
-                    current = choose(&portal, &session, preferred, current)
-                        .await
-                        .map_err(failed)?;
+                    // La réponse de la fenêtre, ou le portail qui s'en va
+                    // pendant qu'elle est ouverte ; le reste attend.
+                    let answer = future::or(
+                        async { Some(choose(&portal, &session, preferred, current.clone()).await) },
+                        async {
+                            loop {
+                                match all.next().await {
+                                    Some(Signal::Gone) | None => return None,
+                                    Some(other) => waiting.push_back(other),
+                                }
+                            }
+                        },
+                    )
+                    .await;
+                    match answer {
+                        None => return Err(gone_message()),
+                        Some(Ok(trigger)) => current = trigger,
+                        // Le portail reste : l'ancien raccourci aussi.
+                        Some(Err(err)) => eprintln!(
+                            "{}",
+                            dysflow::tr!(
+                                en = "dysflow: the desktop didn't bind the shortcut ({})",
+                                fr = "dysflow: le bureau n'a pas lié le raccourci ({})",
+                                err
+                            )
+                        ),
+                    }
                     PortalEvent::Bound {
                         trigger: current.clone(),
                     }
@@ -406,7 +475,6 @@ mod linux {
                 return Ok(());
             }
         }
-        Err(gone_message())
     }
 
     /// La fenêtre du bureau : `bind_shortcuts` la première fois ;
@@ -437,6 +505,30 @@ mod linux {
             Ok(bound) => Ok(trigger_in(bound.shortcuts())),
             Err(Error::Response(ResponseError::Cancelled)) => Ok(current),
             Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::version_says_available;
+        use zbus::fdo::Error;
+
+        #[test]
+        fn only_a_real_version_says_the_portal_is_there() {
+            // Aucun portail sur le bus (i3, Openbox, Xfce minimal).
+            assert!(!version_says_available(Err(Error::ServiceUnknown(
+                "org.freedesktop.portal.Desktop".into()
+            ))));
+            // Le portail sans l'interface (GNOME < 48, Sway).
+            assert!(!version_says_available(Err(Error::InvalidArgs(
+                "No such interface “org.freedesktop.portal.GlobalShortcuts”".into()
+            ))));
+            assert!(!version_says_available(Err(Error::UnknownInterface(
+                "org.freedesktop.portal.GlobalShortcuts".into()
+            ))));
+            assert!(!version_says_available(Ok(0)));
+            assert!(version_says_available(Ok(1)));
+            assert!(version_says_available(Ok(2)));
         }
     }
 }
