@@ -2349,7 +2349,8 @@ mod tests {
         // proposer un modèle anglais seulement (Parakeet v2) : la
         // bibliothèque des modèles le filtre par langue.
         // Seule exception : une voix Piper anglaise (alba), qui ne lit que
-        // l'anglais ; la bibliothèque la filtre par langue comme Parakeet v2.
+        // l'anglais. Rien ne filtre une voix Piper par la langue du texte :
+        // choisie, alba lit aussi un texte français.
         let english_only = |p: &ModelPackage| p.runtime == Runtime::PiperSherpa && p.languages == ["en"];
         for package in CATALOG.iter().filter(|p| p.kind == Kind::Speech && !english_only(p)) {
             assert!(package.speaks("fr"), "{} ne parle pas français", package.id);

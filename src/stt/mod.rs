@@ -161,13 +161,13 @@ pub fn recognizer_for(
             };
             Ok(std::sync::Arc::new(WhisperSherpa::new(files, threads)))
         }
-        // Au catalogue (tâche 1), moteur pas encore écrit : une erreur
-        // franche, jamais un autre moteur à sa place.
+        // Une voix de lecture, pas une dictée : une erreur franche, jamais
+        // un autre moteur à sa place.
         crate::models::Runtime::PiperSherpa => {
             let _ = threads;
             anyhow::bail!(crate::tr!(
-                en = "{} is not available yet",
-                fr = "{} n'est pas encore disponible",
+                en = "{} is not a dictation model",
+                fr = "{} n'est pas un modèle de dictée",
                 package.display_name.get()
             ))
         }

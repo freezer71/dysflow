@@ -405,9 +405,9 @@ pub fn run(launch: Launch) {
             );
             let shell = cx.global::<shell::Shell>().0.clone();
             shell.update(cx, |shell, cx| {
-                // La vraie dictée (Parakeet par le cœur, le micro de cpal, la
-                // pilule de ce système) : ici seulement, sous Linux et
-                // Windows ; les essais passent des doublures. Avant tout
+                // La vraie dictée (le modèle choisi, par le cœur ; le micro
+                // de cpal, la pilule de ce système) : ici seulement, sous
+                // Linux et Windows ; les essais passent des doublures. Avant tout
                 // ordre : un `--dicter` au lancement trouve la dictée prête.
                 if cfg!(any(target_os = "linux", windows)) {
                     shell.start_dictation(

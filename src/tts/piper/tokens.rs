@@ -118,7 +118,7 @@ mod tests {
         assert_eq!(sentences(vec![97]), Some(vec![vec![97]]));
     }
 
-    /// Les vrais `tokens.txt` des trois voix, dans `DYSFLOW_MODELS/<id>/`.
+    /// Les vrais `tokens.txt` des deux voix, dans `DYSFLOW_MODELS/<id>/`.
     #[test]
     #[ignore = "demande les vrais tokens.txt (DYSFLOW_MODELS)"]
     fn the_real_tokens_of_each_voice_parse() {
