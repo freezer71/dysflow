@@ -274,17 +274,10 @@ fn build_engine_on(
         let mlx = compute.kokoro.clone();
         return build_kokoro(settings, machine, |settings, dir| kokoro_backend(settings, dir, mlx.clone()));
     }
-    // Piper est au catalogue (tâche 1), son moteur pas encore écrit : la voix
-    // du système, avec une raison franche plutôt que « installez Kokoro ».
     if let Some(package) =
         crate::models::CATALOG.iter().find(|p| p.family == settings.family && p.runtime == crate::models::Runtime::PiperSherpa)
     {
-        let note = crate::tr!(
-            en = "{} is not available yet — system voice",
-            fr = "{} n'est pas encore disponible — voix du système",
-            package.display_name.get(),
-        );
-        return noted(fallback::fallback_engine(settings), note);
+        return build_piper(package, settings);
     }
     let text_package = crate::models::CATALOG.iter().find(|p| {
         p.family == settings.family
@@ -350,6 +343,48 @@ fn build_text_engine(
     })
     .splitting_first_clause();
     (Arc::new(engine), None)
+}
+
+/// Une voix Piper (sherpa-onnx, sous `stt-sherpa`) : le dossier du `.onnx`,
+/// `dysflow-espeak` trouvé et la voix chargée en arrière-plan. L'échec du
+/// chargement nomme la voix.
+fn build_piper(
+    package: &'static crate::models::ModelPackage,
+    settings: &EngineSettings,
+) -> (Arc<dyn TtsEngine>, Option<String>) {
+    let fallback = fallback::fallback_engine(settings);
+    #[cfg(not(feature = "stt-sherpa"))]
+    {
+        let _ = package;
+        let note = crate::tr!(
+            "Piper: binary built without `stt-sherpa`",
+            "Piper : binaire compilé sans `stt-sherpa`"
+        );
+        noted(fallback, note.to_string())
+    }
+    #[cfg(feature = "stt-sherpa")]
+    {
+        let main = std::path::Path::new(&settings.model_path);
+        let dir = main.parent().filter(|_| main.is_file()).map(std::path::Path::to_path_buf);
+        let Some(dir) = dir else {
+            let note = crate::tr!(
+                en = "{} is not installed — see the settings",
+                fr = "{} n'est pas installé — voir les réglages",
+                package.display_name.get(),
+            );
+            return noted(fallback, note);
+        };
+        let threads = settings.threads;
+        let name = package.display_name.get();
+        let engine = lazy::LazyEngine::spawn(name.to_string(), 1, fallback, move || {
+            let load = || -> Result<Arc<dyn TtsEngine>> {
+                let phonemizer = kokoro::phonemes::EspeakProcess::locate()?;
+                Ok(Arc::new(piper::load(&dir, package, threads, phonemizer)?))
+            };
+            load().map_err(|e| anyhow::anyhow!(crate::tr!(en = "{}: {:#}", fr = "{} : {:#}", name, e)))
+        });
+        (Arc::new(engine), None)
+    }
 }
 
 /// Kokoro : le paquet d'un accélérateur forcé s'il est installé
@@ -819,6 +854,48 @@ mod tests {
         assert_eq!(tried, 1);
         assert_eq!(note.as_deref(), Some("MLX en panne"));
         assert!(matches!(engine.readiness(), Readiness::Fallback(_)));
+    }
+
+    /// Une voix Piper installée (son `.onnx`, sans `tokens.txt` : le
+    /// chargement en arrière-plan échoue proprement, avant sherpa-onnx) se
+    /// charge comme Piper, jamais en voix du système sans le dire.
+    #[test]
+    fn a_piper_family_builds_a_lazy_engine_and_never_the_system_voice_silently() {
+        let dir = crate::paths::test_scratch("build-piper");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fr_FR-siwis-medium.onnx"), b"").unwrap();
+        let settings = EngineSettings {
+            model_path: dir.join("fr_FR-siwis-medium.onnx").to_string_lossy().into_owned(),
+            family: "piper_fr_siwis_medium".into(),
+            threads: 4,
+            sessions: 1,
+        };
+        let path = |_: &crate::models::ModelPackage| None;
+        let machine = mac_machine(&|_| true, &|_| true, &path);
+        let (engine, note) = build_engine_on(EnginePreference::Auto, &settings, &AppCompute::default(), &machine);
+        if cfg!(feature = "stt-sherpa") {
+            assert_eq!(note, None, "le chargement part en arrière-plan");
+            assert_eq!(engine.max_sessions(), 1);
+            let start = std::time::Instant::now();
+            while engine.readiness() == Readiness::Loading {
+                assert!(start.elapsed() < Duration::from_secs(10), "chargement sans fin");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // L'échec du chargement nomme la voix, et sa raison.
+            let Readiness::Fallback(reason) = engine.readiness() else { panic!("chargé sans tokens.txt") };
+            assert!(reason.contains("Piper · siwis"), "{reason}");
+        } else {
+            let note = note.expect("le repli se dit");
+            assert!(note.contains("Piper") && note.contains("stt-sherpa"), "{note}");
+            assert_eq!(engine.readiness(), Readiness::Fallback(note));
+        }
+        // Le `.onnx` absent : pas installé, et dit.
+        let missing = EngineSettings { model_path: "/nulle/part/fr_FR-siwis-medium.onnx".into(), ..settings };
+        let (engine, note) = build_engine_on(EnginePreference::Auto, &missing, &AppCompute::default(), &machine);
+        let note = note.expect("le repli se dit");
+        let expected = if cfg!(feature = "stt-sherpa") { "n'est pas installé" } else { "stt-sherpa" };
+        assert!(note.contains(expected), "{note}");
+        assert_eq!(engine.readiness(), Readiness::Fallback(note));
     }
 
     fn text_settings(model_path: &str, family: &str) -> EngineSettings {
