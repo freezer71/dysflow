@@ -148,11 +148,22 @@ pub fn recognizer_for(
             let _ = threads;
             Ok(std::sync::Arc::new(mlx::qwen3_asr::Qwen3AsrMlx::new()))
         }
+        #[cfg(feature = "stt-sherpa")]
+        crate::models::Runtime::WhisperSherpa => {
+            use sherpa::whisper::WhisperSherpa;
+            let files = match package.id {
+                "whisper_small_int8" => WhisperSherpa::SMALL,
+                "whisper_large_v3_turbo_int8" => WhisperSherpa::TURBO,
+                other => anyhow::bail!(crate::tr!(
+                    en = "no Whisper files known for {other}",
+                    fr = "aucun fichier Whisper connu pour {other}"
+                )),
+            };
+            Ok(std::sync::Arc::new(WhisperSherpa::new(files, threads)))
+        }
         // Au catalogue (tâche 1), moteur pas encore écrit : une erreur
         // franche, jamais un autre moteur à sa place.
-        crate::models::Runtime::WhisperSherpa
-        | crate::models::Runtime::CanarySherpa
-        | crate::models::Runtime::PiperSherpa => {
+        crate::models::Runtime::CanarySherpa | crate::models::Runtime::PiperSherpa => {
             let _ = threads;
             anyhow::bail!(crate::tr!(
                 en = "{} is not available yet",
@@ -196,7 +207,9 @@ pub fn streaming_recognizer_for(
 pub fn detector_for(package: &ModelPackage) -> Result<Box<dyn detector::SpeechDetector>> {
     match package.runtime {
         #[cfg(feature = "stt-sherpa")]
-        crate::models::Runtime::ParakeetSherpa => {
+        crate::models::Runtime::ParakeetSherpa
+        | crate::models::Runtime::WhisperSherpa
+        | crate::models::Runtime::CanarySherpa => {
             let silero = crate::tts::kokoro::phonemes::exe_dir().map(|dir| dir.join(SILERO_FILE));
             Ok(match sherpa_detector(silero.as_deref(), PACKAGED)? {
                 Detector::Silero(model) => Box::new(sherpa::vad::SileroDetector::new(&model)?),
@@ -235,12 +248,18 @@ mod tests {
 
     #[test]
     fn a_sherpa_package_gets_a_segmented_engine_where_the_build_can_run_it() {
-        let engine = engine_for(package("parakeet_tdt_v3_int8"), 4);
-        if cfg!(feature = "stt-sherpa") {
-            assert!(matches!(engine, Ok(Engine::Segmented(..))));
-        } else {
-            let err = engine.err().expect("refusé sans stt-sherpa").to_string();
-            assert!(err.contains("Parakeet"), "{err}");
+        for (id, name) in [
+            ("parakeet_tdt_v3_int8", "Parakeet"),
+            ("whisper_small_int8", "Whisper small"),
+            ("whisper_large_v3_turbo_int8", "Whisper large-v3-turbo"),
+        ] {
+            let engine = engine_for(package(id), 4);
+            if cfg!(feature = "stt-sherpa") {
+                assert!(matches!(engine, Ok(Engine::Segmented(..))), "{id}");
+            } else {
+                let err = engine.err().expect("refusé sans stt-sherpa").to_string();
+                assert!(err.contains(name), "{err}");
+            }
         }
     }
 

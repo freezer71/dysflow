@@ -5,6 +5,26 @@ use anyhow::Result;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// Le code nu d'une langue de dictée, celui que Whisper et Canary
+/// attendent : `"fr"`, `"fr-FR"`, `"fr_FR"` et `"French"` donnent `"fr"` ; de
+/// même l'anglais, l'espagnol et l'allemand. `"auto"`, `""` ou une langue
+/// inconnue : `None`, le modèle reconnaît alors la langue seul.
+pub fn dictation_code(language: &str) -> Option<&'static str> {
+    let bare = language
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match bare.as_str() {
+        "fr" | "french" => Some("fr"),
+        "en" | "english" => Some("en"),
+        "es" | "spanish" => Some("es"),
+        "de" | "german" => Some("de"),
+        _ => None,
+    }
+}
+
 /// Un reconnaisseur par lot : un énoncé entier en entrée, son texte en sortie.
 pub trait Recognizer: Send + Sync {
     fn load(&self, model_dir: &Path) -> Result<()>;
@@ -174,5 +194,17 @@ mod tests {
             "le Holder charge par lui"
         );
         assert_eq!(holder.memory(), Some(42));
+    }
+
+    #[test]
+    fn auto_lets_whisper_detect() {
+        assert_eq!(dictation_code("auto"), None);
+        assert_eq!(dictation_code(""), None);
+    }
+
+    #[test]
+    fn region_and_names_give_the_bare_code() {
+        assert_eq!(dictation_code("fr-FR"), Some("fr"));
+        assert_eq!(dictation_code("English"), Some("en"));
     }
 }

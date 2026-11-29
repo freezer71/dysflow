@@ -20,6 +20,10 @@ pub const MIN_SPEECH: usize = 4_000;
 pub const MARGIN: usize = 3_200;
 pub const MAX_SEGMENT: usize = 192_000;
 pub const CUT_SEARCH: usize = 48_000;
+/// Ce que Whisper lit d'un énoncé par sherpa-onnx : 2 950 trames de 10 ms
+/// (29,5 s à 16 kHz), le reste est jeté. Un essai vérifie qu'un énoncé de la
+/// découpe, marges comprises, tient dedans.
+pub const WHISPER_MAX_SAMPLES: usize = 472_000;
 
 /// Un énoncé : sa position (en échantillons depuis le début de la dictée) et
 /// son audio. `forced` : il finit sur une coupe forcée, pas sur un silence.
@@ -290,6 +294,14 @@ mod tests {
             out.extend_from_slice(&s.samples);
         }
         out
+    }
+
+    /// Un énoncé, marges comprises, tient dans la fenêtre de Whisper : au-delà,
+    /// sherpa-onnx jetterait la fin sans rien dire. Vérifié à la compilation
+    /// (les quatre valeurs sont des constantes).
+    #[test]
+    fn every_utterance_fits_whisper_s_window() {
+        const { assert!(MAX_SEGMENT + 2 * MARGIN + FRAME < WHISPER_MAX_SAMPLES) };
     }
 
     #[test]

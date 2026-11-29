@@ -8,6 +8,7 @@
 
 pub mod parakeet;
 pub mod vad;
+pub mod whisper;
 
 use crate::stt::segmenter::Segmenter;
 use crate::tts::kokoro::onnx;
@@ -103,6 +104,49 @@ pub fn vad_smoke(model: &Path, samples: &[f32]) -> Result<usize> {
     let mut segments = segmenter.push(samples)?.len();
     segments += usize::from(segmenter.finish()?.is_some());
     Ok(segments)
+}
+
+/// Ce que les essais sur vrai modèle partagent : le dossier d'un modèle sous
+/// `DYSFLOW_MODELS`, et l'échantillon français du dépôt de Parakeet.
+#[cfg(test)]
+pub(crate) mod sample {
+    use super::VAD_SAMPLE_RATE;
+    use std::path::PathBuf;
+
+    /// Le texte que le banc du spike (`bench`, sherpa-onnx 2.0.2, 4 fils,
+    /// lecture d'un bloc) rend pour `test_wavs/fr.wav` du dépôt du paquet. Le
+    /// banc passe l'audio pour du 16 kHz sans le rééchantillonner ; ramené à
+    /// 16 kHz, l'audio donne le même texte.
+    pub const FRENCH_SAMPLE: &str =
+        "Ne vous demandez pas ce que votre pays peut faire pour vous. Demandez-vous plutôt ce que vous pouvez faire pour lui.";
+
+    /// `DYSFLOW_MODELS/<folder>`. Sans la variable, l'essai échoue (jamais à
+    /// vide).
+    pub fn model_dir(folder: &str) -> PathBuf {
+        let models =
+            std::env::var_os("DYSFLOW_MODELS").expect("DYSFLOW_MODELS : le dossier des modèles");
+        PathBuf::from(models).join(folder)
+    }
+
+    /// `DYSFLOW_MODELS/parakeet_tdt_v3_int8/test_wavs/fr.wav`, ramené à
+    /// 16 kHz. Sans le fichier, l'essai échoue.
+    pub fn french() -> Vec<f32> {
+        let dir = model_dir("parakeet_tdt_v3_int8");
+        let wav = dir.join("test_wavs").join("fr.wav");
+        assert!(
+            wav.is_file(),
+            "pas de test_wavs/fr.wav dans {}",
+            dir.display()
+        );
+        let wave = sherpa_onnx::Wave::read(wav.to_str().unwrap()).expect("fr.wav illisible");
+        // Le fichier du dépôt est à 22,05 kHz : ramené aux 16 kHz que
+        // `Recognizer` demande, comme sherpa-onnx le ferait lui-même.
+        assert_eq!(wave.sample_rate(), 22_050);
+        let resampler =
+            sherpa_onnx::LinearResampler::create(wave.sample_rate(), VAD_SAMPLE_RATE as i32)
+                .unwrap();
+        resampler.resample(wave.samples(), true)
+    }
 }
 
 #[cfg(test)]

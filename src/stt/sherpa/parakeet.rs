@@ -193,34 +193,16 @@ mod tests {
         assert!(err.to_string().contains("Parakeet"), "{err}");
     }
 
-    /// Le texte que le banc du spike (`bench`, sherpa-onnx 2.0.2, 4 fils,
-    /// lecture d'un bloc) rend pour `test_wavs/fr.wav` du dépôt du paquet. Le
-    /// banc passe l'audio pour du 16 kHz sans le rééchantillonner ; ramené à
-    /// 16 kHz, l'audio donne le même texte.
-    const FRENCH_SAMPLE: &str =
-        "Ne vous demandez pas ce que votre pays peut faire pour vous. Demandez-vous plutôt ce que vous pouvez faire pour lui.";
+    use crate::stt::sherpa::sample::FRENCH_SAMPLE;
 
     /// Le vrai modèle, `DYSFLOW_MODELS/parakeet_tdt_v3_int8/`, et le
     /// `test_wavs/fr.wav` du dépôt ramené à 16 kHz. Sans la variable ou sans
     /// le modèle, l'essai échoue (jamais à vide).
     fn french_sample() -> (PathBuf, Vec<f32>) {
-        let models =
-            std::env::var_os("DYSFLOW_MODELS").expect("DYSFLOW_MODELS : le dossier des modèles");
-        let dir = PathBuf::from(models).join("parakeet_tdt_v3_int8");
-        let wav = dir.join("test_wavs").join("fr.wav");
-        assert!(
-            wav.is_file(),
-            "pas de test_wavs/fr.wav dans {}",
-            dir.display()
-        );
-        let wave = sherpa_onnx::Wave::read(wav.to_str().unwrap()).expect("fr.wav illisible");
-        // Le fichier du dépôt est à 22,05 kHz : ramené aux 16 kHz que
-        // `Recognizer` demande, comme sherpa-onnx le ferait lui-même.
-        assert_eq!(wave.sample_rate(), 22_050);
-        let resampler =
-            sherpa_onnx::LinearResampler::create(wave.sample_rate(), VAD_SAMPLE_RATE as i32)
-                .unwrap();
-        (dir, resampler.resample(wave.samples(), true))
+        (
+            crate::stt::sherpa::sample::model_dir("parakeet_tdt_v3_int8"),
+            crate::stt::sherpa::sample::french(),
+        )
     }
 
     /// Lancés par `scripts/ort-gate.sh` quand `DYSFLOW_MODELS` est posé, ou
