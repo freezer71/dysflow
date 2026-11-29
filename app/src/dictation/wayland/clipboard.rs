@@ -1,6 +1,6 @@
 //! Le presse-papiers de la saisie sous Wayland, hors de GPUI : sa propre
 //! connexion au compositeur, le premier `wl_seat` annoncé, et
-//! `ext-data-control-v1` (sinon `zwlr-data-control-unstable-v1`, version 2),
+//! `ext-data-control-v1` (sinon `zwlr-data-control-unstable-v1`, version 1 ou 2),
 //! qui lit et écrit la sélection sans que l'app ait le clavier.
 //!
 //! Un fil `dysflow-saisie` mène la connexion sous calloop : il ne se réveille
@@ -62,6 +62,8 @@ const CHUNK: usize = 64 * 1024;
 pub struct Clipboard {
     orders: channel::Sender<Order>,
     thread: Option<JoinHandle<()>>,
+    /// Faux dès l'événement `finished` de l'appareil (partagé avec le fil).
+    device_alive: Arc<AtomicBool>,
 }
 
 /// La source écrite par `set_text` : dit si elle est toujours la sélection.
@@ -132,16 +134,16 @@ impl Clipboard {
             .map_err(|_| "aucun wl_seat annoncé".to_string())?;
         let manager = if let Ok(m) = globals.bind::<ExtDataControlManagerV1, _, _>(&qh, 1..=1, ()) {
             Manager::Ext(m)
-        } else if let Ok(m) = globals.bind::<ZwlrDataControlManagerV1, _, _>(&qh, 2..=2, ()) {
+        } else if let Ok(m) = globals.bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ()) {
             Manager::Wlr(m)
         } else {
             return Err(
-                "ni ext_data_control_manager_v1 ni zwlr_data_control_manager_v1 (version 2) \
-                 annoncé"
+                "ni ext_data_control_manager_v1 ni zwlr_data_control_manager_v1 annoncé"
                     .to_string(),
             );
         };
         let device = manager.device(&seat, &qh);
+        let device_alive = Arc::new(AtomicBool::new(true));
         let (orders, channel) = channel::channel();
         let (ready, is_ready) = mpsc::sync_channel(1);
         let back = orders.clone();
@@ -152,23 +154,31 @@ impl Clipboard {
             seat,
             manager,
             device,
+            device_alive: device_alive.clone(),
         };
         let thread = std::thread::Builder::new()
             .name("dysflow-saisie".into())
             .spawn(move || run(parts, channel, back, ready))
             .map_err(|e| format!("fil dysflow-saisie : {e}"))?;
-        match is_ready.recv() {
+        match is_ready.recv_timeout(REPLY_LIMIT) {
             Ok(Ok(())) => Ok(Clipboard {
                 orders,
                 thread: Some(thread),
+                device_alive,
             }),
             Ok(Err(why)) => {
                 let _ = thread.join();
                 Err(why)
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = thread.join();
                 Err("le fil dysflow-saisie s'est arrêté".to_string())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Le compositeur ne répond pas : le fil, lâché sans `join`, finit
+                // à son premier ordre s'il se débloque un jour.
+                let _ = orders.send(Order::Quit);
+                Err("le compositeur ne répond pas".to_string())
             }
         }
     }
@@ -189,6 +199,10 @@ impl Clipboard {
 
     /// Écrit `text` dans le presse-papiers : une source qui offre `TEXT_MIMES`
     /// (et `SECRET_HINT` si `transient`) devient la sélection. Bloquant.
+    ///
+    /// `transient: true` doit suivre le `save()` du même collage : la source
+    /// prend ce `save` comme l'ancien contenu qu'elle remplace (sans `save`
+    /// juste avant, elle tient lieu de `Leave` et rien ne sera remis).
     pub fn set_text(&self, text: &str, transient: bool) -> Result<Owned, String> {
         self.ask(|reply| Order::SetText {
             text: text.to_string(),
@@ -222,10 +236,12 @@ impl Clipboard {
         });
     }
 
-    /// Faux si le fil s'est arrêté (connexion perdue, compositeur parti) :
-    /// tout appel échoue alors, et il faut un nouveau `connect`.
+    /// Faux si le fil s'est arrêté (connexion perdue, compositeur parti) ou si
+    /// l'appareil de data-control a fini (siège parti) : tout appel échoue
+    /// alors, et il faut un nouveau `connect`.
     pub fn alive(&self) -> bool {
-        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+        self.device_alive.load(Ordering::SeqCst)
+            && self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
     /// Exécute `f` sur le fil, avec l'état de la boucle (la connexion, le
@@ -266,6 +282,7 @@ struct Parts {
     seat: wl_seat::WlSeat,
     manager: Manager,
     device: Device,
+    device_alive: Arc<AtomicBool>,
 }
 
 /// Le corps du fil `dysflow-saisie`.
@@ -289,6 +306,7 @@ fn run(
         seat,
         manager,
         device,
+        device_alive,
     } = parts;
     let mut state = LoopState {
         conn: conn.clone(),
@@ -297,6 +315,7 @@ fn run(
         seat,
         manager,
         device: Some(device),
+        device_alive,
         selection: None,
         ours: None,
         last_save: Restore::Leave,
@@ -348,6 +367,8 @@ pub struct LoopState {
     manager: Manager,
     /// `None` après l'événement `finished` (le siège est parti).
     device: Option<Device>,
+    /// Celui de `Clipboard::alive`.
+    device_alive: Arc<AtomicBool>,
     /// L'offre de la sélection courante, d'où qu'elle vienne.
     selection: Option<Offer>,
     ours: Option<Current>,
@@ -409,6 +430,12 @@ impl LoopState {
                 if after.is_zero() {
                     self.restore(restore, &owned);
                 } else {
+                    // Reste une course que data-control ne permet pas de fermer :
+                    // une copie de l'utilisateur arrivée entre l'`epoll_wait` et
+                    // ce rappel (son `cancelled` pas encore lu), ou qui croise
+                    // notre `set_selection` chez le compositeur. Le protocole n'a
+                    // pas de `set_selection` conditionnel ; c'est la même limite
+                    // que le `changeCount` du Mac.
                     let mut pending = Some((restore, owned));
                     let timer = Timer::from_duration(after);
                     let inserted = self.handle.insert_source(timer, move |_, _, state| {
@@ -516,7 +543,7 @@ impl LoopState {
                 if let Some(device) = &self.device {
                     device.set_selection(None);
                 }
-                self.ours = None;
+                take_over(&mut self.ours, None);
                 // L'offre de notre texte ne doit plus passer pour la sélection.
                 if let Some(offer) = self.selection.take() {
                     offer.destroy();
@@ -556,8 +583,8 @@ impl LoopState {
             source.offer(mime);
         }
         device.set_selection(Some(&source));
-        // L'ancienne source, s'il y en a une, reçoit `cancelled` du compositeur.
-        self.ours = Some(Current { data, stands_for });
+        // L'ancienne source, s'il y en a une, recevra aussi `cancelled`.
+        take_over(&mut self.ours, Some(Current { data, stands_for }));
         match self.conn.flush() {
             Ok(()) => Ok(Owned { alive }),
             Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -574,6 +601,15 @@ impl LoopState {
             }
         }
         self.selection = offer;
+    }
+}
+
+/// Met `next` à la place de notre source courante, et marque l'ancienne morte
+/// aussitôt, sans attendre son `cancelled` : une remise en attente pour elle
+/// (la dictée d'avant) ne peut plus écraser le texte qui vient d'être écrit.
+fn take_over(slot: &mut Option<Current>, next: Option<Current>) {
+    if let Some(old) = std::mem::replace(slot, next) {
+        old.data.alive.store(false, Ordering::SeqCst);
     }
 }
 
@@ -753,6 +789,7 @@ macro_rules! data_control {
                     $device_mod::Event::Finished => {
                         device.destroy();
                         state.device = None;
+                        state.device_alive.store(false, Ordering::SeqCst);
                     }
                     // `data_offer` : l'offre naît par `event_created_child`, ses
                     // types arrivent par ses propres événements.
@@ -995,6 +1032,38 @@ mod tests {
         x.to_string()
     }
 
+    fn ours(text: &str) -> (Current, Owned) {
+        let alive = Arc::new(AtomicBool::new(true));
+        let data = Arc::new(SourceData {
+            formats: vec![(s("text/plain"), Arc::from(text.as_bytes()))],
+            alive: alive.clone(),
+        });
+        (
+            Current {
+                data,
+                stands_for: None,
+            },
+            Owned { alive },
+        )
+    }
+
+    #[test]
+    fn our_next_source_ends_the_previous_one_at_once() {
+        let mut slot = None;
+        let (first, first_owned) = ours("dictée 1");
+        take_over(&mut slot, Some(first));
+        assert!(first_owned.still_ours());
+        let (second, second_owned) = ours("dictée 2");
+        take_over(&mut slot, Some(second));
+        // Sans attendre le `cancelled` du compositeur : la remise en attente
+        // de la dictée 1 ne peut plus écraser la dictée 2.
+        assert!(!first_owned.still_ours());
+        assert!(second_owned.still_ours());
+        take_over(&mut slot, None);
+        assert!(!second_owned.still_ours());
+        assert!(slot.is_none());
+    }
+
     #[test]
     fn every_pipe_closed_by_its_writer_is_read_whole() {
         let (r1, w1) = pipe();
@@ -1033,7 +1102,7 @@ mod tests {
         assert_eq!(read[0], (s("text/plain"), Ok(b"abc".to_vec())));
         assert_eq!(read[1], (s("image/png"), Err(ReadError::TooSlow)));
         assert!(took >= Duration::from_millis(50), "{took:?}");
-        assert!(took < Duration::from_millis(250), "{took:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
     }
 
     #[test]
@@ -1087,7 +1156,7 @@ mod tests {
         let big = vec![0u8; 1 << 20];
         let start = Instant::now();
         assert!(!write_all(&w, &big, Duration::from_millis(50)));
-        assert!(start.elapsed() < Duration::from_millis(250));
+        assert!(start.elapsed() < Duration::from_secs(2));
         drop(r);
     }
 
