@@ -317,8 +317,9 @@ mod tests {
     }
 
     /// Une mesure (Ruling 13) : le temps d'un appel à `transcribe` pour 0,3,
-    /// 1, 3 et 12 s d'audio (le début de fr.wav, répété bout à bout pour
-    /// 12 s), sur small, turbo et Parakeet int8 en repère, 4 fils, après
+    /// 1, 3 et 12 s d'audio (le début de fr.wav ; pour 12 s, fr.wav répété
+    /// avec une demi-seconde de silence entre deux phrases, comme une
+    /// dictée), sur small, turbo et Parakeet int8 en repère, 4 fils, après
     /// `warm_up`. Cinq appels par longueur : le plus court, le médian et le
     /// plus long sont imprimés. C'est elle qui dit si Whisper peut relire un
     /// énoncé en cours (`Recognizer::rereads`).
@@ -326,8 +327,8 @@ mod tests {
     #[ignore = "demande les modèles (DYSFLOW_MODELS) et la bibliothèque de sherpa-onnx"]
     fn cost_per_call_by_audio_length() {
         use crate::stt::sherpa::parakeet::ParakeetSherpa;
-        let sample = french();
         let rate = VAD_SAMPLE_RATE as usize;
+        let sample = [french(), vec![0.0; rate / 2]].concat();
         let lengths: Vec<(&str, Vec<f32>)> = [
             ("0,3 s", rate * 3 / 10),
             ("1 s", rate),
@@ -485,6 +486,27 @@ mod tests {
         ] {
             assert_eq!(heard_or_nothing(dictated), dictated);
         }
+    }
+
+    #[test]
+    fn words_around_a_parenthesis_are_kept() {
+        assert_eq!(heard_or_nothing("Il (le chat) dort"), "Il (le chat) dort");
+    }
+
+    #[test]
+    fn a_number_alone_is_kept() {
+        assert_eq!(heard_or_nothing("12"), "12");
+    }
+
+    /// Le coût accepté du Ruling 7 : une parenthèse ouverte jamais fermée
+    /// cache tout ce qui la suit, comme une invention « (Bruit… » coupée.
+    /// Une dictée qui commence ainsi est perdue en entier.
+    #[test]
+    fn an_unclosed_opening_parenthesis_hides_the_whole_dictation_accepted_cost() {
+        assert_eq!(heard_or_nothing("(Il dort"), "");
+        assert_eq!(heard_or_nothing("[Il dort"), "");
+        // Un mot avant l'ouvrante garde tout le texte.
+        assert_eq!(heard_or_nothing("Il dort (ou pas"), "Il dort (ou pas");
     }
 
     /// Dans l'enfant : le dossier du modèle et le nombre d'échantillons du
