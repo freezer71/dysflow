@@ -18,6 +18,7 @@ use dysflow::stt::dictation::Event;
 use gpui::{App, AppContext, ClipboardItem, Context, Entity, Subscription, Task, WindowHandle};
 
 use crate::dictation::audio::{Spectrum, BANDS};
+use crate::dictation::deliver::{Deliverer, Delivery};
 use crate::dictation::engine::{DictationEngine, ModelState, Running, MODEL_ID};
 use crate::dictation::flow::{Effect, Flow, Input, Phase};
 use crate::dictation::mic::{Capture, MicErrorSink, MicSink, Microphone};
@@ -41,10 +42,14 @@ pub const LEVELS_EVERY: Duration = Duration::from_micros(16_667);
 pub type OpenPill = Box<dyn Fn(&mut App) -> Result<WindowHandle<PillView>, String>>;
 
 /// Ce que la pilule demande à ce système : le presse-papiers est-il à portée
-/// sans clic (`clipboard_reachable`), et comment ouvrir sa fenêtre. Les
-/// essais passent une ouverture sur la plateforme de test de GPUI.
+/// sans clic (`clipboard_reachable`), le moyen de saisie qui remet le texte
+/// là où il ne l'est pas (`deliverer`, Wayland), et comment ouvrir sa
+/// fenêtre. Les essais passent une ouverture sur la plateforme de test de
+/// GPUI et une doublure du moyen de saisie.
 pub struct PillPlatform {
     pub clipboard_reachable: bool,
+    /// `None` : sous Wayland, le texte attend « Copier » dans la pilule.
+    pub deliverer: Option<Arc<dyn Deliverer>>,
     pub open: OpenPill,
 }
 
@@ -54,6 +59,7 @@ pub fn for_this_system() -> PillPlatform {
     let wayland = std::env::var("WAYLAND_DISPLAY").ok();
     PillPlatform {
         clipboard_reachable: clipboard_reachable(std::env::consts::OS, wayland.as_deref()),
+        deliverer: None,
         open: Box::new(crate::dictation::window::open),
     }
 }
@@ -202,7 +208,11 @@ impl DictationController {
             }
         });
         Self {
-            flow: Flow::new(platform.clipboard_reachable),
+            flow: if platform.deliverer.is_some() {
+                Flow::new(platform.clipboard_reachable).delivering()
+            } else {
+                Flow::new(platform.clipboard_reachable)
+            },
             requests,
             session,
             engine,
@@ -236,17 +246,28 @@ impl DictationController {
     }
 
     /// « Copier la dernière dictée » : écrite tout de suite là où le
-    /// presse-papiers est à portée ; sous Wayland, la pilule s'ouvre avec le
-    /// texte et « Copier » (le compositeur exige un clic dans l'app).
+    /// presse-papiers est à portée ; sous Wayland, par le moyen de saisie,
+    /// et s'il ne peut pas, la pilule s'ouvre avec le texte et « Copier »
+    /// (le compositeur exige un clic dans l'app).
     pub fn copy_last(&mut self, cx: &mut Context<Self>) {
         let Some(text) = self.requests.read(cx).last_dictation().map(str::to_owned) else {
             return;
         };
         if self.platform.clipboard_reachable {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-        } else {
-            self.input(Input::Hold(text), cx);
+            return;
         }
+        let Some(deliverer) = self.platform.deliverer.clone() else {
+            self.input(Input::Hold(text), cx);
+            return;
+        };
+        let copy = cx.background_spawn(deliverer.copy(text.clone()));
+        cx.spawn(async move |this, cx| {
+            if !copy.await {
+                let _ = this.update(cx, |this, cx| this.input(Input::Hold(text), cx));
+            }
+        })
+        .detach();
     }
 
     fn input(&mut self, input: Input, cx: &mut Context<Self>) {
@@ -292,11 +313,44 @@ impl DictationController {
                 })
                 .detach();
             }
+            Effect::Deliver(text) => self.deliver(text, cx),
             Effect::Remember(text) => {
                 self.requests
                     .update(cx, |r, cx| r.set_last_dictation(Some(text), cx));
             }
         }
+    }
+
+    /// Remet le texte : une fenêtre de l'app (hors pilule) a le clavier,
+    /// GPUI peut écrire et Ctrl+V irait à Dysflow, le texte est seulement
+    /// copié (parité Mac `ownWindow`) ; sinon le moyen de saisie le colle,
+    /// hors du fil de l'interface. Sa réponse d'une dictée annulée
+    /// entre-temps est ignorée, comme les messages du moteur.
+    fn deliver(&mut self, text: String, cx: &mut Context<Self>) {
+        let pill = self.pill.as_ref().map(|p| p.handle.window_id());
+        if cx
+            .active_window()
+            .is_some_and(|w| Some(w.window_id()) != pill)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.input(Input::Delivered(Delivery::Copied), cx);
+            return;
+        }
+        let Some(deliverer) = self.platform.deliverer.clone() else {
+            self.input(Input::Delivered(Delivery::Unreachable), cx);
+            return;
+        };
+        let n = self.dictation;
+        let pasted = cx.background_spawn(deliverer.paste(text));
+        cx.spawn(async move |this, cx| {
+            let outcome = pasted.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.dictation == n {
+                    this.input(Input::Delivered(outcome), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Ouvre la pilule ; déjà ouverte, rien. Une pilule qui part est fermée

@@ -5,6 +5,8 @@
 //! pilule dessine `phase()` et `transcript()`.
 
 use dysflow::stt::dictation::Event;
+
+use crate::dictation::deliver::Delivery;
 use std::time::Duration;
 
 /// Le message « Texte copié » reste affiché ce temps.
@@ -25,6 +27,9 @@ pub enum Phase {
     Finishing,
     /// Le texte reste dans la pilule avec « Copier » (le plancher Wayland).
     Holding(String),
+    /// La pilule partie, le texte est remis au moyen de saisie (Wayland) ;
+    /// sa réponse arrive en `Input::Delivered`.
+    Delivering,
     Notice(String),
     Failed(String),
 }
@@ -60,6 +65,8 @@ pub enum Input {
     /// dans l'app (Wayland) : le texte s'ouvre dans la pilule, avec
     /// « Copier ». Sans effet pendant une dictée.
     Hold(String),
+    /// La réponse du moyen de saisie à `Effect::Deliver`.
+    Delivered(Delivery),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,10 +82,19 @@ pub enum Effect {
     WriteClipboard(String),
     After(Duration, u64),
     Remember(String),
+    /// Remettre le texte au moyen de saisie (Wayland) : il le colle, ou le
+    /// copie ; la réponse revient en `Input::Delivered`.
+    Deliver(String),
 }
 
 pub struct Flow {
     clipboard_reachable: bool,
+    /// Sans presse-papiers à portée, le texte va au moyen de saisie au lieu
+    /// d'attendre « Copier » dans la pilule (`Flow::delivering`).
+    delivering: bool,
+    /// Le texte remis, gardé jusqu'à `Delivered` : la pilule le reprend si
+    /// rien n'a pu s'écrire.
+    delivered: Option<String>,
     phase: Phase,
     transcript: Transcript,
     /// Le dernier numéro de minuterie donné ; une minuterie d'un autre numéro
@@ -105,6 +121,8 @@ impl Flow {
     pub fn new(clipboard_reachable: bool) -> Self {
         Flow {
             clipboard_reachable,
+            delivering: false,
+            delivered: None,
             phase: Phase::Hidden,
             transcript: Transcript::default(),
             serial: 0,
@@ -120,6 +138,13 @@ impl Flow {
             latency: None,
             memory: None,
         }
+    }
+
+    /// Sans presse-papiers à portée, le texte est remis au moyen de saisie
+    /// (`Effect::Deliver`) au lieu d'attendre « Copier ».
+    pub fn delivering(mut self) -> Self {
+        self.delivering = true;
+        self
     }
 
     pub fn phase(&self) -> &Phase {
@@ -232,6 +257,7 @@ impl Flow {
                 }
                 _ => vec![],
             },
+            Input::Delivered(d) => self.delivered(d),
         }
     }
 
@@ -257,7 +283,9 @@ impl Flow {
                 vec![Effect::StopMic, Effect::CancelEngine, Effect::Hide]
             }
             Phase::Listening => self.stop(),
-            Phase::Finishing => vec![],
+            // Le texte est déjà parti vers l'app : il n'y a plus rien à
+            // annuler, la réponse du moyen de saisie finit la dictée.
+            Phase::Finishing | Phase::Delivering => vec![],
         }
     }
 
@@ -276,7 +304,7 @@ impl Flow {
     }
 
     fn cancel(&mut self) -> Vec<Effect> {
-        if self.phase == Phase::Hidden {
+        if matches!(self.phase, Phase::Hidden | Phase::Delivering) {
             return vec![];
         }
         let mut out = self.remember();
@@ -414,6 +442,15 @@ impl Flow {
         }
         self.kept = true;
         let mut out = vec![Effect::Remember(text.clone())];
+        if !self.clipboard_reachable && self.delivering {
+            // La pilule est partie : le texte va à l'app ; la panne du micro
+            // attend la réponse (`delivered`).
+            self.mic_failure = failure;
+            self.delivered = Some(text.clone());
+            self.phase = Phase::Delivering;
+            out.push(Effect::Deliver(text));
+            return out;
+        }
         if !self.clipboard_reachable {
             // Le texte attend « Copier » : la panne ne le chasse pas.
             self.phase = Phase::Holding(text);
@@ -432,6 +469,40 @@ impl Flow {
                 out.insert(0, Effect::Show);
                 out.extend(self.notice());
                 out
+            }
+        }
+    }
+}
+
+impl Flow {
+    /// La réponse du moyen de saisie : collé, rien à dire (sauf la panne du
+    /// micro) ; copié, le message « Texte copié » ; rien d'écrit, la pilule
+    /// garde le texte avec « Copier ». Hors de `Delivering`, sans effet.
+    fn delivered(&mut self, d: Delivery) -> Vec<Effect> {
+        if self.phase != Phase::Delivering {
+            return vec![];
+        }
+        let failure = self.mic_failure.take();
+        let text = self.delivered.take().unwrap_or_default();
+        match (d, failure) {
+            (Delivery::Pasted, None) => {
+                self.phase = Phase::Hidden;
+                vec![Effect::Hide]
+            }
+            (Delivery::Pasted, Some(failure)) => self.fail(failure, vec![]),
+            (Delivery::Copied, None) => {
+                let mut out = vec![Effect::Show];
+                out.extend(self.notice());
+                out
+            }
+            (Delivery::Copied, Some(failure)) => {
+                let message = dysflow::tr!(en = "{}. {}", fr = "{}. {}", failure, copied());
+                self.fail(message, vec![])
+            }
+            // Le texte prime sur la panne, comme sans moyen de saisie.
+            (Delivery::Unreachable, _) => {
+                self.phase = Phase::Holding(text);
+                vec![Effect::Show]
             }
         }
     }
@@ -589,6 +660,184 @@ mod tests {
             assert!(matches!(copied[2], Effect::After(d, _) if d == NOTICE));
             assert!(matches!(f.phase(), Phase::Notice(_)));
         });
+    }
+
+    /// Une dictée Wayland qui sait remettre son texte, à l'écoute.
+    fn delivering_listening() -> Flow {
+        let mut f = Flow::new(false).delivering();
+        f.input(Input::Toggle);
+        f.input(Input::Engine(Event::Ready));
+        assert_eq!(f.phase(), &Phase::Listening);
+        f
+    }
+
+    /// … jusqu'à la remise de « bonjour » (second appui, fin, fermeture).
+    fn delivering_bonjour() -> (Flow, Vec<Effect>) {
+        let mut f = delivering_listening();
+        let n = timer_of(&f.input(Input::Toggle));
+        assert_eq!(f.input(Input::Finished(Ok("bonjour".into()))), vec![]);
+        let end = f.input(Input::Timer(n));
+        (f, end)
+    }
+
+    #[test]
+    fn a_delivering_flow_hands_the_text_to_the_deliverer_after_the_pill_closes() {
+        let mut f = delivering_listening();
+        let n = timer_of(&f.input(Input::Toggle));
+        assert_eq!(
+            f.input(Input::Finished(Ok("bonjour".into()))),
+            vec![],
+            "rien avant la fermeture de la pilule"
+        );
+        let end = f.input(Input::Timer(n));
+        assert_eq!(
+            end,
+            vec![
+                Effect::Remember("bonjour".into()),
+                Effect::Deliver("bonjour".into())
+            ]
+        );
+        assert_eq!(f.phase(), &Phase::Delivering);
+    }
+
+    #[test]
+    fn a_pasted_delivery_ends_without_a_word() {
+        let (mut f, _) = delivering_bonjour();
+        assert_eq!(
+            f.input(Input::Delivered(Delivery::Pasted)),
+            vec![Effect::Hide]
+        );
+        assert_eq!(f.phase(), &Phase::Hidden);
+        // Une seconde remise n'a plus d'effet.
+        assert_eq!(f.input(Input::Delivered(Delivery::Pasted)), vec![]);
+    }
+
+    #[test]
+    fn a_copied_delivery_says_the_text_is_copied() {
+        with_ui_lang(UiLang::Fr, || {
+            let (mut f, _) = delivering_bonjour();
+            let out = f.input(Input::Delivered(Delivery::Copied));
+            assert_eq!(out.len(), 2, "{out:?}");
+            assert_eq!(out[0], Effect::Show);
+            assert!(matches!(out[1], Effect::After(d, _) if d == NOTICE));
+            assert_eq!(
+                f.phase(),
+                &Phase::Notice("Texte copié : Ctrl+V pour le coller".into())
+            );
+            assert_eq!(f.input(Input::Timer(timer_of(&out))), vec![Effect::Hide]);
+            assert_eq!(f.phase(), &Phase::Hidden);
+        });
+    }
+
+    #[test]
+    fn an_unreachable_delivery_keeps_the_text_in_the_pill() {
+        with_ui_lang(UiLang::Fr, || {
+            let (mut f, _) = delivering_bonjour();
+            assert_eq!(
+                f.input(Input::Delivered(Delivery::Unreachable)),
+                vec![Effect::Show]
+            );
+            assert_eq!(f.phase(), &Phase::Holding("bonjour".into()));
+            let copied = f.input(Input::Copied);
+            assert_eq!(copied[0], Effect::Show);
+            assert_eq!(copied[1], Effect::WriteClipboard("bonjour".into()));
+            assert!(matches!(copied[2], Effect::After(d, _) if d == NOTICE));
+            assert_eq!(
+                f.phase(),
+                &Phase::Notice("Texte copié : Ctrl+V pour le coller".into())
+            );
+        });
+    }
+
+    #[test]
+    fn toggles_and_cancels_while_delivering_change_nothing() {
+        let (mut f, _) = delivering_bonjour();
+        assert_eq!(f.input(Input::Toggle), vec![]);
+        assert_eq!(f.phase(), &Phase::Delivering);
+        assert_eq!(f.input(Input::Cancel), vec![]);
+        assert_eq!(f.phase(), &Phase::Delivering);
+        assert_eq!(f.input(Input::Hold("autre".into())), vec![]);
+        assert_eq!(f.phase(), &Phase::Delivering);
+        // La remise arrive toujours.
+        assert_eq!(
+            f.input(Input::Delivered(Delivery::Pasted)),
+            vec![Effect::Hide]
+        );
+    }
+
+    #[test]
+    fn a_mic_failure_then_a_delivery_still_says_the_failure() {
+        with_ui_lang(UiLang::Fr, || {
+            let lost = || {
+                let mut f = delivering_listening();
+                let n = timer_of(&f.input(Input::MicFailed("Aucun micro branché".into())));
+                f.input(Input::Finished(Ok("Bonjour".into())));
+                let end = f.input(Input::Timer(n));
+                assert_eq!(
+                    end,
+                    vec![
+                        Effect::Remember("Bonjour".into()),
+                        Effect::Deliver("Bonjour".into())
+                    ]
+                );
+                assert_eq!(f.phase(), &Phase::Delivering);
+                f
+            };
+
+            let mut f = lost();
+            let out = f.input(Input::Delivered(Delivery::Copied));
+            assert_eq!(out[0], Effect::Show);
+            assert!(matches!(out[1], Effect::After(d, _) if d == FAILURE));
+            assert_eq!(
+                f.phase(),
+                &Phase::Failed("Aucun micro branché. Texte copié : Ctrl+V pour le coller".into())
+            );
+
+            let mut f = lost();
+            let out = f.input(Input::Delivered(Delivery::Pasted));
+            assert_eq!(out[0], Effect::Show);
+            assert!(matches!(out[1], Effect::After(d, _) if d == FAILURE));
+            assert_eq!(f.phase(), &Phase::Failed("Aucun micro branché".into()));
+
+            let mut f = lost();
+            assert_eq!(
+                f.input(Input::Delivered(Delivery::Unreachable)),
+                vec![Effect::Show]
+            );
+            assert_eq!(f.phase(), &Phase::Holding("Bonjour".into()));
+
+            // La dictée suivante n'hérite pas de la panne.
+            f.input(Input::Toggle);
+            f.input(Input::Engine(Event::Ready));
+            let n = timer_of(&f.input(Input::Toggle));
+            f.input(Input::Finished(Ok("b".into())));
+            f.input(Input::Timer(n));
+            assert_eq!(
+                f.input(Input::Delivered(Delivery::Pasted)),
+                vec![Effect::Hide]
+            );
+        });
+    }
+
+    #[test]
+    fn without_delivering_wayland_keeps_the_copy_button() {
+        let mut f = listening(false);
+        let n = timer_of(&f.input(Input::Toggle));
+        f.input(Input::Finished(Ok("bonjour".into())));
+        let end = f.input(Input::Timer(n));
+        assert_eq!(end, vec![Effect::Show, Effect::Remember("bonjour".into())]);
+        assert_eq!(f.phase(), &Phase::Holding("bonjour".into()));
+        assert_eq!(f.input(Input::Delivered(Delivery::Pasted)), vec![]);
+        assert_eq!(f.phase(), &Phase::Holding("bonjour".into()));
+        // Là où le presse-papiers est à portée, `delivering` ne change rien.
+        let mut f = Flow::new(true).delivering();
+        f.input(Input::Toggle);
+        f.input(Input::Engine(Event::Ready));
+        let n = timer_of(&f.input(Input::Toggle));
+        f.input(Input::Finished(Ok("bonjour".into())));
+        let end = f.input(Input::Timer(n));
+        assert!(end.contains(&Effect::WriteClipboard("bonjour".into())));
+        assert!(!end.iter().any(|e| matches!(e, Effect::Deliver(_))));
     }
 
     #[test]

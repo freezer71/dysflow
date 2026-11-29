@@ -18,13 +18,14 @@ use dysflow::reader::command::Command;
 use dysflow::reader::handle::{ReaderHandle, Request};
 use dysflow::stt::dictation::Event;
 use dysflow_app::dictation::controller::{clipboard_reachable, DictationController, PillPlatform};
+use dysflow_app::dictation::deliver::{Deliverer, Delivery, FakeDeliverer};
 use dysflow_app::dictation::engine::{FakeEngine, ModelState};
 use dysflow_app::dictation::flow::Phase;
 use dysflow_app::dictation::mic::{Capture, MicError, MicErrorSink, MicSink, Microphone};
 use dysflow_app::dictation::pill::PillEvent;
 use dysflow_app::dictation::{window, DictationRequest, DictationRequests};
 use dysflow_app::session::Session;
-use gpui::{AppContext, Entity, TestAppContext};
+use gpui::{AppContext, EmptyView, Entity, TestAppContext};
 
 /// Le micro factice : chaque ouverture pousse un tampon fixe de zéros (un
 /// dixième de seconde à 16 kHz), compte les écoutes ouvertes, et garde le
@@ -114,7 +115,7 @@ fn rig_with(
     engine: Arc<FakeEngine>,
     clipboard: bool,
 ) -> Rig {
-    rig_full(cx, session, engine, clipboard, true)
+    rig_full(cx, session, engine, clipboard, true, None)
 }
 
 /// `pill_opens` faux : l'ouverture de la pilule échoue (le compositeur la
@@ -125,6 +126,7 @@ fn rig_full(
     engine: Arc<FakeEngine>,
     clipboard: bool,
     pill_opens: bool,
+    deliverer: Option<Arc<dyn Deliverer>>,
 ) -> Rig {
     set_ui_lang(UiLang::Fr);
     // Le moteur factice livre ses événements depuis son propre fil, comme le
@@ -140,6 +142,7 @@ fn rig_full(
     let counted = Rc::clone(&opened);
     let platform = PillPlatform {
         clipboard_reachable: clipboard,
+        deliverer,
         // La vraie ouverture, sur la plateforme de test : aucune fenêtre réelle.
         open: Box::new(move |cx| {
             counted.set(counted.get() + 1);
@@ -175,6 +178,19 @@ fn rig_full(
 
 fn rig(cx: &mut TestAppContext, clipboard: bool) -> Rig {
     rig_with(cx, silent_session(), speaking_engine(), clipboard)
+}
+
+/// Wayland (presse-papiers hors de portée), avec un moyen de saisie.
+fn rig_delivering(cx: &mut TestAppContext, deliverer: &Arc<FakeDeliverer>) -> Rig {
+    let deliverer: Arc<dyn Deliverer> = deliverer.clone();
+    rig_full(
+        cx,
+        silent_session(),
+        speaking_engine(),
+        false,
+        true,
+        Some(deliverer),
+    )
 }
 
 impl Rig {
@@ -326,6 +342,117 @@ fn on_wayland_copy_last_opens_the_pill_with_the_text(cx: &mut TestAppContext) {
     pill.update(cx, |_, cx| cx.emit(PillEvent::Copy));
     cx.run_until_parked();
     assert_eq!(clipboard(cx).as_deref(), Some("Déjà dit."));
+}
+
+#[gpui::test]
+fn under_wayland_the_dictation_is_pasted_by_the_deliverer(cx: &mut TestAppContext) {
+    let fake = FakeDeliverer::new(Delivery::Pasted, true);
+    let rig = rig_delivering(cx, &fake);
+    rig.listening(cx);
+    rig.press(cx);
+    rig.settle(cx, "le collage", |_, _| !fake.pasted().is_empty());
+    rig.settle(cx, "la fin, sans pilule", |r, cx| {
+        r.phase(cx) == Phase::Hidden && cx.windows().is_empty()
+    });
+    assert_eq!(fake.pasted(), vec!["Bonjour".to_string()]);
+    assert!(fake.copied().is_empty());
+    assert_eq!(
+        rig.opened.get(),
+        1,
+        "aucune pilule rouverte après le collage"
+    );
+    assert!(rig.controller.read_with(cx, |c, _| c.pill()).is_none());
+    assert_eq!(clipboard(cx), None, "GPUI n'écrit rien sous Wayland");
+    assert_eq!(
+        rig.requests
+            .read_with(cx, |d, _| d.last_dictation().map(str::to_owned)),
+        Some("Bonjour".into())
+    );
+}
+
+/// Parité Mac (`ownWindow`) : une fenêtre de Dysflow a le clavier, pas de
+/// Ctrl+V vers elle-même ; GPUI peut écrire, le texte est copié et dit.
+#[gpui::test]
+fn when_a_dysflow_window_has_the_keyboard_the_text_is_only_copied(cx: &mut TestAppContext) {
+    let fake = FakeDeliverer::new(Delivery::Pasted, true);
+    let rig = rig_delivering(cx, &fake);
+    let reader = cx.add_window(|_, _| EmptyView);
+    cx.update_window(reader.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.update(|cx| cx.active_window()).is_some());
+    rig.listening(cx);
+    rig.press(cx);
+    rig.settle(cx, "le message", |r, cx| {
+        matches!(r.phase(cx), Phase::Notice(_))
+    });
+    assert!(fake.pasted().is_empty(), "pas de collage vers Dysflow");
+    assert_eq!(clipboard(cx).as_deref(), Some("Bonjour"));
+    assert_eq!(
+        rig.phase(cx),
+        Phase::Notice("Texte copié : Ctrl+V pour le coller".into())
+    );
+    assert!(
+        rig.controller.read_with(cx, |c, _| c.pill()).is_some(),
+        "la pilule dit le message"
+    );
+}
+
+#[gpui::test]
+fn copy_last_dictation_under_wayland_copies_through_the_deliverer(cx: &mut TestAppContext) {
+    let fake = FakeDeliverer::new(Delivery::Pasted, true);
+    let rig = rig_delivering(cx, &fake);
+    rig.requests.update(cx, |d, cx| {
+        d.set_last_dictation(Some("Déjà dit.".into()), cx)
+    });
+    rig.controller.update(cx, |c, cx| c.copy_last(cx));
+    rig.settle(cx, "la copie", |_, _| !fake.copied().is_empty());
+    cx.run_until_parked();
+    assert_eq!(fake.copied(), vec!["Déjà dit.".to_string()]);
+    assert!(fake.pasted().is_empty());
+    assert!(cx.windows().is_empty(), "pas de pilule");
+    assert_eq!(rig.phase(cx), Phase::Hidden);
+}
+
+#[gpui::test]
+fn copy_last_dictation_under_wayland_falls_back_to_the_pill(cx: &mut TestAppContext) {
+    let fake = FakeDeliverer::new(Delivery::Pasted, false);
+    let rig = rig_delivering(cx, &fake);
+    rig.requests.update(cx, |d, cx| {
+        d.set_last_dictation(Some("Déjà dit.".into()), cx)
+    });
+    rig.controller.update(cx, |c, cx| c.copy_last(cx));
+    rig.settle(cx, "la pilule avec « Copier »", |r, cx| {
+        r.phase(cx) == Phase::Holding("Déjà dit.".into())
+    });
+    assert_eq!(fake.copied(), vec!["Déjà dit.".to_string()]);
+    assert_eq!(cx.windows().len(), 1);
+    assert_eq!(clipboard(cx), None);
+}
+
+/// La touche Échap reste prise tant que le texte n'est pas remis, puis est
+/// rendue.
+#[gpui::test]
+fn escape_is_released_once_the_text_is_delivered(cx: &mut TestAppContext) {
+    let fake = FakeDeliverer::new(Delivery::Pasted, true);
+    fake.hold();
+    let rig = rig_delivering(cx, &fake);
+    rig.listening(cx);
+    rig.press(cx);
+    rig.settle(cx, "la remise", |r, cx| {
+        r.phase(cx) == Phase::Delivering && cx.windows().is_empty()
+    });
+    assert_eq!(fake.pasted(), vec!["Bonjour".to_string()]);
+    assert!(rig.active(cx), "Échap reste pris pendant la remise");
+    // Un appui ou Échap pendant la remise ne change rien.
+    rig.press(cx);
+    rig.request(DictationRequest::Cancel, cx);
+    assert_eq!(rig.phase(cx), Phase::Delivering);
+    assert_eq!(rig.opened.get(), 1);
+    fake.release();
+    rig.settle(cx, "Échap rendu", |r, cx| !r.active(cx));
+    assert_eq!(rig.phase(cx), Phase::Hidden);
+    assert_eq!(fake.pasted().len(), 1);
 }
 
 #[gpui::test]
@@ -577,7 +704,7 @@ fn a_microphone_lost_while_listening_keeps_the_text_then_is_shown(cx: &mut TestA
 /// sans micro resté à l'écoute derrière.
 #[gpui::test]
 fn a_pill_that_cannot_open_leaves_nothing_listening(cx: &mut TestAppContext) {
-    let rig = rig_full(cx, silent_session(), speaking_engine(), true, false);
+    let rig = rig_full(cx, silent_session(), speaking_engine(), true, false, None);
     rig.press(cx);
     assert_eq!(rig.opened.get(), 1, "l'ouverture a été tentée");
     assert_eq!(rig.phase(cx), Phase::Hidden);

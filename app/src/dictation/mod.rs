@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod consent;
 pub mod controller;
+pub mod deliver;
 pub mod engine;
 pub mod flow;
 pub mod mic;
