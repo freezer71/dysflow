@@ -234,3 +234,7 @@ async fn escape_is_released_once_the_text_is_delivered(cx: &mut TestAppContext) 
 - `cliphist list` (si installé) ne garde pas le texte collé ; il garde un texte copié par « Copier la dernière dictée ».
 - KDE Wayland : le texte est copié avec le message (pas de clavier virtuel) ; GNOME Wayland : la pilule garde « Copier » (lot suivant : le portail RemoteDesktop).
 - `top` sur `dysflow-app` au repos après une dictée : pas de réveils (0 % de processeur).
+- wl-clip-persist lancé : l'ancien contenu revient quand même.
+- Copier depuis LibreOffice Calc et depuis une app XWayland (JetBrains), puis dicter : l'ancien contenu revient.
+- Deux dispositions (us,fr, la seconde active) et Verr. Num allumé : rien ne change après le collage.
+- Un espace de travail vide sous Hyprland : Texte copié, rien ne se perd.
