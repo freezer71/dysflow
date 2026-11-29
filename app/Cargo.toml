@@ -40,6 +40,10 @@ async-channel = "=2.5.0"
 # portail des raccourcis ; `desktop` : celle du portail des réglages), et
 # `block_on` des essais. Déjà dans Cargo.lock par gpui (smol, async-io).
 futures-lite = "=2.6.1"
+# La classe de la fenêtre active que Hyprland donne en JSON
+# (`dictation::wayland::rules::active_class`). Déjà dans Cargo.lock par le
+# cœur et gpui.
+serde_json = "=1.0.151"
 
 # « Augmenter le contraste » et « Réduire les animations » (`desktop`) :
 # NSWorkspace. Déjà dans Cargo.lock par gpui.

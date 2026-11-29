@@ -11,5 +11,6 @@ pub mod mic;
 pub mod pill;
 pub mod requests;
 pub mod system;
+pub mod wayland;
 pub mod window;
 pub use requests::{DictationRequest, DictationRequests};

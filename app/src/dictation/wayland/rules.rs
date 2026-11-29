@@ -1,0 +1,289 @@
+//! Les règles pures de la saisie sous Wayland : le raccourci de collage selon
+//! l'app, le keymap du clavier virtuel, les pas de touches, ce qu'on remet dans
+//! le presse-papiers, la fenêtre active de Hyprland. Rien ici ne touche au
+//! système : tout s'essaie sur tous les systèmes.
+
+use std::time::Duration;
+
+/// Le délai de remise de l'ancien contenu, après l'envoi du raccourci de collage.
+pub const RESTORE_DELAY: Duration = Duration::from_millis(500);
+
+/// Les types MIME du texte, du plus précis au plus ancien.
+pub const TEXT_MIMES: [&str; 5] = [
+    "text/plain;charset=utf-8",
+    "text/plain",
+    "UTF8_STRING",
+    "TEXT",
+    "STRING",
+];
+
+/// Offert en plus pour le texte transitoire (les historiques KDE et `cliphist`
+/// l'ignorent) ; jamais pour `copy`.
+pub const SECRET_HINT: (&str, &[u8]) = ("x-kde-passwordManagerHint", b"secret");
+
+/// La taille maximale de ce qu'on garde de l'ancien contenu, tous formats confondus.
+pub const SAVE_LIMIT: usize = 64 * 1024 * 1024;
+/// Le temps maximal de la lecture de l'ancien contenu.
+pub const SAVE_DEADLINE: Duration = Duration::from_millis(300);
+
+/// L'ancien contenu du presse-papiers : chaque format, avec ses octets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved {
+    pub formats: Vec<(String, Vec<u8>)>,
+}
+
+/// Pourquoi un format n'a pas pu être lu en entier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadError {
+    TooBig,
+    TooSlow,
+    Failed,
+}
+
+/// Ce qu'on remet après le collage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Restore {
+    /// Il n'y avait rien.
+    Nothing,
+    /// Tous les formats offerts, dans l'ordre offert.
+    Formats(Saved),
+    /// Lecture incomplète : ne rien remettre plutôt qu'un contenu tronqué.
+    Leave,
+}
+
+/// Décide de la remise. `offered` : les types MIME offerts par le propriétaire
+/// du presse-papiers, dans son ordre ; `read` : le résultat de la lecture de chacun.
+pub fn what_to_restore(
+    offered: &[String],
+    read: Vec<(String, Result<Vec<u8>, ReadError>)>,
+) -> Restore {
+    if offered.is_empty() {
+        return Restore::Nothing;
+    }
+    let mut formats = Vec::with_capacity(offered.len());
+    for mime in offered {
+        match read.iter().find(|(m, _)| m == mime) {
+            Some((_, Ok(bytes))) => formats.push((mime.clone(), bytes.clone())),
+            // Illisible, trop gros, trop lent ou absent : rien plutôt que du tronqué.
+            _ => return Restore::Leave,
+        }
+    }
+    Restore::Formats(Saved { formats })
+}
+
+/// Le keymap XKB v1 du clavier virtuel : trois touches (evdev 29, 42 et 47,
+/// plus 8 pour XKB). Envoyé terminé par un NUL (tâche 4).
+pub fn keymap() -> &'static str {
+    r#"xkb_keymap {
+  xkb_keycodes "dysflow" {
+    minimum = 8;
+    maximum = 255;
+    <LCTL> = 37;
+    <LFSH> = 50;
+    <AB04> = 55;
+  };
+  xkb_types "dysflow" { include "complete" };
+  xkb_compat "dysflow" { include "complete" };
+  xkb_symbols "dysflow" {
+    key <LCTL> { [ Control_L ] };
+    key <LFSH> { [ Shift_L ] };
+    key <AB04> { [ v, V ] };
+    modifier_map Control { <LCTL> };
+    modifier_map Shift { <LFSH> };
+  };
+};
+"#
+}
+
+/// Le raccourci de collage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chord {
+    CtrlV,
+    CtrlShiftV,
+}
+
+/// Les terminaux, qui collent par Ctrl+Maj+V (Ctrl+V leur envoie `^V`).
+const TERMINALS: [&str; 16] = [
+    "kitty",
+    "foot",
+    "footclient",
+    "Alacritty",
+    "org.wezfurlong.wezterm",
+    "com.mitchellh.ghostty",
+    "org.gnome.Console",
+    "org.gnome.Terminal",
+    "gnome-terminal-server",
+    "org.kde.konsole",
+    "konsole",
+    "xterm-256color",
+    "XTerm",
+    "Xfce4-terminal",
+    "tilix",
+    "com.raggesilver.BlackBox",
+];
+
+/// Le raccourci de collage de l'app dont la classe est donnée (sans casse).
+pub fn chord_for(class: Option<&str>) -> Chord {
+    match class {
+        Some(c) if TERMINALS.iter().any(|t| t.eq_ignore_ascii_case(c)) => Chord::CtrlShiftV,
+        _ => Chord::CtrlV,
+    }
+}
+
+/// Un pas envoyé au clavier virtuel : soit les modificateurs, soit une touche.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyStep {
+    pub modifiers: Option<u32>,
+    /// (code evdev, enfoncée).
+    pub key: Option<(u32, bool)>,
+}
+
+/// Les pas du collage : modificateurs posés, `v` enfoncé, `v` relâché, modificateurs à 0.
+pub fn steps(chord: Chord) -> Vec<KeyStep> {
+    // Les masques de modificateurs XKB : Shift 0x1, Control 0x4. La touche `v` est evdev 47.
+    const SHIFT: u32 = 0x1;
+    const CONTROL: u32 = 0x4;
+    const V: u32 = 47;
+    let held = match chord {
+        Chord::CtrlV => CONTROL,
+        Chord::CtrlShiftV => CONTROL | SHIFT,
+    };
+    let mods = |m| KeyStep {
+        modifiers: Some(m),
+        key: None,
+    };
+    let key = |down| KeyStep {
+        modifiers: None,
+        key: Some((V, down)),
+    };
+    vec![mods(held), key(true), key(false), mods(0)]
+}
+
+/// La classe de la fenêtre active, dans la réponse de `j/activewindow` de Hyprland.
+pub fn active_class(json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let class = value.get("class")?.as_str()?;
+    (!class.is_empty()).then(|| class.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(x: &str) -> String {
+        x.to_string()
+    }
+
+    #[test]
+    fn a_terminal_gets_ctrl_shift_v() {
+        assert_eq!(chord_for(Some("kitty")), Chord::CtrlShiftV);
+        assert_eq!(chord_for(Some("ALACRITTY")), Chord::CtrlShiftV);
+        for c in TERMINALS {
+            assert_eq!(chord_for(Some(c)), Chord::CtrlShiftV, "{c}");
+        }
+    }
+
+    #[test]
+    fn any_other_app_or_none_gets_ctrl_v() {
+        assert_eq!(chord_for(Some("firefox")), Chord::CtrlV);
+        assert_eq!(chord_for(None), Chord::CtrlV);
+    }
+
+    fn mods(m: u32) -> KeyStep {
+        KeyStep {
+            modifiers: Some(m),
+            key: None,
+        }
+    }
+    fn key(k: u32, down: bool) -> KeyStep {
+        KeyStep {
+            modifiers: None,
+            key: Some((k, down)),
+        }
+    }
+
+    #[test]
+    fn ctrl_v_steps_set_ctrl_press_release_and_clear() {
+        assert_eq!(
+            steps(Chord::CtrlV),
+            vec![mods(0x4), key(47, true), key(47, false), mods(0)]
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_v_steps_add_shift() {
+        assert_eq!(
+            steps(Chord::CtrlShiftV),
+            vec![mods(0x5), key(47, true), key(47, false), mods(0)]
+        );
+    }
+
+    #[test]
+    fn the_keymap_names_the_three_keys() {
+        let k = keymap();
+        assert!(k.starts_with("xkb_keymap {"));
+        assert!(k.contains("Control_L"));
+        assert!(k.contains("Shift_L"));
+        assert!(k.contains("[ v, V ]"));
+        assert!(k.contains("<LCTL> = 37"));
+        assert!(k.contains("<LFSH> = 50"));
+        assert!(k.contains("<AB04> = 55"));
+        assert!(k.contains("include \"complete\""));
+        assert!(!k.contains('\0'));
+    }
+
+    #[test]
+    fn an_empty_clipboard_restores_nothing() {
+        assert_eq!(what_to_restore(&[], vec![]), Restore::Nothing);
+    }
+
+    #[test]
+    fn every_format_read_is_restored() {
+        let offered = [s("image/png"), s("text/plain")];
+        // Lus dans un autre ordre : l'ordre offert l'emporte.
+        let read = vec![
+            (s("text/plain"), Ok(b"abc".to_vec())),
+            (s("image/png"), Ok(vec![1, 2, 3])),
+        ];
+        assert_eq!(
+            what_to_restore(&offered, read),
+            Restore::Formats(Saved {
+                formats: vec![
+                    (s("image/png"), vec![1, 2, 3]),
+                    (s("text/plain"), b"abc".to_vec())
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn one_format_too_slow_or_too_big_leaves_the_clipboard_alone() {
+        let offered = [s("text/plain"), s("image/png")];
+        for e in [ReadError::TooSlow, ReadError::TooBig, ReadError::Failed] {
+            let read = vec![
+                (s("text/plain"), Ok(b"abc".to_vec())),
+                (s("image/png"), Err(e)),
+            ];
+            assert_eq!(what_to_restore(&offered, read), Restore::Leave, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn an_offered_format_missing_from_the_read_leaves_the_clipboard_alone() {
+        let offered = [s("text/plain"), s("image/png")];
+        let read = vec![(s("text/plain"), Ok(b"abc".to_vec()))];
+        assert_eq!(what_to_restore(&offered, read), Restore::Leave);
+    }
+
+    #[test]
+    fn the_hyprland_active_window_class_is_read() {
+        assert_eq!(
+            active_class(r#"{"class":"kitty","title":"~"}"#).as_deref(),
+            Some("kitty")
+        );
+        assert_eq!(active_class(r#"{"class":""}"#), None);
+        assert_eq!(active_class("{}"), None);
+        assert_eq!(active_class(r#"{"class":3}"#), None);
+        assert_eq!(active_class("pas du json"), None);
+    }
+}
