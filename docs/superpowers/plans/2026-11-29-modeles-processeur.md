@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal :** sous Linux et Windows (app GPUI et terminal), proposer plus que Parakeet v3 int8 pour la dictée et Kokoro int8 pour la voix : Whisper small int8 et Whisper large-v3-turbo int8 pour la dictée (Canary 180M flash int8 retiré, Task 3) ; trois voix Piper (fr siwis, fr gilles, en_GB alba) pour la lecture. Le calcul passe par sherpa-onnx, sur le processeur.
+**Goal :** sous Linux et Windows (app GPUI et terminal), proposer plus que Parakeet v3 int8 pour la dictée et Kokoro int8 pour la voix : Whisper small int8 et Whisper large-v3-turbo int8 pour la dictée (Canary 180M flash int8 retiré, Task 3) ; deux voix Piper (fr siwis, en_GB alba) pour la lecture (fr gilles retirée, Task 5). Le calcul passe par sherpa-onnx, sur le processeur.
 
 **Architecture :** de nouvelles entrées du catalogue (`src/models.rs`), de la forme de `parakeet_tdt_v3_int8`, et deux moteurs : `Runtime::WhisperSherpa` (un `Recognizer` dans `src/stt/sherpa/`, calqué sur `parakeet.rs`) et `Runtime::PiperSherpa` (un `TtsEngine` dans `src/tts/piper/`). Piper reçoit ses phonèmes de `dysflow-espeak`, le programme espeak-ng séparé que Kokoro lance déjà ; sherpa-onnx n'a plus espeak-ng depuis la 2.0.
 
@@ -19,7 +19,7 @@ Décisions prises, à ne pas rouvrir :
 - Whisper n'accepte que moins de 30 s : sherpa-onnx garde les 2 950 premières trames (29,5 s) et jette le reste. La découpe borne un énoncé à `MAX_SEGMENT` = 192 000 échantillons (12 s), marges comprises au plus `MAX_SEGMENT + 2 * MARGIN + FRAME`. Un essai fige cette borne.
 - Whisper et le silence : le détecteur (Silero) ne laisse passer que la parole. On ne promet rien de plus : un essai ignoré mesure (silence seul → texte vide).
 - Voix : Piper VITS par le TTS hors ligne de sherpa-onnx. **Jamais** la crate `piper-phonemize` (GPL-3.0-or-later). Les phonèmes viennent de `dysflow-espeak` (`EspeakProcess`, `src/tts/kokoro/phonemes.rs`) et passent par `GenerationConfig::phoneme_codepoints: Option<Vec<Vec<i32>>>`. **Vérifié dans le source de la crate 2.0.2** (`~/.cargo/registry/src/index.crates.io-*/sherpa-onnx-2.0.2/src/tts.rs:438`) : le champ existe, une liste par phrase. Il prend des **points de code Unicode**, pas des identifiants : sherpa-onnx les traduit lui-même avec le `tokens.txt` de la voix. Notre travail est donc de garder les points de code que `tokens.txt` connaît.
-- Voix retenues (licence du jeu de données compatible avec un usage commercial) : fr_FR siwis medium (CC-BY 4.0, la voix Piper française conseillée), fr_FR gilles low (CC0), en_GB alba medium (CC BY 4.0). Écartées : tom (AGPLv3), ryan (CC BY-NC-SA 4.0, non commercial), upmc (CC-BY-SA 4.0), lessac (licence propre de Blizzard 2013), amy et jenny_dioco (licence non précisée). Une entrée par voix (`Kind::Speech`, `Runtime::PiperSherpa`), chacune avec sa `VoiceOption`.
+- Voix retenues (licence du jeu de données compatible avec un usage commercial) : fr_FR siwis medium (CC-BY 4.0, la voix Piper française conseillée), en_GB alba medium (CC BY 4.0). Écartées : gilles (CC0, retirée en Task 5 : sa table de symboles n'a pas le tilde des nasales, Ruling 10), tom (AGPLv3), ryan (CC BY-NC-SA 4.0, non commercial), upmc (CC-BY-SA 4.0), lessac (licence propre de Blizzard 2013), amy et jenny_dioco (licence non précisée). Une entrée par voix (`Kind::Speech`, `Runtime::PiperSherpa`), chacune avec sa `VoiceOption`.
 - Surlignage mot par mot : sherpa-onnx ne rend aucun minutage. Piper garde `synthesize_timed` par défaut (durée répartie selon les lettres), et sa description le dit : « Suivi des mots approché ».
 - Licences : la ligne `licenses` de chaque entrée, et `NOTICE` (les poids sont téléchargés à la demande, jamais livrés : le paquet n'a rien à joindre de plus).
 - L'app Mac ne change pas (ses modèles MLX restent). Les nouvelles entrées apparaissent là où `ParakeetSherpa` apparaît. Recommandés : Parakeet v3 int8 et Kokoro int8 seulement (`recommended: false` pour les cinq nouvelles).
@@ -32,7 +32,7 @@ Décisions prises, à ne pas rouvrir :
 1. **L'app dicte en `"auto"`.** Passé tel quel, Whisper rend un texte vide (« Invalid language ») et Canary retombe sur l'anglais. Attendu : Whisper reconnaît la langue tout seul, Canary prend la langue de l'interface. Essais : Task 2 (`auto_lets_whisper_detect`), Task 3 (`auto_takes_the_interface_language`).
 2. **Changer de modèle de dictée dans l'app.** Le `Holder` gardé (`CoreEngine.kept`) garderait l'ancien modèle. Attendu : la dictée suivante utilise le modèle choisi. Essai : Task 6 (`a_new_choice_drops_the_kept_model`).
 3. **Un texte dont aucun phonème n'est connu de la voix** (émoji, chinois, une ligne de ponctuation). Attendu : pas de panique, et pas d'appel à sherpa-onnx avec une liste vide (il lirait `text` par un lexique absent) : un son vide. Essais : Task 4 (`unknown_symbols_are_dropped`, `nothing_to_say_gives_silence_without_sherpa`), branchés en Task 5.
-4. **Gilles est à 16 kHz, les autres à 22 050 Hz.** Attendu : chaque voix joue à sa vraie hauteur, la fréquence venant du modèle et non d'une constante. Essai : Task 5 (`each_voice_reports_its_own_rate`, ignoré).
+4. ~~**Gilles est à 16 kHz, les autres à 22 050 Hz.**~~ Sans objet : gilles est retirée (Ruling 10), et les deux voix livrées sont à 22 050 Hz. `each_voice_reports_its_own_rate` garde que le son porte la fréquence d'`OfflineTts::sample_rate()`.
 5. **Abandon en cours de phrase (Piper).** Attendu : `Err(Cancelled)`, jamais un son tronqué rendu comme fini. Essai : Task 5 (`a_cancel_stops_the_synthesis`, ignoré).
 
 ---
@@ -53,18 +53,17 @@ Les entrées. Fichier principal = premier fichier listé, les autres en compagno
 | whisper_small_int8 | whisper_small_4bit | csukuangfj/sherpa-onnx-whisper-small @ 8f3c18b358db4d1f2fc1eae49d75cd20989e4309 | small-encoder.int8.onnx 112 442 483, small-decoder.int8.onnx 262 226 114, small-tokens.txt 816 730 | 375 485 327 | fr, en ; « 99 langues » |
 | whisper_large_v3_turbo_int8 | whisper_large_v3_turbo_4bit | csukuangfj/sherpa-onnx-whisper-turbo @ 2ca6ff69fc878651b770880507669577ac41c2ff | turbo-encoder.int8.onnx 674 716 297, turbo-decoder.int8.onnx 361 080 764, turbo-tokens.txt 816 730 | 1 036 613 791 | fr, en ; « 99 langues » |
 | piper_fr_siwis_medium | = id | csukuangfj/vits-piper-fr_FR-siwis-medium @ 6b956227093bc8f9c05e5549508c4a510e97ef26 | fr_FR-siwis-medium.onnx 63 201 421, tokens.txt 921 | 63 202 342 | fr |
-| piper_fr_gilles_low | = id | csukuangfj/vits-piper-fr_FR-gilles-low @ 860981089a59d31d521c89c6625e588e4a54a72c | fr_FR-gilles-low.onnx 63 104 653, tokens.txt 763 | 63 105 416 | fr |
 | piper_en_gb_alba_medium | = id | csukuangfj/vits-piper-en_GB-alba-medium @ 7e469a54c7a4f5bd191cae788e197266e2c9c5ac | en_GB-alba-medium.onnx 63 201 430, tokens.txt 921 | 63 202 351 | en |
 
 Les noms `fr_FR-…​.onnx` suivent la recherche (« `<voix>.onnx` ») : le relever dans l'arbre du dépôt avant d'écrire, la taille doit correspondre.
 
-Textes : `display_name` = celui du paquet MLX voisin + « · int8 » (« Whisper small · int8 », « Whisper large-v3-turbo · int8 ») ; « Canary 180M Flash · int8 » ; « Piper · siwis », « Piper · gilles », « Piper · alba ». Description : « sur le processeur » pour la dictée ; pour Piper, la langue, « calculée par le processeur » et « Suivi des mots approché. » ; `pace` : « Pas encore mesuré. » / « Not measured yet. » jusqu'à la Task 8. `precision` int8 (Whisper, Canary) ; « fp32 » pour Piper. Licences (en / fr) :
+Textes : `display_name` = celui du paquet MLX voisin + « · int8 » (« Whisper small · int8 », « Whisper large-v3-turbo · int8 ») ; « Canary 180M Flash · int8 » ; « Piper · siwis », « Piper · alba ». Description : « sur le processeur » pour la dictée ; pour Piper, la langue, « calculée par le processeur » et « Suivi des mots approché. » ; `pace` : « Pas encore mesuré. » / « Not measured yet. » jusqu'à la Task 8. `precision` int8 (Whisper, Canary) ; « fp32 » pour Piper. Licences (en / fr) :
 - Whisper small : « Apache-2.0 weights (OpenAI) · sherpa-onnx Apache-2.0 · ONNX Runtime MIT » / « Poids Apache-2.0 (OpenAI) · … » ;
 - Whisper turbo : « MIT weights (OpenAI) · … » ;
 - Canary : « CC-BY-4.0 weights (NVIDIA) · … » ;
-- siwis : « Trained on SIWIS (CC-BY-4.0, Idiap) · Piper · sherpa-onnx Apache-2.0 · espeak-ng GPL-3.0 (separate program) » ; gilles : « … (CC0) » ; alba : « … (CC BY 4.0) ».
+- siwis : « Trained on SIWIS (CC-BY-4.0, Idiap) · Piper · sherpa-onnx Apache-2.0 · espeak-ng GPL-3.0 (separate program) » ; alba : « … (CC BY 4.0) ».
 
-Voix : `voices_for_family(<id piper>)` rend une seule `VoiceOption` (id `siwis`, `gilles`, `alba` ; langue `fr`, `fr`, `en` ; étiquette « siwis · française, femme » etc., le genre relevé sur la MODEL_CARD). `honoured_options` → `&["voice"]`. `sessions_for_family` → 1 (un `OfflineTts` sous un verrou, 4 fils au plus).
+Voix : `voices_for_family(<id piper>)` rend une seule `VoiceOption` (id `siwis`, `alba` ; langue `fr`, `en` ; étiquette « siwis · française, femme » etc., le genre relevé sur la MODEL_CARD). `honoured_options` → `&["voice"]`. `sessions_for_family` → 1 (un `OfflineTts` sous un verrou, 4 fils au plus).
 
 - [ ] **Step 1 : les essais du catalogue** (dans `src/models.rs`, module `tests`)
 
@@ -245,7 +244,9 @@ Ignorés, modèle sous `DYSFLOW_MODELS/canary_180m_flash_int8/` : `canary_reads_
 }
 ```
 
-Ignorés, voix sous `DYSFLOW_MODELS/<id>/` : `each_voice_reports_its_own_rate` (gilles 16 000, siwis et alba 22 050), `each_voice_speaks_a_sentence` (« Bonjour, je lis ce texte. » / « Hello, I am reading this text. » → plus de 0,5 s de son, aucun NaN ; le WAV écrit sous `paths::test_scratch` pour l'écoute de la Task 8 ; rien n'est joué), `the_model_language_matches_the_pinned_espeak_voice` (`OfflineTts::lang()` contre `ESPEAK_VOICES`, imprimé ; un écart se signale), `a_cancel_stops_the_synthesis` (un long paragraphe, `Cancel` qui passe à vrai après le premier rappel → `Err(Cancelled)`).
+Ignorés, voix sous `DYSFLOW_MODELS/<id>/` : `each_voice_reports_its_own_rate` (siwis et alba 22 050 ; gilles 16 000 avant son retrait), `each_voice_speaks_a_sentence` (« Bonjour, je lis ce texte. » / « Hello, I am reading this text. » → plus de 0,5 s de son, aucun NaN ; le WAV écrit dans `DYSFLOW_TEST_WAVS` (sinon sous `paths::test_scratch`, effacé à la sortie) pour l'écoute de la Task 8 ; rien n'est joué), `the_model_language_matches_the_pinned_espeak_voice` (`OfflineTts::lang()` contre `ESPEAK_VOICES`, imprimé ; un écart se signale), `a_cancel_stops_the_synthesis` (un long paragraphe, `Cancel` qui passe à vrai après le premier rappel → `Err(Cancelled)`).
+
+**Voix retirée (Ruling 10) : gilles.** Son `tokens.txt` (Piper 0.2.0, 130 symboles) n'a pas U+0303 : les nasales arrivent sans tilde (« bɔ̃ʒuʁ » → « bɔʒuʁ »), et sa diction est instable (la même phrase sans ponctuation dure de 2,9 à 5,6 s d'un tirage à l'autre ; Whisper entend « je vis ce taxe »). Pour un public dys, confondre les sons de paires minimales est une faute de fond. Elle reviendra avec un modèle dont la table connaît U+0303 et dont la diction tient (essais `each_pinned_espeak_voice_phonemizes_a_word` et `punctuation_gives_pauses` verts plusieurs fois de suite). Le code se retrouve dans 1110ad1.
 
 - [ ] **Step 2 : lancer, constater l'échec** (`linux.me`, `tts::piper`) → FAIL.
 - [ ] **Step 3 : écrire `PiperEngine`, `PiperSession` et la branche de `build_engine_on`.**
@@ -276,14 +277,14 @@ Sans elle, les nouvelles dictées s'affichent dans les réglages de l'app mais n
 **Files :**
 - Modify : `NOTICE` (la liste « Les autres, chacun depuis son dépôt, à la révision épinglée », et un paragraphe pour les voix Piper)
 
-- [ ] **Step 1 : écrire `NOTICE`.** Dictée : Whisper small (OpenAI, Apache-2.0, exporté par sherpa-onnx : dépôt et révision), Whisper large-v3-turbo (OpenAI, MIT). Voix : siwis (SIWIS French Speech Synthesis Database, Idiap, CC-BY 4.0), gilles (CC0), alba (CC BY 4.0), chacune avec dépôt et révision ; dire honnêtement que ces licences sont celles des jeux de données, la licence des poids Piper n'étant pas déclarée par les dépôts ; phonèmes par `dysflow-espeak` (GPL-3.0, programme séparé), jamais `piper-phonemize`. Rien n'est livré avec Dysflow.
-- [ ] **Step 2 : vérifier le paquet** — `scripts/package.sh` copie déjà `NOTICE` (l. 173), la bibliothèque de sherpa-onnx et `dysflow-espeak` avec ses données : aucun changement attendu. Sur `linux.me` : `GLIBC_MAX=2.44 DYSFLOW_DESKTOP=1 OUT=dist-t5 ./scripts/package.sh` → réussit ; `grep -c "sherpa-onnx-whisper-small\|vits-piper" dist-t5/NOTICE` ≥ 4 ; `python3 scripts/third-party-rust.py` ne trouve aucune crate GPL (pas de `piper-phonemize` dans `cargo tree`).
+- [ ] **Step 1 : écrire `NOTICE`.** Dictée : Whisper small (OpenAI, Apache-2.0, exporté par sherpa-onnx : dépôt et révision), Whisper large-v3-turbo (OpenAI, MIT). Voix : siwis (SIWIS French Speech Synthesis Database, Idiap, CC-BY 4.0), alba (CC BY 4.0), chacune avec dépôt et révision ; dire honnêtement que ces licences sont celles des jeux de données, la licence des poids Piper n'étant pas déclarée par les dépôts ; phonèmes par `dysflow-espeak` (GPL-3.0, programme séparé), jamais `piper-phonemize`. Rien n'est livré avec Dysflow.
+- [ ] **Step 2 : vérifier le paquet** — `scripts/package.sh` copie déjà `NOTICE` (l. 173), la bibliothèque de sherpa-onnx et `dysflow-espeak` avec ses données : aucun changement attendu. Sur `linux.me` : `GLIBC_MAX=2.44 DYSFLOW_DESKTOP=1 OUT=dist-t5 ./scripts/package.sh` → réussit ; `grep -c "sherpa-onnx-whisper-small\|vits-piper" dist-t5/NOTICE` ≥ 3 ; `python3 scripts/third-party-rust.py` ne trouve aucune crate GPL (pas de `piper-phonemize` dans `cargo tree`).
 - [ ] **Step 3 : commit** — `docs(licences): Whisper, Canary et les voix Piper dans NOTICE`
 
 ### Task 8 : vérifications à la main (pour l'utilisateur, sur `linux.me`)
 
 - [ ] **Step 1 : mesures** — lancer les essais ignorés des Tasks 2 et 5 (la Task 3 est retirée) ; remplacer chaque « Pas encore mesuré » par la mesure (« N fois plus vite que la parole sur le processeur de linux.me, 4 fils »). Un modèle plus lent que la parole est signalé à l'utilisateur, pas caché ; Whisper turbo peut l'être (spec, lot 8 : « si la mesure le garde »). Un essai de silence en échec : décider avec l'utilisateur (retirer le modèle, ou garde à ajouter).
-- [ ] **Step 2 : écoute** — l'utilisateur écoute les WAV de `each_voice_speaks_a_sentence` (prononciation française correcte, pas de mots avalés).
+- [ ] **Step 2 : écoute** — l'utilisateur écoute les WAV de `each_voice_speaks_a_sentence` et de `punctuation_gives_pauses` (prononciation française correcte, pas de mots avalés, traits d'union d'espeak sans effet audible). Ils sont sur `linux.me`, dans `~/Workspace/dysflow/target/modeles-essai/ecoute-piper/`, écrits par les essais ignorés avec `DYSFLOW_TEST_WAVS` (`<id>.wav`, `<id>-ponctuation.wav`, `<id>-sans-ponctuation.wav`).
 - [ ] **Step 3 : dictée réelle** — dans l'app du paquet `dist-t5` : choisir chaque modèle, dicter une phrase en français, puis en anglais.
-- [ ] **Step 4 : licences des poids Piper** — lire la MODEL_CARD de `rhasspy/piper-voices` pour les trois voix avant toute publication (non consultée par la recherche).
+- [ ] **Step 4 : licences des poids Piper** — lire la MODEL_CARD de `rhasspy/piper-voices` pour les deux voix avant toute publication (non consultée par la recherche).
 - [ ] **Step 5 : commit** — `docs(modeles): les vitesses mesurées des modèles du processeur`

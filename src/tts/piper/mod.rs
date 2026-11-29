@@ -10,9 +10,8 @@ pub mod tokens;
 /// `scripts/build-espeak.sh` copie : `roa/fr` (langue `fr`) et
 /// `gmw/en-GB-x-rp` (langue `en-gb-x-rp`).
 #[cfg_attr(not(feature = "stt-sherpa"), allow(dead_code))]
-pub const ESPEAK_VOICES: [(&str, &str); 3] = [
+pub const ESPEAK_VOICES: [(&str, &str); 2] = [
     ("piper_fr_siwis_medium", "fr"),
-    ("piper_fr_gilles_low", "fr"),
     ("piper_en_gb_alba_medium", "en-gb-x-rp"),
 ];
 
@@ -268,11 +267,6 @@ mod tests {
                 "Bonjour, je lis ce texte. Puis : la suite !",
             ),
             (
-                "piper_fr_gilles_low",
-                "bonjour",
-                "Bonjour, je lis ce texte. Puis : la suite !",
-            ),
-            (
                 "piper_en_gb_alba_medium",
                 "water",
                 "Hello, I am reading this text. Then: the rest!",
@@ -392,11 +386,7 @@ mod tests {
         // le vrai `dysflow-espeak` (`DYSFLOW_ESPEAK`, `DYSFLOW_ESPEAK_DATA`).
         // Aucun son n'est joué : les WAV sont écrits, pour l'écoute.
 
-        const IDS: [&str; 3] = [
-            "piper_fr_siwis_medium",
-            "piper_fr_gilles_low",
-            "piper_en_gb_alba_medium",
-        ];
+        const IDS: [&str; 2] = ["piper_fr_siwis_medium", "piper_en_gb_alba_medium"];
 
         fn real(id: &str) -> PiperEngine {
             let dir = crate::stt::sherpa::sample::model_dir(id);
@@ -453,9 +443,13 @@ mod tests {
         #[test]
         #[ignore = "demande les voix Piper (DYSFLOW_MODELS), dysflow-espeak et la bibliothèque de sherpa-onnx"]
         fn each_voice_reports_its_own_rate() {
+            // Les deux voix livrées sont à 22 050 Hz : l'essai ne distingue
+            // plus une fréquence lue d'une constante (gilles, à 16 kHz, est
+            // retiré, Ruling 10). Il garde que le son rendu porte la
+            // fréquence que donne `OfflineTts::sample_rate()`
+            // (`PiperEngine::sample_rate`).
             for (id, rate) in [
                 ("piper_fr_siwis_medium", 22_050),
-                ("piper_fr_gilles_low", 16_000),
                 ("piper_en_gb_alba_medium", 22_050),
             ] {
                 let engine = real(id);
@@ -466,7 +460,11 @@ mod tests {
                     .unwrap()
                     .synthesize("Oui.", &TtsParams::default())
                     .unwrap();
-                assert_eq!((pcm.sample_rate, pcm.channels), (rate, 1), "{id}");
+                assert_eq!(
+                    (pcm.sample_rate, pcm.channels),
+                    (engine.sample_rate(), 1),
+                    "{id}"
+                );
             }
         }
 
@@ -509,9 +507,8 @@ mod tests {
         /// (fenêtres de 10 ms sous -40 dB, par plages d'au moins 50 ms) durent
         /// plus en tout. Mesuré sur siwis : les pauses de VITS sont courtes
         /// (0,05 à 0,16 s chacune) ; la ponctuation allonge surtout les
-        /// syllabes qui la précèdent. Whisper dit ce qu'il entend. Sur gilles,
-        /// la phrase sans ponctuation dure de 2,9 à 5,6 s d'un tirage à
-        /// l'autre (mesuré, huit passages) : d'où les médianes.
+        /// syllabes qui la précèdent. Whisper dit ce qu'il entend. VITS tire
+        /// ses durées au hasard : d'où les médianes de cinq tirages.
         #[test]
         #[ignore = "demande les voix Piper (DYSFLOW_MODELS), dysflow-espeak et la bibliothèque de sherpa-onnx"]
         fn punctuation_gives_pauses() {

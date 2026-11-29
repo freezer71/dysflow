@@ -227,8 +227,6 @@ const WHISPER_TURBO_INT8_REPO: &str = "csukuangfj/sherpa-onnx-whisper-turbo";
 const WHISPER_TURBO_INT8_REVISION: &str = "2ca6ff69fc878651b770880507669577ac41c2ff";
 const PIPER_SIWIS_REPO: &str = "csukuangfj/vits-piper-fr_FR-siwis-medium";
 const PIPER_SIWIS_REVISION: &str = "6b956227093bc8f9c05e5549508c4a510e97ef26";
-const PIPER_GILLES_REPO: &str = "csukuangfj/vits-piper-fr_FR-gilles-low";
-const PIPER_GILLES_REVISION: &str = "860981089a59d31d521c89c6625e588e4a54a72c";
 const PIPER_ALBA_REPO: &str = "csukuangfj/vits-piper-en_GB-alba-medium";
 const PIPER_ALBA_REVISION: &str = "7e469a54c7a4f5bd191cae788e197266e2c9c5ac";
 
@@ -380,26 +378,6 @@ pub const CATALOG: &[ModelPackage] = &[
         kind: Kind::Speech,
         voices_label: Tr::new("1 French voice: siwis (female)", "1 voix française : siwis (femme)"),
         licenses: Tr::new("Trained on SIWIS (CC-BY-4.0, Idiap) · Piper · sherpa-onnx Apache-2.0 · espeak-ng GPL-3.0 (separate program)", "Entraînée sur SIWIS (CC-BY-4.0, Idiap) · Piper · sherpa-onnx Apache-2.0 · espeak-ng GPL-3.0 (programme séparé)"),
-    },
-    ModelPackage {
-        id: "piper_fr_gilles_low",
-        family: "piper_fr_gilles_low",
-        display_name: Tr::new("Piper · gilles", "Piper · gilles"),
-        description: Tr::new("French voice, computed by the CPU. Word tracking is approximate.", "Voix française, calculée par le processeur. Suivi des mots approché."),
-        precision: Tr::new("fp32", "fp32"),
-        languages: &["fr"],
-        repo: PIPER_GILLES_REPO,
-        revision: PIPER_GILLES_REVISION,
-        file: "fr_FR-gilles-low.onnx",
-        languages_label: Tr::new("French", "Français"),
-        bytes: 63104653,
-        recommended: false,
-        pace: Tr::new("Not measured yet.", "Pas encore mesuré."),
-        companions: &[hf(PIPER_GILLES_REPO, PIPER_GILLES_REVISION, "tokens.txt", 763)],
-        runtime: Runtime::PiperSherpa,
-        kind: Kind::Speech,
-        voices_label: Tr::new("1 French voice: gilles (male)", "1 voix française : gilles (homme)"),
-        licenses: Tr::new("Trained on a French single-speaker dataset (CC0) · Piper · sherpa-onnx Apache-2.0 · espeak-ng GPL-3.0 (separate program)", "Entraînée sur un jeu français à un seul locuteur (CC0) · Piper · sherpa-onnx Apache-2.0 · espeak-ng GPL-3.0 (programme séparé)"),
     },
     ModelPackage {
         id: "piper_en_gb_alba_medium",
@@ -1649,7 +1627,6 @@ pub fn voices_for_family(family: &str) -> &'static [VoiceOption] {
         "qwen3_tts_06b_base_8bit" => QWEN3_BASE_VOICES,
         "magpie_tts_357m_8bit" => MAGPIE_VOICES,
         "piper_fr_siwis_medium" => PIPER_SIWIS_VOICES,
-        "piper_fr_gilles_low" => PIPER_GILLES_VOICES,
         "piper_en_gb_alba_medium" => PIPER_ALBA_VOICES,
         _ => &[],
     }
@@ -1698,9 +1675,6 @@ const KOKORO_VOICES: &[VoiceOption] = &[
 /// `MODEL_CARD` du dépôt ne le dit pas).
 const PIPER_SIWIS_VOICES: &[VoiceOption] = &[
     VoiceOption { id: "siwis", label: Tr::new("siwis · French, female", "siwis · française, femme"), language: "fr" },
-];
-const PIPER_GILLES_VOICES: &[VoiceOption] = &[
-    VoiceOption { id: "gilles", label: Tr::new("gilles · French, male", "gilles · française, homme"), language: "fr" },
 ];
 const PIPER_ALBA_VOICES: &[VoiceOption] = &[
     VoiceOption { id: "alba", label: Tr::new("alba · British, female", "alba · britannique, femme"), language: "en" },
@@ -1929,7 +1903,6 @@ mod tests {
             vec![
                 "kokoro_82m_int8",
                 "piper_fr_siwis_medium",
-                "piper_fr_gilles_low",
                 "piper_en_gb_alba_medium",
                 "parakeet_tdt_v3_int8",
                 "whisper_small_int8",
@@ -2087,7 +2060,6 @@ mod tests {
             ("whisper_small_int8", "small-encoder.int8.onnx", 375_485_327),
             ("whisper_large_v3_turbo_int8", "turbo-encoder.int8.onnx", 1_036_613_791),
             ("piper_fr_siwis_medium", "fr_FR-siwis-medium.onnx", 63_202_342),
-            ("piper_fr_gilles_low", "fr_FR-gilles-low.onnx", 63_105_416),
             ("piper_en_gb_alba_medium", "en_GB-alba-medium.onnx", 63_202_351),
         ] {
             let p = package(id);
@@ -2124,7 +2096,6 @@ mod tests {
     fn each_piper_voice_is_its_own_family_with_one_voice() {
         for (id, voice, language) in [
             ("piper_fr_siwis_medium", "siwis", "fr"),
-            ("piper_fr_gilles_low", "gilles", "fr"),
             ("piper_en_gb_alba_medium", "alba", "en"),
         ] {
             let p = package(id);
@@ -2410,7 +2381,6 @@ mod tests {
                 "kokoro_82m_mlx",
                 "kokoro_82m_int8",
                 "piper_fr_siwis_medium",
-                "piper_fr_gilles_low",
                 "piper_en_gb_alba_medium",
                 "qwen3_tts_06b_base_8bit",
                 "magpie_tts_357m_8bit"

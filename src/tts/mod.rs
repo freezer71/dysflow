@@ -859,6 +859,13 @@ mod tests {
     /// Une voix Piper installée (son `.onnx`, sans `tokens.txt` : le
     /// chargement en arrière-plan échoue proprement, avant sherpa-onnx) se
     /// charge comme Piper, jamais en voix du système sans le dire.
+    ///
+    /// La raison de l'échec dépend de la machine, car le chargement cherche
+    /// d'abord `dysflow-espeak` (`EspeakProcess::locate`), puis ONNX Runtime
+    /// (`same_runtime`), puis les fichiers : sans `DYSFLOW_ESPEAK` (le cas de
+    /// `cargo test`), c'est `dysflow-espeak` qui manque ; trouvé, c'est
+    /// ONNX Runtime ou `tokens.txt`. L'essai fige que la raison est l'une des
+    /// trois, et qu'elle nomme la voix.
     #[test]
     fn a_piper_family_builds_a_lazy_engine_and_never_the_system_voice_silently() {
         let dir = crate::paths::test_scratch("build-piper");
@@ -883,7 +890,11 @@ mod tests {
             }
             // L'échec du chargement nomme la voix, et sa raison.
             let Readiness::Fallback(reason) = engine.readiness() else { panic!("chargé sans tokens.txt") };
-            assert!(reason.contains("Piper · siwis"), "{reason}");
+            assert!(reason.starts_with("Piper · siwis"), "{reason}");
+            assert!(
+                ["dysflow-espeak", "ONNX Runtime", "tokens.txt"].iter().any(|cause| reason.contains(cause)),
+                "raison inattendue : {reason}"
+            );
         } else {
             let note = note.expect("le repli se dit");
             assert!(note.contains("Piper") && note.contains("stt-sherpa"), "{note}");
