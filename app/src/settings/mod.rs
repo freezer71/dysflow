@@ -717,7 +717,7 @@ impl SettingsPage {
     /// « Utiliser » sur un modèle de dictée installé : écrit dans la config
     /// (`update_settings`, comme les autres réglages), puis donné au moteur,
     /// hors du fil de l'interface. La dictée en cours garde le sien ; la
-    /// suivante prend celui-ci.
+    /// suivante prend celui-ci. `""` revient à Parakeet (`MODEL_ID`).
     pub fn use_dictation(&mut self, id: &str, cx: &mut Context<Self>) {
         self.save(
             SettingsPatch {
@@ -1245,6 +1245,14 @@ impl SettingsPage {
             return;
         };
         if confirmed {
+            // Le modèle de dictée choisi s'en va : le choix revient à vide
+            // (Parakeet), sinon le raccourci suivant le retéléchargerait.
+            // Avant la suppression : un modèle à moitié supprimé ne doit pas
+            // non plus rester choisi.
+            let stored = self.values().map_or("", |v| v.dictation_model.as_str());
+            if !stored.is_empty() && self.chosen_dictation() == model.id {
+                self.use_dictation("", cx);
+            }
             let id = model.id.clone();
             let reply = self
                 .session

@@ -1080,6 +1080,87 @@ fn choosing_an_installed_dictation_model_saves_it_and_tells_the_engine(cx: &mut 
     }
 }
 
+/// Supprimer le modèle de dictée choisi remet le choix à vide, par le même
+/// chemin que « Utiliser » : Parakeet est utilisé, le moteur le sait, et le
+/// raccourci suivant ne propose pas de retélécharger Whisper (le contrôleur
+/// ne télécharge que `model_id`). Supprimer un autre modèle ne change rien.
+#[gpui::test]
+fn removing_the_chosen_dictation_model_falls_back_to_parakeet(cx: &mut TestAppContext) {
+    use dysflow::reader::settings::voice_model;
+    use dysflow_app::dictation::engine::{DictationEngine, FakeEngine, ModelState, MODEL_ID};
+    use dysflow_app::settings::Catalog;
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let engine = Arc::new(FakeEngine::new(ModelState::Installed));
+    let page = main.read_with(cx, |m, _| m.settings().clone());
+    let given: Arc<dyn DictationEngine> = engine.clone();
+    page.update(cx, |p, _| {
+        p.set_system(System::Other);
+        p.set_dictation_engine(given);
+        p.set_catalog_source(|| Catalog {
+            models: dysflow::models::dictation_for(&[dysflow::compute::Accelerator::OrtCpu])
+                .into_iter()
+                .map(|p| {
+                    let mut m = voice_model(p, "", true);
+                    m.installed = true;
+                    m
+                })
+                .collect(),
+            used: 0,
+            free: None,
+        });
+    });
+    let (page, mut sw) = open_settings(&main, cx);
+    page.update(cx, |p, cx| p.select(Section::Dictee, cx));
+    tall(&mut sw);
+    page.update(&mut sw, |p, cx| p.use_dictation("whisper_small_int8", cx));
+    settle(&mut sw);
+    assert_eq!(
+        session.settings().unwrap().dictation_model,
+        "whisper_small_int8"
+    );
+    assert_eq!(engine.model_id(), "whisper_small_int8");
+    let row = |id: &str, page: &Entity<SettingsPage>, sw: &mut VisualTestContext| {
+        page.read_with(sw, |p, _| p.table_rows(Table::Dictation))
+            .into_iter()
+            .find(|m| m.id == id)
+            .unwrap()
+    };
+
+    // Un autre modèle supprimé : le choix reste.
+    let turbo = row("whisper_large_v3_turbo_int8", &page, &mut sw);
+    page.update(&mut sw, |p, cx| {
+        p.ask_removal(turbo, cx);
+        p.confirm_removal(true, cx);
+    });
+    settle(&mut sw);
+    assert_eq!(
+        session.settings().unwrap().dictation_model,
+        "whisper_small_int8"
+    );
+    assert_eq!(engine.model_id(), "whisper_small_int8");
+
+    // Le modèle choisi supprimé : retour à Parakeet.
+    let small = row("whisper_small_int8", &page, &mut sw);
+    page.update(&mut sw, |p, cx| {
+        p.ask_removal(small, cx);
+        p.confirm_removal(true, cx);
+    });
+    settle(&mut sw);
+    assert_eq!(
+        session.settings().unwrap().dictation_model,
+        "",
+        "le choix est vidé"
+    );
+    assert_eq!(page.read_with(&sw, |p, _| p.chosen_dictation()), MODEL_ID);
+    assert_eq!(engine.model_id(), MODEL_ID, "le moteur dicte avec Parakeet");
+    assert!(
+        session.snapshot().download.is_none(),
+        "aucun téléchargement de Whisper"
+    );
+}
+
 /// Sur le Mac, la dictée garde sa ligne « Dictée de macOS », utilisée.
 #[gpui::test]
 fn dictation_on_the_mac_keeps_macos_dictation(cx: &mut TestAppContext) {
