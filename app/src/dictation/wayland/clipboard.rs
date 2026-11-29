@@ -222,6 +222,12 @@ impl Clipboard {
         });
     }
 
+    /// Faux si le fil s'est arrêté (connexion perdue, compositeur parti) :
+    /// tout appel échoue alors, et il faut un nouveau `connect`.
+    pub fn alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
     /// Exécute `f` sur le fil, avec l'état de la boucle (la connexion, le
     /// siège, les globaux, la poignée de la boucle) : le moyen d'y ajouter
     /// d'autres objets Wayland (le clavier virtuel). `None` si le fil ne
@@ -293,7 +299,7 @@ fn run(
         device: Some(device),
         selection: None,
         ours: None,
-        last_save: Restore::Nothing,
+        last_save: Restore::Leave,
         orders: back,
         handle: event_loop.handle(),
         signal: event_loop.get_signal(),
@@ -345,7 +351,9 @@ pub struct LoopState {
     /// L'offre de la sélection courante, d'où qu'elle vienne.
     selection: Option<Offer>,
     ours: Option<Current>,
-    /// Le dernier `save` : ce que tient lieu de garder un texte transitoire.
+    /// Le dernier `save`, pris par le texte transitoire qui le suit (une
+    /// seule copie de l'ancien contenu sur le fil). `Leave` avant tout `save`
+    /// et une fois pris : un texte transitoire sans `save` ne remet rien.
     last_save: Restore,
     orders: channel::Sender<Order>,
     handle: LoopHandle<'static, LoopState>,
@@ -491,7 +499,7 @@ impl LoopState {
             .collect();
         let stands_for = if transient {
             formats.push((SECRET_HINT.0.to_string(), Arc::from(SECRET_HINT.1)));
-            Some(self.last_save.clone())
+            Some(std::mem::replace(&mut self.last_save, Restore::Leave))
         } else {
             None
         };
