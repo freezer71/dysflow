@@ -161,9 +161,13 @@ pub fn recognizer_for(
             };
             Ok(std::sync::Arc::new(WhisperSherpa::new(files, threads)))
         }
+        #[cfg(feature = "stt-sherpa")]
+        crate::models::Runtime::CanarySherpa => Ok(std::sync::Arc::new(
+            sherpa::canary::CanarySherpa::new(threads),
+        )),
         // Au catalogue (tâche 1), moteur pas encore écrit : une erreur
         // franche, jamais un autre moteur à sa place.
-        crate::models::Runtime::CanarySherpa | crate::models::Runtime::PiperSherpa => {
+        crate::models::Runtime::PiperSherpa => {
             let _ = threads;
             anyhow::bail!(crate::tr!(
                 en = "{} is not available yet",
@@ -252,6 +256,7 @@ mod tests {
             ("parakeet_tdt_v3_int8", "Parakeet"),
             ("whisper_small_int8", "Whisper small"),
             ("whisper_large_v3_turbo_int8", "Whisper large-v3-turbo"),
+            ("canary_180m_flash_int8", "Canary 180M Flash"),
         ] {
             let engine = engine_for(package(id), 4);
             if cfg!(feature = "stt-sherpa") {

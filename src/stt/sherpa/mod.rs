@@ -6,6 +6,7 @@
 //! d'ONNX Runtime dans le processus ; `examples/ort_single_copy.rs` le vérifie
 //! (lot 1 de la spec des moteurs).
 
+pub mod canary;
 pub mod parakeet;
 pub mod vad;
 pub mod whisper;
