@@ -284,7 +284,16 @@ impl DictationController {
             self.input(Input::Hold(text), cx);
             return;
         };
-        let copy = cx.background_spawn(deliverer.copy(text.clone()));
+        // Comme le collage : au-delà de `DELIVERY_LIMIT` (compositeur figé),
+        // la future est lâchée et la pilule montre le texte avec « Copier ».
+        let limit = cx.background_executor().timer(DELIVERY_LIMIT);
+        let copy = cx.background_spawn(futures_lite::future::or(
+            deliverer.copy(text.clone()),
+            async move {
+                limit.await;
+                false
+            },
+        ));
         cx.spawn(async move |this, cx| {
             if !copy.await {
                 let _ = this.update(cx, |this, cx| this.input(Input::Hold(text), cx));

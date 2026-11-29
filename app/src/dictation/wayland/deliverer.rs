@@ -41,53 +41,99 @@ trait Keys {
     fn send(&self, steps: &[KeyStep]) -> Result<(), String>;
 }
 
+/// Ce qu'a donné un collage : la réponse au contrôleur, et si la connexion
+/// a failli (écriture ou touches en échec : elle sera refaite).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pasting {
+    delivery: Delivery,
+    failed: bool,
+}
+
 /// Le collage : `class`, la classe de la fenêtre active, n'est demandée
-/// qu'avec un clavier virtuel.
+/// qu'avec un clavier virtuel. `abandoned` dit que le contrôleur a lâché la
+/// future (`DELIVERY_LIMIT`, la pilule montre déjà « Copier ») : rien ne
+/// s'écrit et aucune touche ne part, pour ne pas coller plus tard dans
+/// n'importe quelle fenêtre.
 fn paste_with<B: Board, K: Keys>(
     board: &B,
     keys: Option<&K>,
     class: impl FnOnce() -> Option<String>,
     text: &str,
-) -> Delivery {
+    abandoned: &dyn Fn() -> bool,
+) -> Pasting {
+    if abandoned() {
+        return Pasting {
+            delivery: Delivery::Unreachable,
+            failed: false,
+        };
+    }
+    let Some(keys) = keys else {
+        // Aucun collage possible : une copie ordinaire, qui reste pour
+        // Ctrl+V (le message le dit) ; l'ancien contenu n'est pas gardé.
+        let copied = copy_with(board, text, abandoned);
+        return Pasting {
+            delivery: if copied {
+                Delivery::Copied
+            } else {
+                Delivery::Unreachable
+            },
+            failed: !copied && !abandoned(),
+        };
+    };
     let saved = board.save();
     let owned = match board.set_text(text, true) {
         Ok(owned) => owned,
         Err(why) => {
             eprintln!("dysflow: le texte dicté n'a pas pu s'écrire au presse-papiers ({why})");
-            return Delivery::Unreachable;
+            return Pasting {
+                delivery: Delivery::Unreachable,
+                failed: true,
+            };
         }
     };
-    let Some(keys) = keys else {
-        // Aucun collage possible : l'ancien contenu ne revient pas, le texte
-        // reste pour Ctrl+V (le message le dit).
-        return keep_copied(board, text);
-    };
-    match keys.send(&steps(chord_for(class().as_deref()))) {
+    let chord = chord_for(class().as_deref());
+    if abandoned() {
+        // Lâché pendant l'écriture : aucune touche, l'ancien contenu revient
+        // tout de suite.
+        board.restore_after(Duration::ZERO, saved, owned);
+        return Pasting {
+            delivery: Delivery::Unreachable,
+            failed: false,
+        };
+    }
+    match keys.send(&steps(chord)) {
         Ok(()) => {
             board.restore_after(RESTORE_DELAY, saved, owned);
-            Delivery::Pasted
+            Pasting {
+                delivery: Delivery::Pasted,
+                failed: false,
+            }
         }
         Err(why) => {
             // Les touches ont pu partir ou non : rien n'est remis, le texte
-            // reste copié s'il le peut.
+            // reste copié s'il le peut. Sur une connexion morte, nos sources
+            // meurent avec elle : le compositeur vide la sélection, l'ancien
+            // contenu de l'utilisateur est perdu et la copie échoue aussi —
+            // seule la pilule garde le texte, avec « Copier ».
             eprintln!("dysflow: le raccourci de collage n'a pas pu partir ({why})");
-            keep_copied(board, text)
+            let copied = copy_with(board, text, abandoned);
+            Pasting {
+                delivery: if copied {
+                    Delivery::Copied
+                } else {
+                    Delivery::Unreachable
+                },
+                failed: true,
+            }
         }
     }
 }
 
-/// Le texte réécrit comme une copie ordinaire : `Copied`, sinon
-/// `Unreachable` (la pilule le garde avec « Copier »).
-fn keep_copied<B: Board>(board: &B, text: &str) -> Delivery {
-    if copy_with(board, text) {
-        Delivery::Copied
-    } else {
-        Delivery::Unreachable
+/// Une copie ordinaire, qui reste ; rien si la future est lâchée.
+fn copy_with<B: Board>(board: &B, text: &str, abandoned: &dyn Fn() -> bool) -> bool {
+    if abandoned() {
+        return false;
     }
-}
-
-/// Une copie ordinaire, qui reste.
-fn copy_with<B: Board>(board: &B, text: &str) -> bool {
     match board.set_text(text, false) {
         Ok(_) => true,
         Err(why) => {
@@ -165,60 +211,73 @@ mod linux {
     struct Link {
         keyboard: Option<VirtualKeyboard>,
         clipboard: Clipboard,
+        /// Redemander le clavier virtuel au prochain collage (après un échec
+        /// passager) ; faux une fois créé, absent du compositeur ou refusé.
+        ask_keyboard: bool,
     }
 
     #[derive(Default)]
     struct Inner {
         link: Option<Link>,
-        /// Le compositeur a refusé le clavier virtuel (erreur de protocole,
+        /// Le compositeur a refusé le clavier virtuel (`unauthorized`,
         /// connexion fermée) : on ne le redemande plus, pour ne pas perdre
         /// chaque nouvelle connexion.
         keyboard_refused: bool,
     }
 
     impl Inner {
-        /// La connexion gardée, refaite si elle est morte ; `None` sans
-        /// presse-papiers Wayland.
-        fn link(&mut self) -> Option<&Link> {
+        /// La connexion gardée, refaite si elle est morte, avec son clavier
+        /// virtuel si `keyboard` (redemandé après un échec passager) ;
+        /// `None` sans presse-papiers Wayland.
+        fn link(&mut self, keyboard: bool) -> Option<&Link> {
             if self.link.as_ref().is_some_and(|l| !l.clipboard.alive()) {
                 self.link = None;
             }
             if self.link.is_none() {
-                self.link = self.connect();
+                self.link = Clipboard::connect().map(|clipboard| Link {
+                    keyboard: None,
+                    clipboard,
+                    ask_keyboard: !self.keyboard_refused,
+                });
+            }
+            if keyboard && self.link.as_ref().is_some_and(|l| l.ask_keyboard) {
+                self.add_keyboard();
             }
             self.link.as_ref()
         }
 
-        fn connect(&mut self) -> Option<Link> {
-            let clipboard = Clipboard::connect()?;
-            if self.keyboard_refused {
-                return Some(Link {
-                    keyboard: None,
-                    clipboard,
-                });
-            }
-            match VirtualKeyboard::create(&clipboard) {
-                Ok(keyboard) => Some(Link {
-                    keyboard: Some(keyboard),
-                    clipboard,
-                }),
+        fn add_keyboard(&mut self) {
+            let Some(link) = self.link.as_mut() else {
+                return;
+            };
+            match VirtualKeyboard::create(&link.clipboard) {
+                Ok(keyboard) => {
+                    link.keyboard = Some(keyboard);
+                    link.ask_keyboard = false;
+                }
+                Err(why @ Missing::NotOffered) => {
+                    warn_keyboard(&why);
+                    link.ask_keyboard = false;
+                }
+                // Passager : redemandé au prochain collage.
+                Err(why @ Missing::Failed(_)) => warn_keyboard(&why),
+                Err(why @ Missing::TimedOut(_)) => {
+                    // Le compositeur ne répond pas : la connexion est refaite
+                    // au prochain appel.
+                    warn_keyboard(&why);
+                    self.link = None;
+                }
                 Err(why @ Missing::Refused(_)) => {
                     // L'erreur de protocole a fermé la connexion : une neuve,
-                    // sans clavier virtuel.
+                    // sans clavier virtuel, pour de bon.
                     warn_keyboard(&why);
                     self.keyboard_refused = true;
-                    drop(clipboard);
-                    Clipboard::connect().map(|clipboard| Link {
+                    self.link = None;
+                    self.link = Clipboard::connect().map(|clipboard| Link {
                         keyboard: None,
                         clipboard,
-                    })
-                }
-                Err(why) => {
-                    warn_keyboard(&why);
-                    Some(Link {
-                        keyboard: None,
-                        clipboard,
-                    })
+                        ask_keyboard: false,
+                    });
                 }
             }
         }
@@ -226,7 +285,18 @@ mod linux {
 
     fn warn_keyboard(why: &Missing) {
         if !KEYBOARD_WARNED.swap(true, Ordering::SeqCst) {
-            eprintln!("dysflow: pas de clavier virtuel Wayland ({why}) : la dictée sera copiée, pas collée");
+            eprintln!(
+                "dysflow: pas de clavier virtuel Wayland ({why}) : la dictée sera copiée, pas collée"
+            );
+        }
+    }
+
+    /// Mis à vrai quand la future du contrôleur est lâchée (ou finie).
+    struct Abandon(Arc<AtomicBool>);
+
+    impl Drop for Abandon {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
         }
     }
 
@@ -245,23 +315,32 @@ mod linux {
 
         /// Fait `work` sur un fil à part (les appels au presse-papiers sont
         /// bloquants) ; la future rend son résultat, ou `fallback` si le fil
-        /// n'a pas pu partir. La lâcher n'arrête pas le travail : la remise
-        /// de l'ancien contenu est déjà confiée au fil `dysflow-saisie`.
+        /// n'a pas pu partir. Lâcher la future (`DELIVERY_LIMIT`) le dit au
+        /// travail (`abandoned`) : s'il attendait encore le verrou ou le
+        /// compositeur, il ne fait rien ; la remise d'un collage déjà fait
+        /// reste confiée au fil `dysflow-saisie`.
         fn on_thread<R: Send + 'static>(
             &self,
             fallback: R,
-            work: impl FnOnce(&mut Inner) -> R + Send + 'static,
+            work: impl FnOnce(&mut Inner, &dyn Fn() -> bool) -> R + Send + 'static,
         ) -> BoxFuture<R> {
             let inner = self.inner.clone();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let abandon = Abandon(dropped.clone());
             let (reply, answer) = async_channel::bounded(1);
             let spawned = std::thread::Builder::new()
                 .name("dysflow-collage".into())
                 .spawn(move || {
                     let mut inner = inner.lock().unwrap_or_else(|p| p.into_inner());
-                    let _ = reply.send_blocking(work(&mut inner));
+                    let abandoned = || dropped.load(Ordering::SeqCst);
+                    if abandoned() {
+                        return;
+                    }
+                    let _ = reply.send_blocking(work(&mut inner, &abandoned));
                 })
                 .is_ok();
             Box::pin(async move {
+                let _abandon = abandon;
                 if !spawned {
                     return fallback;
                 }
@@ -272,24 +351,36 @@ mod linux {
 
     impl Deliverer for WaylandDeliverer {
         fn paste(&self, text: String) -> BoxFuture<Delivery> {
-            self.on_thread(Delivery::Unreachable, move |inner| {
-                let Some(link) = inner.link() else {
+            self.on_thread(Delivery::Unreachable, move |inner, abandoned| {
+                let Some(link) = inner.link(true) else {
                     return Delivery::Unreachable;
                 };
-                paste_with(
+                let pasting = paste_with(
                     &link.clipboard,
                     link.keyboard.as_ref(),
                     hyprland_class,
                     &text,
-                )
+                    abandoned,
+                );
+                if pasting.failed {
+                    // Écriture ou touches en échec : connexion neuve au
+                    // prochain appel.
+                    inner.link = None;
+                }
+                pasting.delivery
             })
         }
 
         fn copy(&self, text: String) -> BoxFuture<bool> {
-            self.on_thread(false, move |inner| {
-                inner
-                    .link()
-                    .is_some_and(|link| copy_with(&link.clipboard, &text))
+            self.on_thread(false, move |inner, abandoned| {
+                let Some(link) = inner.link(false) else {
+                    return false;
+                };
+                let copied = copy_with(&link.clipboard, &text, abandoned);
+                if !copied && !abandoned() {
+                    inner.link = None;
+                }
+                copied
             })
         }
     }
@@ -459,16 +550,44 @@ mod tests {
         }
     }
 
+    fn keys(log: &Log, fail: bool) -> FakeKeys {
+        FakeKeys {
+            log: log.clone(),
+            fail,
+        }
+    }
+
+    /// Un collage que le contrôleur attend jusqu'au bout.
+    fn paste<B: Board>(
+        board: &B,
+        keys: Option<&FakeKeys>,
+        class: impl FnOnce() -> Option<String>,
+        text: &str,
+    ) -> Pasting {
+        paste_with(board, keys, class, text, &|| false)
+    }
+
+    fn ok(delivery: Delivery) -> Pasting {
+        Pasting {
+            delivery,
+            failed: false,
+        }
+    }
+
+    fn failed(delivery: Delivery) -> Pasting {
+        Pasting {
+            delivery,
+            failed: true,
+        }
+    }
+
     #[test]
     fn paste_saves_writes_transient_sends_the_chord_then_restores_after_the_delay() {
         let log = Log::default();
         let board = FakeBoard::new(&log, old());
-        let keys = FakeKeys {
-            log: log.clone(),
-            fail: false,
-        };
-        let outcome = paste_with(&board, Some(&keys), class(&log, Some("firefox")), "bonjour");
-        assert_eq!(outcome, Delivery::Pasted);
+        let keys = keys(&log, false);
+        let outcome = paste(&board, Some(&keys), class(&log, Some("firefox")), "bonjour");
+        assert_eq!(outcome, ok(Delivery::Pasted));
         // Rien n'est remis avant l'échéance de la minuterie.
         assert_eq!(
             *log.borrow(),
@@ -488,17 +607,10 @@ mod tests {
     fn without_a_virtual_keyboard_the_text_stays_copied() {
         let log = Log::default();
         let board = FakeBoard::new(&log, old());
-        let outcome = paste_with(
-            &board,
-            None::<&FakeKeys>,
-            class(&log, Some("kitty")),
-            "bonjour",
-        );
-        assert_eq!(outcome, Delivery::Copied);
-        assert_eq!(
-            *log.borrow(),
-            vec![Call::Save, set("bonjour", true), set("bonjour", false)]
-        );
+        let outcome = paste(&board, None, class(&log, Some("kitty")), "bonjour");
+        assert_eq!(outcome, ok(Delivery::Copied));
+        // Ni lecture de l'ancien contenu ni texte transitoire : une copie.
+        assert_eq!(*log.borrow(), vec![set("bonjour", false)]);
         assert!(board.fire().is_empty(), "aucune remise");
     }
 
@@ -507,12 +619,9 @@ mod tests {
         let log = Log::default();
         let mut board = FakeBoard::new(&log, old());
         board.fail_set = true;
-        let keys = FakeKeys {
-            log: log.clone(),
-            fail: false,
-        };
-        let outcome = paste_with(&board, Some(&keys), class(&log, None), "bonjour");
-        assert_eq!(outcome, Delivery::Unreachable);
+        let keys = keys(&log, false);
+        let outcome = paste(&board, Some(&keys), class(&log, None), "bonjour");
+        assert_eq!(outcome, failed(Delivery::Unreachable));
         assert!(!log.borrow().iter().any(|c| matches!(c, Call::Send(_))));
         assert!(board.fire().is_empty(), "aucune remise");
     }
@@ -521,12 +630,9 @@ mod tests {
     fn a_terminal_class_sends_ctrl_shift_v() {
         let log = Log::default();
         let board = FakeBoard::new(&log, old());
-        let keys = FakeKeys {
-            log: log.clone(),
-            fail: false,
-        };
-        let outcome = paste_with(&board, Some(&keys), class(&log, Some("kitty")), "ls");
-        assert_eq!(outcome, Delivery::Pasted);
+        let keys = keys(&log, false);
+        let outcome = paste(&board, Some(&keys), class(&log, Some("kitty")), "ls");
+        assert_eq!(outcome, ok(Delivery::Pasted));
         assert!(log.borrow().contains(&Call::Send(steps(Chord::CtrlShiftV))));
         assert!(!log.borrow().contains(&Call::Send(steps(Chord::CtrlV))));
     }
@@ -535,12 +641,9 @@ mod tests {
     fn a_copy_made_during_the_delay_is_kept() {
         let log = Log::default();
         let board = FakeBoard::new(&log, old());
-        let keys = FakeKeys {
-            log: log.clone(),
-            fail: false,
-        };
-        let outcome = paste_with(&board, Some(&keys), class(&log, None), "bonjour");
-        assert_eq!(outcome, Delivery::Pasted);
+        let keys = keys(&log, false);
+        let outcome = paste(&board, Some(&keys), class(&log, None), "bonjour");
+        assert_eq!(outcome, ok(Delivery::Pasted));
         // L'utilisateur copie autre chose avant l'échéance : notre texte
         // n'est plus la sélection, sa copie reste.
         board.user_copies();
@@ -552,52 +655,73 @@ mod tests {
     fn keys_that_fail_leave_the_text_copied_without_restoring() {
         let log = Log::default();
         let board = FakeBoard::new(&log, old());
-        let keys = FakeKeys {
-            log: log.clone(),
-            fail: true,
-        };
-        let outcome = paste_with(&board, Some(&keys), class(&log, None), "bonjour");
-        assert_eq!(outcome, Delivery::Copied);
+        let keys = keys(&log, true);
+        let outcome = paste(&board, Some(&keys), class(&log, None), "bonjour");
+        assert_eq!(outcome, failed(Delivery::Copied));
         assert_eq!(log.borrow().last(), Some(&set("bonjour", false)));
         assert!(board.fire().is_empty(), "aucune remise");
     }
 
     #[test]
-    fn a_second_write_that_fails_leaves_the_pill_with_copy() {
-        // Sans clavier virtuel, le texte transitoire écrit, puis la copie qui
-        // échoue : la pilule garde le texte, au lieu d'un « Texte copié » douteux.
-        struct SecondFails(FakeBoard, RefCell<u32>);
-        impl Board for SecondFails {
-            type Owned = Ours;
-            fn save(&self) -> Restore {
-                self.0.save()
-            }
-            fn set_text(&self, text: &str, transient: bool) -> Result<Self::Owned, String> {
-                *self.1.borrow_mut() += 1;
-                if *self.1.borrow() > 1 {
-                    return Err("connexion perdue".to_string());
-                }
-                self.0.set_text(text, transient)
-            }
-            fn restore_after(&self, after: Duration, restore: Restore, owned: Self::Owned) {
-                self.0.restore_after(after, restore, owned)
-            }
-        }
+    fn a_copy_that_fails_without_keyboard_leaves_the_pill_with_copy() {
         let log = Log::default();
-        let board = SecondFails(FakeBoard::new(&log, old()), RefCell::new(0));
-        let outcome = paste_with(&board, None::<&FakeKeys>, class(&log, None), "bonjour");
-        assert_eq!(outcome, Delivery::Unreachable);
+        let mut board = FakeBoard::new(&log, old());
+        board.fail_set = true;
+        let outcome = paste(&board, None, class(&log, None), "bonjour");
+        assert_eq!(outcome, failed(Delivery::Unreachable));
+    }
+
+    #[test]
+    fn an_abandoned_paste_writes_nothing_and_sends_no_key() {
+        // Lâché avant que le fil ne commence (il attendait le verrou).
+        let log = Log::default();
+        let board = FakeBoard::new(&log, old());
+        let keys = keys(&log, false);
+        let outcome = paste_with(&board, Some(&keys), class(&log, None), "bonjour", &|| true);
+        assert_eq!(outcome, ok(Delivery::Unreachable));
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+        let outcome = paste_with(&board, None::<&FakeKeys>, class(&log, None), "x", &|| true);
+        assert_eq!(outcome, ok(Delivery::Unreachable));
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+    }
+
+    #[test]
+    fn a_paste_abandoned_before_the_keys_sends_none_and_restores_at_once() {
+        // Lâché pendant l'écriture (le compositeur tardait) : aucune touche,
+        // l'ancien contenu revient tout de suite.
+        let log = Log::default();
+        let board = FakeBoard::new(&log, old());
+        let keys = keys(&log, false);
+        let dropped = Rc::new(RefCell::new(false));
+        let flag = dropped.clone();
+        let class = move || {
+            *flag.borrow_mut() = true;
+            None
+        };
+        let outcome = paste_with(&board, Some(&keys), class, "bonjour", &|| *dropped.borrow());
+        assert_eq!(outcome, ok(Delivery::Unreachable));
+        assert!(!log.borrow().iter().any(|c| matches!(c, Call::Send(_))));
+        assert_eq!(board.fire(), vec![Duration::ZERO]);
+        assert_eq!(log.borrow().last(), Some(&Call::Restored(old())));
     }
 
     #[test]
     fn copy_writes_a_text_that_stays() {
         let log = Log::default();
         let board = FakeBoard::new(&log, old());
-        assert!(copy_with(&board, "bonjour"));
+        assert!(copy_with(&board, "bonjour", &|| false));
         assert_eq!(*log.borrow(), vec![set("bonjour", false)]);
         let mut board = FakeBoard::new(&log, old());
         board.fail_set = true;
-        assert!(!copy_with(&board, "bonjour"));
+        assert!(!copy_with(&board, "bonjour", &|| false));
+    }
+
+    #[test]
+    fn an_abandoned_copy_writes_nothing() {
+        let log = Log::default();
+        let board = FakeBoard::new(&log, old());
+        assert!(!copy_with(&board, "bonjour", &|| true));
+        assert!(log.borrow().is_empty());
     }
 
     #[test]
@@ -612,5 +736,8 @@ mod tests {
         assert_eq!(hyprland_socket(Some("/run/user/1000"), Some("")), None);
         // Une signature qui sortirait du dossier est refusée.
         assert_eq!(hyprland_socket(Some("/run/user/1000"), Some("../x")), None);
+        assert_eq!(hyprland_socket(Some("/run/user/1000"), Some(".")), None);
+        assert_eq!(hyprland_socket(Some("/run/user/1000"), Some("..")), None);
+        assert_eq!(hyprland_socket(Some("/run/user/1000"), Some("a\0b")), None);
     }
 }

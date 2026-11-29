@@ -432,6 +432,36 @@ fn copy_last_dictation_under_wayland_falls_back_to_the_pill(cx: &mut TestAppCont
     assert_eq!(clipboard(cx), None);
 }
 
+/// Une copie par le moyen de saisie qui ne répond jamais (compositeur
+/// figé) ne laisse pas le texte nulle part : après `DELIVERY_LIMIT`, la
+/// pilule le montre avec « Copier ».
+#[gpui::test]
+fn a_copy_that_never_answers_ends_in_the_pill(cx: &mut TestAppContext) {
+    let fake = FakeDeliverer::new(Delivery::Pasted, true);
+    fake.hold();
+    let rig = rig_delivering(cx, &fake);
+    rig.requests.update(cx, |d, cx| {
+        d.set_last_dictation(Some("Déjà dit.".into()), cx)
+    });
+    let started = cx.executor().now();
+    rig.controller.update(cx, |c, cx| c.copy_last(cx));
+    rig.settle(cx, "la pilule avec « Copier »", |r, cx| {
+        r.phase(cx) == Phase::Holding("Déjà dit.".into())
+    });
+    assert!(
+        cx.executor().now() - started >= DELIVERY_LIMIT - Duration::from_millis(500),
+        "pas avant la limite"
+    );
+    assert_eq!(fake.copied(), vec!["Déjà dit.".to_string()]);
+    assert_eq!(cx.windows().len(), 1);
+    // Une réponse tardive n'y change rien.
+    fake.release();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(rig.phase(cx), Phase::Holding("Déjà dit.".into()));
+    assert_eq!(clipboard(cx), None);
+}
+
 /// Ruling 4 : la pilule qui aurait reçu le focus n'est pas « une fenêtre
 /// de Dysflow au clavier » : le texte est collé, pas copié par GPUI.
 #[gpui::test]

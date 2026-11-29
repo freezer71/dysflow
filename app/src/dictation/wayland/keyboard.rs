@@ -9,6 +9,10 @@ use super::rules::{keymap, KeyStep};
 use rustix::fs::{memfd_create, MemfdFlags};
 use rustix::time::{clock_gettime, ClockId};
 use std::os::fd::AsFd;
+use std::sync::mpsc;
+use std::time::Duration;
+use wayland_client::backend::WaylandError;
+use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
 /// Le protocole, tel que wayland-scanner le génère (comme les crates
@@ -51,9 +55,12 @@ pub struct VirtualKeyboard {
 pub enum Missing {
     /// Le compositeur ne l'annonce pas (KDE, GNOME…) : la connexion reste bonne.
     NotOffered,
-    /// Le compositeur l'a refusé : l'erreur de protocole a fermé la connexion.
+    /// Le compositeur l'a refusé (`unauthorized`) : l'erreur de protocole a
+    /// fermé la connexion, et c'est définitif.
     Refused(String),
-    /// Autre échec (memfd, fil qui ne répond pas).
+    /// Le compositeur ou le fil ne répond pas : la connexion est à refaire.
+    TimedOut(String),
+    /// Autre échec passager (memfd) : à redemander au collage suivant.
     Failed(String),
 }
 
@@ -62,50 +69,65 @@ impl std::fmt::Display for Missing {
         match self {
             Missing::NotOffered => write!(f, "zwp_virtual_keyboard_manager_v1 non annoncé"),
             Missing::Refused(why) => write!(f, "refusé par le compositeur : {why}"),
-            Missing::Failed(why) => write!(f, "{why}"),
+            Missing::TimedOut(why) | Missing::Failed(why) => write!(f, "{why}"),
         }
     }
 }
 
+/// L'attente maximale de la réponse du compositeur à la création.
+const CREATE_LIMIT: Duration = Duration::from_secs(1);
+
 impl VirtualKeyboard {
     /// Crée le clavier virtuel sur le siège du `Clipboard` et lui envoie son
-    /// keymap. Bloquant (un aller-retour, qui dit aussitôt un refus du
-    /// compositeur) : jamais sur le fil de l'interface.
+    /// keymap, puis attend au plus `CREATE_LIMIT` la réponse d'un
+    /// `wl_display.sync` : un refus du compositeur (erreur de protocole) se
+    /// voit là. Bloquant : jamais sur le fil de l'interface ; le fil
+    /// `dysflow-saisie`, lui, ne bloque jamais.
     pub fn create(clipboard: &Clipboard) -> Result<VirtualKeyboard, Missing> {
-        clipboard
-            .run(|state: &mut LoopState| {
-                let qh = state.queue_handle();
-                let manager = state
-                    .globals()
-                    .bind::<ZwpVirtualKeyboardManagerV1, _, _>(qh, 1..=1, ())
-                    .map_err(|_| Missing::NotOffered)?;
-                let keyboard = manager.create_virtual_keyboard(state.seat(), qh, ());
-                let sent = send_keymap(&keyboard);
-                if let Err(why) = sent {
-                    keyboard.destroy();
-                    return Err(Missing::Failed(why));
-                }
-                // Un compositeur qui refuse le clavier envoie une erreur de
-                // protocole : l'aller-retour la reçoit ici.
-                if let Err(e) = state.connection().roundtrip() {
-                    return Err(Missing::Refused(e.to_string()));
-                }
-                Ok(VirtualKeyboard {
+        let created = clipboard.run(|state: &mut LoopState| {
+            let qh = state.queue_handle();
+            let manager = state
+                .globals()
+                .bind::<ZwpVirtualKeyboardManagerV1, _, _>(qh, 1..=1, ())
+                .map_err(|_| Missing::NotOffered)?;
+            let keyboard = manager.create_virtual_keyboard(state.seat(), qh, ());
+            if let Err(why) = send_keymap(&keyboard) {
+                keyboard.destroy();
+                return Err(Missing::Failed(why));
+            }
+            let (done, synced) = mpsc::sync_channel(1);
+            state.connection().display().sync(qh, done);
+            let _ = state.connection().flush();
+            Ok((
+                VirtualKeyboard {
                     keyboard,
                     conn: state.connection().clone(),
-                })
-            })
-            .unwrap_or_else(|| {
-                Err(Missing::Failed(
-                    "le fil dysflow-saisie ne répond pas".into(),
-                ))
-            })
+                },
+                synced,
+            ))
+        });
+        let (keyboard, synced) = created.unwrap_or_else(|| {
+            Err(Missing::TimedOut(
+                "le fil dysflow-saisie ne répond pas".into(),
+            ))
+        })?;
+        match synced.recv_timeout(CREATE_LIMIT) {
+            Ok(()) => Ok(keyboard),
+            Err(_) => Err(match keyboard.conn.protocol_error() {
+                Some(e) if e.object_interface.starts_with("zwp_virtual_keyboard") => {
+                    Missing::Refused(e.message)
+                }
+                Some(e) => Missing::TimedOut(format!("erreur de protocole : {e}")),
+                None => Missing::TimedOut("le compositeur ne répond pas".into()),
+            }),
+        }
     }
 
     /// Envoie les pas, tous d'un bloc (horodatés en millisecondes du temps
-    /// monotone), puis attend que le compositeur les ait traités. Les requêtes
-    /// partent ensemble dans le même envoi : aucune touche ne reste enfoncée
-    /// faute d'un pas. Bloquant.
+    /// monotone), sans attendre le compositeur : les requêtes partent
+    /// ensemble, aucune touche ne reste enfoncée faute d'un pas, et elles
+    /// précèdent sur le socket la remise de l'ancien contenu. Une connexion
+    /// morte se voit à l'envoi (`EPIPE`). Ne bloque pas.
     pub fn send(&self, steps: &[KeyStep]) -> Result<(), String> {
         for step in steps {
             if let Some(depressed) = step.modifiers {
@@ -115,10 +137,12 @@ impl VirtualKeyboard {
                 self.keyboard.key(now_ms(), key, u32::from(down));
             }
         }
-        self.conn
-            .roundtrip()
-            .map(|_| ())
-            .map_err(|e| format!("envoi des touches au compositeur : {e}"))
+        match self.conn.flush() {
+            Ok(()) => Ok(()),
+            // Le reste part au prochain envoi du fil `dysflow-saisie`.
+            Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+            Err(e) => Err(format!("envoi des touches au compositeur : {e}")),
+        }
     }
 }
 
@@ -188,5 +212,21 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for LoopState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+/// La réponse du `wl_display.sync` de `create`.
+impl Dispatch<WlCallback, mpsc::SyncSender<()>> for LoopState {
+    fn event(
+        _: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        done: &mpsc::SyncSender<()>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            let _ = done.try_send(());
+        }
     }
 }

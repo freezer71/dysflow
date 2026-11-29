@@ -36,7 +36,7 @@ pub trait Deliverer: Send + Sync {
 }
 
 /// La doublure des essais : elle note les textes reçus et rend les réponses
-/// données. `hold` retient les collages jusqu'à `release`.
+/// données. `hold` retient les collages et les copies jusqu'à `release`.
 pub struct FakeDeliverer {
     paste: Delivery,
     copy: bool,
@@ -67,12 +67,12 @@ impl FakeDeliverer {
         self.copied.lock().unwrap().clone()
     }
 
-    /// Les collages suivants ne rendent qu'après `release`.
+    /// Les collages et les copies suivants ne rendent qu'après `release`.
     pub fn hold(&self) {
         *self.gate.lock().unwrap() = Some(async_channel::bounded(1));
     }
 
-    /// Les collages retenus rendent leur réponse.
+    /// Les collages et les copies retenus rendent leur réponse.
     pub fn release(&self) {
         self.gate.lock().unwrap().take();
     }
@@ -94,7 +94,13 @@ impl Deliverer for FakeDeliverer {
 
     fn copy(&self, text: String) -> BoxFuture<bool> {
         self.copied.lock().unwrap().push(text);
+        let gate = self.gate.lock().unwrap().as_ref().map(|(_, r)| r.clone());
         let copied = self.copy;
-        Box::pin(async move { copied })
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                let _ = gate.recv().await;
+            }
+            copied
+        })
     }
 }
