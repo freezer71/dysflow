@@ -509,7 +509,9 @@ mod tests {
         /// (fenêtres de 10 ms sous -40 dB, par plages d'au moins 50 ms) durent
         /// plus en tout. Mesuré sur siwis : les pauses de VITS sont courtes
         /// (0,05 à 0,16 s chacune) ; la ponctuation allonge surtout les
-        /// syllabes qui la précèdent. Whisper dit ce qu'il entend.
+        /// syllabes qui la précèdent. Whisper dit ce qu'il entend. Sur gilles,
+        /// la phrase sans ponctuation dure de 2,9 à 5,6 s d'un tirage à
+        /// l'autre (mesuré, huit passages) : d'où les médianes.
         #[test]
         #[ignore = "demande les voix Piper (DYSFLOW_MODELS), dysflow-espeak et la bibliothèque de sherpa-onnx"]
         fn punctuation_gives_pauses() {
@@ -550,19 +552,33 @@ mod tests {
                         "Bonjour je lis lentement ce texte puis la suite",
                     )
                 };
-                let with = session.synthesize(marked, &TtsParams::default()).unwrap();
-                let without = session.synthesize(plain, &TtsParams::default()).unwrap();
-                let (a, b) = (inner_silence(&with), inner_silence(&without));
-                let path = write_wav(&format!("{id}-ponctuation"), &with);
-                write_wav(&format!("{id}-sans-ponctuation"), &without);
+                // VITS tire ses durées au hasard (`noise_scale_w`) : cinq
+                // tirages de chaque, comparés par leurs médianes.
+                let mut draw = |text: &str| -> (Vec<crate::tts::PcmBuffer>, f64, f64) {
+                    let mut all: Vec<_> = (0..5)
+                        .map(|_| session.synthesize(text, &TtsParams::default()).unwrap())
+                        .collect();
+                    all.sort_by_key(|pcm| pcm.duration);
+                    let mut silences: Vec<f64> = all.iter().map(inner_silence).collect();
+                    silences.sort_by(f64::total_cmp);
+                    let durations: Vec<String> = all
+                        .iter()
+                        .map(|pcm| format!("{:.2}", pcm.duration.as_secs_f64()))
+                        .collect();
+                    println!("{id} « {text} » : {} s", durations.join(" "));
+                    let median = all[2].duration.as_secs_f64();
+                    (all, median, silences[2])
+                };
+                let (with, with_median, a) = draw(marked);
+                let (without, without_median, b) = draw(plain);
+                let path = write_wav(&format!("{id}-ponctuation"), &with[2]);
+                write_wav(&format!("{id}-sans-ponctuation"), &without[2]);
                 println!(
-                    "{id} : ponctuée {:.2} s (silences internes {a:.2} s), sans {:.2} s ({b:.2} s), {} ; Whisper entend « {} »",
-                    with.duration.as_secs_f64(),
-                    without.duration.as_secs_f64(),
+                    "{id} : médianes ponctuée {with_median:.2} s (silences internes {a:.2} s), sans {without_median:.2} s ({b:.2} s), {} ; Whisper entend « {} »",
                     path.display(),
-                    heard(id, &with)
+                    heard(id, &with[2])
                 );
-                assert!(with.duration > without.duration, "{id}");
+                assert!(with_median > without_median, "{id}");
                 assert!(a > b, "{id} : {a} s contre {b} s");
             }
         }
