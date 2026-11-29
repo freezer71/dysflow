@@ -231,17 +231,21 @@ const EN_E2M: &[(&str, &str)] = &[
     ("ɬ", "l"), ("\u{303}", ""),
 ];
 
-/// La sortie brute d'espeak-ng mise aux symboles de Kokoro, comme misaki.
-pub(crate) fn finish(language: &str, raw: &str) -> String {
-    // Liens d'espeak-ng (U+0361) en « ^ », drapeaux de langue « (en) » retirés
-    // (avec `--tie`, leurs lettres sont liées aussi : « (^e^n) »).
+/// Les drapeaux de langue d'espeak-ng (« (en) »), retirés. Avec `--tie`, leurs
+/// lettres sont liées aussi : « (^e^n) ».
+pub(crate) fn without_language_flags(s: &str) -> String {
     static FLAGS: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"\((?:\^?[a-z]){2,3}(?:\^?-(?:\^?[a-z0-9])+)?\)").expect("motif fixe")
     });
+    FLAGS.replace_all(s, "").into_owned()
+}
+
+/// La sortie brute d'espeak-ng mise aux symboles de Kokoro, comme misaki.
+pub(crate) fn finish(language: &str, raw: &str) -> String {
     static SYLLABIC: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(\S)\u{329}").expect("motif fixe"));
-    let mut ps = raw.replace('\u{361}', "^");
-    ps = FLAGS.replace_all(&ps, "").into_owned();
+    // Liens d'espeak-ng (U+0361) en « ^ », puis drapeaux de langue retirés.
+    let mut ps = without_language_flags(&raw.replace('\u{361}', "^"));
     ps = ps.split_whitespace().collect::<Vec<_>>().join(" ");
     if voice_of(language) == "en-us" {
         for (old, new) in EN_E2M {
@@ -502,9 +506,11 @@ impl EspeakProcess {
     }
 }
 
-impl Phonemizer for EspeakProcess {
-    fn phonemize(&mut self, language: &str, items: &[String]) -> Result<Vec<String>> {
-        let voice = voice_of(language);
+impl EspeakProcess {
+    /// Les phonèmes bruts d'espeak-ng pour la voix donnée, tels qu'il les
+    /// écrit : liens U+0361 et drapeaux de langue gardés. Kokoro les met à
+    /// ses symboles (`finish`) ; Piper garde ceux que son `tokens.txt` connaît.
+    pub fn phonemize_raw(&mut self, voice: &'static str, items: &[String]) -> Result<Vec<String>> {
         let pieces: Vec<Vec<Piece>> = items.iter().map(|t| split_punctuation(&prepare(t))).collect();
         // Chaque morceau de texte, en une ou plusieurs lignes.
         let chunked: Vec<Vec<String>> = pieces
@@ -545,9 +551,16 @@ impl Phonemizer for EspeakProcess {
                         Piece::Marks(m) => raw.push_str(m),
                     }
                 }
-                finish(language, &raw)
+                raw
             })
             .collect())
+    }
+}
+
+impl Phonemizer for EspeakProcess {
+    fn phonemize(&mut self, language: &str, items: &[String]) -> Result<Vec<String>> {
+        let raw = self.phonemize_raw(voice_of(language), items)?;
+        Ok(raw.iter().map(|r| finish(language, r)).collect())
     }
 
     fn stop(&mut self) {
@@ -877,6 +890,22 @@ mod tests {
         assert_eq!(finish("fr", "(\u{361}e\u{361}n)zˈa\u{361}ɪzəmiz(\u{361}f\u{361}r)"), "zˈIzəmiz");
         assert_eq!(finish("en", "hə\u{2c8}lo\u{361}ʊ ɐ"), "hə\u{2c8}lO ə");
         assert_eq!(finish("en", "ɹˈɑːdɚ"), "ɹˈɑdəɹ");
+    }
+
+    #[test]
+    fn raw_phonemes_keep_ties_and_flags_and_kokoro_still_gets_them_finished() {
+        let raw = "t\u{361}ʃˈa (en)ʃˈuː(fr)";
+        let answer = move |_: usize, items: &[String]| {
+            let frames: Vec<Vec<u8>> = items.iter().map(|_| raw.as_bytes().to_vec()).chain([b"ok".to_vec()]).collect();
+            Some(framed(&frames))
+        };
+        let mut espeak = fake(answer);
+        let out = espeak.phonemize_raw("fr-fr", &strings(&["tchat"])).unwrap();
+        assert_eq!(out, [raw]);
+        assert!(out[0].contains('\u{361}') && out[0].contains("(en)"));
+        let mut espeak = fake(answer);
+        assert_eq!(espeak.phonemize("fr", &strings(&["tchat"])).unwrap(), [finish("fr", raw)]);
+        assert_eq!(without_language_flags("ʃˈa (en)ʃˈuː(fr)"), "ʃˈa ʃˈuː");
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub mod lazy;
 pub mod params;
 pub mod fallback;
 pub mod kokoro;
+pub mod piper;
 pub mod pool;
 pub mod preview;
 pub mod silent;
