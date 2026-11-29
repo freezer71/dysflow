@@ -35,6 +35,9 @@ pub const DOWNLOAD_POLL: Duration = Duration::from_millis(200);
 /// téléchargement à peine accepté, sans sonder sans fin un téléchargement
 /// parti sans installer le modèle (Ruling 16, I6).
 pub const DOWNLOAD_GONE_PROBES: u32 = 8;
+/// Le moyen de saisie a ce temps pour répondre ; au-delà, la pilule garde
+/// le texte avec « Copier » (`Delivery::Unreachable`).
+pub const DELIVERY_LIMIT: Duration = Duration::from_secs(2);
 /// Les barres reçoivent au plus 60 tranches du spectre par seconde.
 pub const LEVELS_EVERY: Duration = Duration::from_micros(16_667);
 
@@ -257,6 +260,11 @@ impl DictationController {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             return;
         }
+        // Pendant une remise, le moyen de saisie tient le presse-papiers
+        // (le texte transitoire, puis l'ancien contenu) : ne pas le croiser.
+        if *self.flow.phase() == Phase::Delivering {
+            return;
+        }
         let Some(deliverer) = self.platform.deliverer.clone() else {
             self.input(Input::Hold(text), cx);
             return;
@@ -321,16 +329,20 @@ impl DictationController {
         }
     }
 
-    /// Remet le texte : une fenêtre de l'app (hors pilule) a le clavier,
-    /// GPUI peut écrire et Ctrl+V irait à Dysflow, le texte est seulement
-    /// copié (parité Mac `ownWindow`) ; sinon le moyen de saisie le colle,
-    /// hors du fil de l'interface. Sa réponse d'une dictée annulée
-    /// entre-temps est ignorée, comme les messages du moteur.
+    /// Remet le texte : une fenêtre ouverte de l'app, hors pilule, a le
+    /// clavier, GPUI peut écrire et Ctrl+V irait à Dysflow, le texte est
+    /// seulement copié (parité Mac `ownWindow`) ; sinon le moyen de saisie
+    /// le colle, hors du fil de l'interface, en `DELIVERY_LIMIT` au plus.
+    /// Sa réponse d'une dictée annulée entre-temps est ignorée, comme les
+    /// messages du moteur.
     fn deliver(&mut self, text: String, cx: &mut Context<Self>) {
         let pill = self.pill.as_ref().map(|p| p.handle.window_id());
+        // Une fenêtre fermée (la pilule partie) n'a plus le clavier, même si
+        // la plateforme la dit encore active.
+        let open = cx.windows();
         if cx
             .active_window()
-            .is_some_and(|w| Some(w.window_id()) != pill)
+            .is_some_and(|w| open.contains(&w) && Some(w.window_id()) != pill)
         {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.input(Input::Delivered(Delivery::Copied), cx);
@@ -341,7 +353,17 @@ impl DictationController {
             return;
         };
         let n = self.dictation;
-        let pasted = cx.background_spawn(deliverer.paste(text));
+        // Au-delà de la limite, la future du collage est lâchée et la pilule
+        // garde le texte. Une réponse plus tardive n'arrive donc jamais ici ;
+        // et si elle arrivait, la marche, sortie de `Delivering`, l'ignorerait.
+        let limit = cx.background_executor().timer(DELIVERY_LIMIT);
+        let pasted = cx.background_spawn(futures_lite::future::or(
+            deliverer.paste(text),
+            async move {
+                limit.await;
+                Delivery::Unreachable
+            },
+        ));
         cx.spawn(async move |this, cx| {
             let outcome = pasted.await;
             let _ = this.update(cx, |this, cx| {

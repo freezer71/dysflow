@@ -27,9 +27,11 @@ pub enum Delivery {
 pub trait Deliverer: Send + Sync {
     /// Écrit le texte au presse-papiers (marqué transitoire) et envoie le
     /// raccourci de collage ; rend après l'envoi des touches, la remise de
-    /// l'ancien contenu se fait ensuite, sans être attendue.
+    /// l'ancien contenu se fait ensuite, sans être attendue. L'appel
+    /// lui-même ne bloque pas ; tout le travail est dans la future.
     fn paste(&self, text: String) -> BoxFuture<Delivery>;
     /// Une copie ordinaire, qui reste ; `false` si elle est impossible.
+    /// L'appel lui-même ne bloque pas ; tout le travail est dans la future.
     fn copy(&self, text: String) -> BoxFuture<bool>;
 }
 

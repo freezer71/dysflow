@@ -17,7 +17,9 @@ use dysflow::reader::build::silent_reader;
 use dysflow::reader::command::Command;
 use dysflow::reader::handle::{ReaderHandle, Request};
 use dysflow::stt::dictation::Event;
-use dysflow_app::dictation::controller::{clipboard_reachable, DictationController, PillPlatform};
+use dysflow_app::dictation::controller::{
+    clipboard_reachable, DictationController, PillPlatform, DELIVERY_LIMIT,
+};
 use dysflow_app::dictation::deliver::{Deliverer, Delivery, FakeDeliverer};
 use dysflow_app::dictation::engine::{FakeEngine, ModelState};
 use dysflow_app::dictation::flow::Phase;
@@ -428,6 +430,82 @@ fn copy_last_dictation_under_wayland_falls_back_to_the_pill(cx: &mut TestAppCont
     assert_eq!(fake.copied(), vec!["Déjà dit.".to_string()]);
     assert_eq!(cx.windows().len(), 1);
     assert_eq!(clipboard(cx), None);
+}
+
+/// Ruling 4 : la pilule qui aurait reçu le focus n'est pas « une fenêtre
+/// de Dysflow au clavier » : le texte est collé, pas copié par GPUI.
+#[gpui::test]
+fn an_active_pill_does_not_count_as_a_dysflow_window(cx: &mut TestAppContext) {
+    let fake = FakeDeliverer::new(Delivery::Pasted, true);
+    let rig = rig_delivering(cx, &fake);
+    rig.listening(cx);
+    let pill = cx.windows()[0];
+    rig.press(cx);
+    assert_eq!(rig.phase(cx), Phase::Finishing, "avant la fin de CLOSING");
+    cx.update_window(pill, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| cx.active_window()), Some(pill));
+    rig.settle(cx, "la fin", |r, cx| {
+        r.phase(cx) == Phase::Hidden && cx.windows().is_empty()
+    });
+    assert_eq!(fake.pasted(), vec!["Bonjour".to_string()]);
+    assert_eq!(clipboard(cx), None, "rien d'écrit par GPUI");
+}
+
+/// Un moyen de saisie qui ne répond jamais ne garde pas la dictée en
+/// remise : après `DELIVERY_LIMIT`, la pilule montre le texte avec
+/// « Copier », et Échap suit les règles de `Holding`.
+#[gpui::test]
+fn a_delivery_that_never_answers_ends_in_the_pill(cx: &mut TestAppContext) {
+    let fake = FakeDeliverer::new(Delivery::Pasted, true);
+    fake.hold();
+    let rig = rig_delivering(cx, &fake);
+    rig.listening(cx);
+    rig.press(cx);
+    rig.settle(cx, "la remise", |r, cx| r.phase(cx) == Phase::Delivering);
+    let started = cx.executor().now();
+    rig.settle(cx, "le texte gardé", |r, cx| {
+        r.phase(cx) == Phase::Holding("Bonjour".into())
+    });
+    assert!(
+        cx.executor().now() - started >= DELIVERY_LIMIT - Duration::from_millis(500),
+        "pas avant la limite"
+    );
+    assert_eq!(fake.pasted(), vec!["Bonjour".to_string()]);
+    assert_eq!(cx.windows().len(), 1, "la pilule avec « Copier »");
+    assert!(rig.active(cx), "Holding : la pilule est là, Échap la ferme");
+    // Une réponse tardive n'y change rien.
+    fake.release();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(rig.phase(cx), Phase::Holding("Bonjour".into()));
+    // Échap ferme la pilule, comme pour tout texte gardé.
+    rig.request(DictationRequest::Cancel, cx);
+    assert_eq!(rig.phase(cx), Phase::Hidden);
+    rig.settle(cx, "Échap rendu", |r, cx| {
+        !r.active(cx) && cx.windows().is_empty()
+    });
+    assert_eq!(clipboard(cx), None);
+}
+
+/// « Copier la dernière dictée » pendant une remise ne fait rien : il ne
+/// doit pas croiser la remise du presse-papiers du vrai moyen de saisie.
+#[gpui::test]
+fn copy_last_while_delivering_does_nothing(cx: &mut TestAppContext) {
+    let fake = FakeDeliverer::new(Delivery::Pasted, true);
+    fake.hold();
+    let rig = rig_delivering(cx, &fake);
+    rig.listening(cx);
+    rig.press(cx);
+    rig.settle(cx, "la remise", |r, cx| r.phase(cx) == Phase::Delivering);
+    rig.controller.update(cx, |c, cx| c.copy_last(cx));
+    cx.run_until_parked();
+    assert!(fake.copied().is_empty(), "aucune copie pendant la remise");
+    assert_eq!(rig.phase(cx), Phase::Delivering);
+    fake.release();
+    rig.settle(cx, "la fin", |r, cx| r.phase(cx) == Phase::Hidden);
+    assert!(fake.copied().is_empty());
 }
 
 /// La touche Échap reste prise tant que le texte n'est pas remis, puis est

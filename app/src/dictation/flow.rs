@@ -459,12 +459,7 @@ impl Flow {
         }
         out.push(Effect::WriteClipboard(text));
         match failure {
-            // La panne, et que le texte est copié : sans la seconde moitié,
-            // la dictée semblerait perdue.
-            Some(failure) => {
-                let message = dysflow::tr!(en = "{}. {}", fr = "{}. {}", failure, copied());
-                self.fail(message, out)
-            }
+            Some(failure) => self.fail(failed_but_copied(&failure), out),
             None => {
                 out.insert(0, Effect::Show);
                 out.extend(self.notice());
@@ -472,9 +467,7 @@ impl Flow {
             }
         }
     }
-}
 
-impl Flow {
     /// La réponse du moyen de saisie : collé, rien à dire (sauf la panne du
     /// micro) ; copié, le message « Texte copié » ; rien d'écrit, la pilule
     /// garde le texte avec « Copier ». Hors de `Delivering`, sans effet.
@@ -495,10 +488,7 @@ impl Flow {
                 out.extend(self.notice());
                 out
             }
-            (Delivery::Copied, Some(failure)) => {
-                let message = dysflow::tr!(en = "{}. {}", fr = "{}. {}", failure, copied());
-                self.fail(message, vec![])
-            }
+            (Delivery::Copied, Some(failure)) => self.fail(failed_but_copied(&failure), vec![]),
             // Le texte prime sur la panne, comme sans moyen de saisie.
             (Delivery::Unreachable, _) => {
                 self.phase = Phase::Holding(text);
@@ -506,6 +496,12 @@ impl Flow {
             }
         }
     }
+}
+
+/// La panne, et que le texte est copié : sans la seconde moitié, la dictée
+/// semblerait perdue.
+fn failed_but_copied(failure: &str) -> String {
+    dysflow::tr!(en = "{}. {}", fr = "{}. {}", failure, copied())
 }
 
 /// « Texte copié : Ctrl+V pour le coller », le texte du Mac où ⌘V devient
