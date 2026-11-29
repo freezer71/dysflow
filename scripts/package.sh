@@ -189,6 +189,12 @@ if [ -n "$APP" ]; then
     # Mistral, Qwen et Cohere viennent de LobeHub Icons (MIT).
     cp third_party/licences/lobe-icons-LICENSE "$OUT/licences/"
     echo "Joint : la licence des logos des éditeurs (licences/lobe-icons-LICENSE)"
+    # Sous Linux, le code client du clavier virtuel Wayland, généré depuis
+    # app/protocols/virtual-keyboard-unstable-v1.xml (MIT).
+    if [ "$(uname -s)" = Linux ]; then
+        cp third_party/licences/virtual-keyboard-unstable-v1-LICENSE "$OUT/licences/"
+        echo "Joint : la licence du protocole du clavier virtuel (licences/virtual-keyboard-unstable-v1-LICENSE)"
+    fi
 fi
 echo "Joint : NOTICE, THIRD-PARTY-RUST.txt et licences/"
 

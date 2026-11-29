@@ -57,14 +57,29 @@ pub struct PillPlatform {
 }
 
 /// La pilule de ce système : `window::open`, et le presse-papiers selon
-/// `WAYLAND_DISPLAY`.
+/// `WAYLAND_DISPLAY`. Sous Wayland (Linux, avec la dictée), le moyen de
+/// saisie de `dictation::wayland` ; sa connexion attend la première dictée.
 pub fn for_this_system() -> PillPlatform {
     let wayland = std::env::var("WAYLAND_DISPLAY").ok();
     PillPlatform {
         clipboard_reachable: clipboard_reachable(std::env::consts::OS, wayland.as_deref()),
-        deliverer: None,
+        deliverer: wayland_deliverer(wayland.as_deref()),
         open: Box::new(crate::dictation::window::open),
     }
+}
+
+/// Le moyen de saisie sous Wayland : seulement sous Linux, avec la dictée,
+/// et quand `WAYLAND_DISPLAY` nomme un compositeur.
+fn wayland_deliverer(display: Option<&str>) -> Option<Arc<dyn Deliverer>> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::dictation::wayland::{deliverer::WaylandDeliverer, rules::wants_wayland};
+        if cfg!(feature = "dictation") && wants_wayland(display) {
+            return Some(Arc::new(WaylandDeliverer::new()));
+        }
+    }
+    let _ = display;
+    None
 }
 
 /// Ce qui arrive des fils du moteur et du micro, marqué du numéro de la

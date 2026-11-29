@@ -102,9 +102,15 @@ wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
 # La boucle du fil `dysflow-saisie` : la connexion, les ordres, la minuterie.
 calloop = "=0.14.5"
 calloop-wayland-source = "=0.4.1"
-# Les tubes de la lecture de l'ancien contenu, `poll` et `O_NONBLOCK` (et,
-# tâche 4, le memfd du keymap).
-rustix = { version = "=1.1.4", features = ["pipe", "event", "fs"] }
+# Les tubes de la lecture de l'ancien contenu, `poll` et `O_NONBLOCK`, le
+# memfd du keymap du clavier virtuel (`fs`) et l'horodatage de ses touches
+# en temps monotone (`time`, sans autre crate).
+rustix = { version = "=1.1.4", features = ["pipe", "event", "fs", "time"] }
+# Le clavier virtuel (`dictation::wayland::keyboard`) : le code client de
+# `zwp_virtual_keyboard_v1`, généré depuis app/protocols/ (le protocole n'est
+# dans aucune des crates wayland-protocols déjà liées). Déjà dans Cargo.lock
+# par wayland-client et wayland-protocols.
+wayland-scanner = "=0.31.11"
 
 # Le micro de la dictée (`dictation::mic`) : WASAPI sous Windows, ALSA (PulseAudio
 # et PipeWire par son greffon) sous Linux. Déjà dans Cargo.lock par rodio.
