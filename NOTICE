@@ -81,7 +81,7 @@ Dysflow, tournent dans le TTS hors ligne de sherpa-onnx (Apache 2.0) :
 Ces deux licences sont celles des jeux de données d'entraînement : les dépôts
 des poids Piper ne déclarent pas de licence pour les poids eux-mêmes. Les
 phonèmes viennent de dysflow-espeak (GPL-3.0, programme séparé que Dysflow
-lance, voir plus haut), jamais de la bibliothèque piper-phonemize.
+lance, voir plus bas), jamais de la bibliothèque piper-phonemize.
 
 La voix « siwis » de Qwen3-TTS 0.6B Base, livrée avec Dysflow
 (assets/voices/qwen3-06b-siwis.safetensors), est un vecteur de locuteur

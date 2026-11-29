@@ -283,8 +283,10 @@ Sans elle, les nouvelles dictées s'affichent dans les réglages de l'app mais n
 
 ### Task 8 : vérifications à la main (pour l'utilisateur, sur `linux.me`)
 
-- [ ] **Step 1 : mesures** — lancer les essais ignorés des Tasks 2 et 5 (la Task 3 est retirée) ; remplacer chaque « Pas encore mesuré » par la mesure (« N fois plus vite que la parole sur le processeur de linux.me, 4 fils »). Un modèle plus lent que la parole est signalé à l'utilisateur, pas caché ; Whisper turbo peut l'être (spec, lot 8 : « si la mesure le garde »). Un essai de silence en échec : décider avec l'utilisateur (retirer le modèle, ou garde à ajouter).
+- [x] **Step 1 : mesures** — lancer les essais ignorés des Tasks 2 et 5 (la Task 3 est retirée) ; remplacer chaque « Pas encore mesuré » par la mesure (« N fois plus vite que la parole sur le processeur de linux.me, 4 fils »). Un modèle plus lent que la parole est signalé à l'utilisateur, pas caché ; Whisper turbo peut l'être (spec, lot 8 : « si la mesure le garde »). Un essai de silence en échec : décider avec l'utilisateur (retirer le modèle, ou garde à ajouter).
 - [ ] **Step 2 : écoute** — l'utilisateur écoute les WAV de `each_voice_speaks_a_sentence` et de `punctuation_gives_pauses` (prononciation française correcte, pas de mots avalés, traits d'union d'espeak sans effet audible). Ils sont sur `linux.me`, dans `~/Workspace/dysflow/target/modeles-essai/ecoute-piper/`, écrits par les essais ignorés avec `DYSFLOW_TEST_WAVS` (`<id>.wav`, `<id>-ponctuation.wav`, `<id>-sans-ponctuation.wav`).
 - [ ] **Step 3 : dictée réelle** — dans l'app du paquet `dist-t5` : choisir chaque modèle, dicter une phrase en français, puis en anglais.
 - [ ] **Step 4 : licences des poids Piper** — lire la MODEL_CARD de `rhasspy/piper-voices` pour les deux voix avant toute publication (non consultée par la recherche).
-- [ ] **Step 5 : commit** — `docs(modeles): les vitesses mesurées des modèles du processeur`
+- [x] **Step 5 : commit** — `docs(modeles): les vitesses mesurées des modèles du processeur`
+
+> Steps 2 à 4 : à l'utilisateur (écoute des WAV, dictée réelle, licences des poids Piper).
