@@ -44,7 +44,7 @@ pub const MAX_TOKENS_PER_SECOND: &str = "15";
 /// [`WHISPER_MAX_SAMPLES`]: crate::stt::segmenter::WHISPER_MAX_SAMPLES
 ///
 /// Des contrats de `Recognizer`, `prepare`, `hold` et `memory` gardent leur
-/// défaut, comme `ParakeetSherpa`.
+/// défaut, comme `ParakeetSherpa` ; `rereads` dépend du modèle.
 pub struct WhisperSherpa {
     files: WhisperFiles,
     pub(crate) threads: i32,
@@ -197,6 +197,15 @@ impl Recognizer for WhisperSherpa {
     fn release(&self) {
         *self.recognizer.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
+
+    /// Whisper lit toujours une fenêtre de 30 s : même un audio court coûte
+    /// cher. Un appel sur 1 s d'audio au-delà de 0,5 s, pas de relecture de
+    /// l'énoncé en cours (Ruling 13) : le texte arrive à chaque pause.
+    /// Mesuré sur un i7-10700K, 4 fils (`cost_per_call_by_audio_length`) :
+    /// small 0,44 s, relit ; turbo 0,69 s, ne relit pas.
+    fn rereads(&self) -> bool {
+        self.files != Self::TURBO
+    }
 }
 
 #[cfg(test)]
@@ -269,6 +278,12 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn turbo_never_rereads_the_open_utterance_small_does() {
+        assert!(WhisperSherpa::new(WhisperSherpa::SMALL, 4).rereads());
+        assert!(!WhisperSherpa::new(WhisperSherpa::TURBO, 4).rereads());
     }
 
     #[test]

@@ -562,7 +562,9 @@ pub const CATALOG: &[ModelPackage] = &[
         languages_label: Tr::new("99 languages", "99 langues"),
         bytes: 112442483,
         recommended: false,
-        pace: Tr::new("Nearly four times faster than speech on an i7-10700K CPU, 4 threads.", "Près de quatre fois plus vite que la parole sur le processeur d'un i7-10700K, 4 fils."),
+        // Ruling 13, essai `cost_per_call_by_audio_length` : 0,44 s pour 1 s
+        // d'audio, 0,69 s pour 3 s, 1,63 s pour 12 s.
+        pace: Tr::new("A short sentence (3 s) is written in 0.7 s, a long one (12 s) in 1.6 s, on an i7-10700K CPU, 4 threads.", "Une phrase courte (3 s) s'écrit en 0,7 s, une longue (12 s) en 1,6 s, sur le processeur d'un i7-10700K, 4 fils."),
         companions: &[
             hf(WHISPER_SMALL_INT8_REPO, WHISPER_SMALL_INT8_REVISION, "small-decoder.int8.onnx", 262226114),
             hf(WHISPER_SMALL_INT8_REPO, WHISPER_SMALL_INT8_REVISION, "small-tokens.txt", 816730),
@@ -620,7 +622,10 @@ pub const CATALOG: &[ModelPackage] = &[
         languages_label: Tr::new("99 languages", "99 langues"),
         bytes: 674716297,
         recommended: false,
-        pace: Tr::new("Three to four times faster than speech on an i7-10700K CPU, 4 threads.", "Trois à quatre fois plus vite que la parole sur le processeur d'un i7-10700K, 4 fils."),
+        // Ruling 13, essai `cost_per_call_by_audio_length` : 0,69 s pour 1 s
+        // d'audio (plus de 0,5 s : aucune relecture en route), 1,60 s pour
+        // 3 s, 2,43 s pour 12 s.
+        pace: Tr::new("Text appears at each pause: a short sentence (3 s) is written in 1.6 s, a long one (12 s) in 2.4 s, on an i7-10700K CPU, 4 threads.", "Le texte arrive à chaque pause : une phrase courte (3 s) s'écrit en 1,6 s, une longue (12 s) en 2,4 s, sur le processeur d'un i7-10700K, 4 fils."),
         companions: &[
             hf(WHISPER_TURBO_INT8_REPO, WHISPER_TURBO_INT8_REVISION, "turbo-decoder.int8.onnx", 361080764),
             hf(WHISPER_TURBO_INT8_REPO, WHISPER_TURBO_INT8_REVISION, "turbo-tokens.txt", 816730),
