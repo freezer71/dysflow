@@ -316,6 +316,64 @@ mod tests {
         }
     }
 
+    /// Une mesure (Ruling 13) : le temps d'un appel à `transcribe` pour 0,3,
+    /// 1, 3 et 12 s d'audio (le début de fr.wav, répété bout à bout pour
+    /// 12 s), sur small, turbo et Parakeet int8 en repère, 4 fils, après
+    /// `warm_up`. Cinq appels par longueur : le plus court, le médian et le
+    /// plus long sont imprimés. C'est elle qui dit si Whisper peut relire un
+    /// énoncé en cours (`Recognizer::rereads`).
+    #[test]
+    #[ignore = "demande les modèles (DYSFLOW_MODELS) et la bibliothèque de sherpa-onnx"]
+    fn cost_per_call_by_audio_length() {
+        use crate::stt::sherpa::parakeet::ParakeetSherpa;
+        let sample = french();
+        let rate = VAD_SAMPLE_RATE as usize;
+        let lengths: Vec<(&str, Vec<f32>)> = [
+            ("0,3 s", rate * 3 / 10),
+            ("1 s", rate),
+            ("3 s", rate * 3),
+            ("12 s", rate * 12),
+        ]
+        .into_iter()
+        .map(|(name, n)| (name, sample.iter().copied().cycle().take(n).collect()))
+        .collect();
+        let models: Vec<(&str, Box<dyn Recognizer>)> = vec![
+            ("parakeet_tdt_v3_int8", Box::new(ParakeetSherpa::new(4))),
+            (
+                "whisper_small_4bit",
+                Box::new(WhisperSherpa::new(WhisperSherpa::SMALL, 4)),
+            ),
+            (
+                "whisper_large_v3_turbo_4bit",
+                Box::new(WhisperSherpa::new(WhisperSherpa::TURBO, 4)),
+            ),
+        ];
+        for (folder, recognizer) in models {
+            recognizer.load(&model_dir(folder)).unwrap();
+            recognizer.warm_up().unwrap();
+            for (name, audio) in &lengths {
+                let mut spent: Vec<f64> = (0..5)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        recognizer
+                            .transcribe(audio, "fr", &Cancel::never())
+                            .unwrap();
+                        start.elapsed().as_secs_f64()
+                    })
+                    .collect();
+                spent.sort_by(f64::total_cmp);
+                let heard = recognizer
+                    .transcribe(audio, "fr", &Cancel::never())
+                    .unwrap();
+                println!(
+                    "MESURE {folder} | {name} | min {:.3} s | médiane {:.3} s | max {:.3} s | {heard}",
+                    spent[0], spent[2], spent[4]
+                );
+            }
+            recognizer.release();
+        }
+    }
+
     /// Du bruit blanc d'amplitude `amplitude`, à graine fixe (xorshift32).
     fn white_noise(n: usize, amplitude: f32) -> Vec<f32> {
         let mut state: u32 = 0x9e37_79b9;
