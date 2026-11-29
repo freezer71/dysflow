@@ -57,7 +57,31 @@ Les autres, chacun depuis son dépôt, à la révision épinglée :
 - Cohere Transcribe 03-2026 (Cohere, Apache 2.0, d'après
   CohereLabs/cohere-transcribe-03-2026) :
   beshkenadze/cohere-transcribe-03-2026-mlx-8bit, révision
-  d1f843476f84846e6fe7aa58a6033f17882f0ec9.
+  d1f843476f84846e6fe7aa58a6033f17882f0ec9 ;
+- Whisper small en int8 pour sherpa-onnx (OpenAI, Apache 2.0 ; exporté par
+  sherpa-onnx), la dictée sur le processeur :
+  csukuangfj/sherpa-onnx-whisper-small, révision
+  8f3c18b358db4d1f2fc1eae49d75cd20989e4309 ;
+- Whisper large-v3-turbo en int8 pour sherpa-onnx (OpenAI, MIT ; exporté par
+  sherpa-onnx), la dictée sur le processeur :
+  csukuangfj/sherpa-onnx-whisper-turbo, révision
+  2ca6ff69fc878651b770880507669577ac41c2ff.
+
+Les voix Piper (VITS), téléchargées à la demande et jamais livrées avec
+Dysflow, tournent dans le TTS hors ligne de sherpa-onnx (Apache 2.0) :
+- « siwis » (fr_FR, medium), entraînée sur la SIWIS French Speech Synthesis
+  Database (Idiap Research Institute et University of Edinburgh,
+  https://doi.org/10.7488/ds/1705), licence Creative Commons Attribution 4.0 :
+  csukuangfj/vits-piper-fr_FR-siwis-medium, révision
+  6b956227093bc8f9c05e5549508c4a510e97ef26 ;
+- « alba » (en_GB, medium), entraînée sur un jeu de données du CSTR
+  (University of Edinburgh), licence Creative Commons Attribution 4.0 :
+  csukuangfj/vits-piper-en_GB-alba-medium, révision
+  7e469a54c7a4f5bd191cae788e197266e2c9c5ac.
+Ces deux licences sont celles des jeux de données d'entraînement : les dépôts
+des poids Piper ne déclarent pas de licence pour les poids eux-mêmes. Les
+phonèmes viennent de dysflow-espeak (GPL-3.0, programme séparé que Dysflow
+lance, voir plus haut), jamais de la bibliothèque piper-phonemize.
 
 La voix « siwis » de Qwen3-TTS 0.6B Base, livrée avec Dysflow
 (assets/voices/qwen3-06b-siwis.safetensors), est un vecteur de locuteur
