@@ -273,6 +273,18 @@ fn build_engine_on(
         let mlx = compute.kokoro.clone();
         return build_kokoro(settings, machine, |settings, dir| kokoro_backend(settings, dir, mlx.clone()));
     }
+    // Piper est au catalogue (tâche 1), son moteur pas encore écrit : la voix
+    // du système, avec une raison franche plutôt que « installez Kokoro ».
+    if let Some(package) =
+        crate::models::CATALOG.iter().find(|p| p.family == settings.family && p.runtime == crate::models::Runtime::PiperSherpa)
+    {
+        let note = crate::tr!(
+            en = "{} is not available yet — system voice",
+            fr = "{} n'est pas encore disponible — voix du système",
+            package.display_name.get(),
+        );
+        return noted(fallback::fallback_engine(settings), note);
+    }
     let text_package = crate::models::CATALOG.iter().find(|p| {
         p.family == settings.family
             && matches!(p.runtime, crate::models::Runtime::Qwen3TtsMlx | crate::models::Runtime::MagpieMlx)

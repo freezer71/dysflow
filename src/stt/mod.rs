@@ -148,6 +148,18 @@ pub fn recognizer_for(
             let _ = threads;
             Ok(std::sync::Arc::new(mlx::qwen3_asr::Qwen3AsrMlx::new()))
         }
+        // Au catalogue (tâche 1), moteur pas encore écrit : une erreur
+        // franche, jamais un autre moteur à sa place.
+        crate::models::Runtime::WhisperSherpa
+        | crate::models::Runtime::CanarySherpa
+        | crate::models::Runtime::PiperSherpa => {
+            let _ = threads;
+            anyhow::bail!(crate::tr!(
+                en = "{} is not available yet",
+                fr = "{} n'est pas encore disponible",
+                package.display_name.get()
+            ))
+        }
         // Un moteur que ce binaire ne sait pas calculer : seul l'app, ou un
         // binaire construit avec la feature, le fait.
         runtime => {

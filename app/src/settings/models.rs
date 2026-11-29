@@ -159,8 +159,8 @@ impl Score {
             "parakeet_tdt_v3" | "parakeet_tdt_v3_int8" => s(4.68, true, Some(6132.0)),
             "phonon_2" => s(6.87, false, Some(1967.0)),
             "whisper_tiny_4bit" => s(41.4, true, None),
-            "whisper_small_4bit" => s(15.0, true, None),
-            "whisper_large_v3_turbo_4bit" => s(4.90, true, Some(794.0)),
+            "whisper_small_4bit" | "whisper_small_int8" => s(15.0, true, None),
+            "whisper_large_v3_turbo_4bit" | "whisper_large_v3_turbo_int8" => s(4.90, true, Some(794.0)),
             "canary_1b_v2_q8" => s(4.35, true, Some(1821.0)),
             "voxtral_realtime_4bit" => s(8.19, true, Some(103.0)),
             "parakeet_tdt_v2" => s(6.02, false, Some(5988.0)),
@@ -898,7 +898,10 @@ mod tests {
             .iter()
             .map(|p| p.id)
             .collect();
-        assert_eq!(ids, ["parakeet_tdt_v3_int8"]);
+        assert_eq!(
+            ids,
+            ["parakeet_tdt_v3_int8", "whisper_small_int8", "whisper_large_v3_turbo_int8", "canary_180m_flash_int8"]
+        );
         let all = with_system_dictation(System::Other, reader_catalog(), describe);
         let speech: Vec<_> = all
             .iter()
@@ -910,7 +913,10 @@ mod tests {
         used.iter_mut().for_each(|m| m.active = true);
         let rows = dictation_rows(&used, System::Other);
         let ids: Vec<_> = rows.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["parakeet_tdt_v3_int8"]);
+        assert_eq!(
+            ids,
+            ["parakeet_tdt_v3_int8", "whisper_small_int8", "whisper_large_v3_turbo_int8", "canary_180m_flash_int8"]
+        );
         assert!(rows.iter().all(|m| !m.system));
         // Utilisé seulement avec le moteur, et s'il est installé.
         assert!(rows
@@ -951,6 +957,18 @@ mod tests {
             (int8.accuracy(), int8.speed()),
             (mlx.accuracy(), mlx.speed())
         );
+    }
+
+    #[test]
+    fn whisper_int8_has_the_scores_of_its_weights_and_canary_180m_none() {
+        for (int8, mlx) in [
+            ("whisper_small_int8", "whisper_small_4bit"),
+            ("whisper_large_v3_turbo_int8", "whisper_large_v3_turbo_4bit"),
+        ] {
+            let (int8, mlx) = (Score::of(int8).unwrap(), Score::of(mlx).unwrap());
+            assert_eq!((int8.accuracy(), int8.speed()), (mlx.accuracy(), mlx.speed()));
+        }
+        assert!(Score::of("canary_180m_flash_int8").is_none());
     }
 
     #[test]

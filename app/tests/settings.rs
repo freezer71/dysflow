@@ -984,7 +984,11 @@ fn dictation_elsewhere_lists_parakeet_int8_and_downloads_nothing(cx: &mut TestAp
 
     let rows = page.read_with(cx, |p, _| p.table_rows(Table::Dictation));
     let ids: Vec<_> = rows.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(ids, ["parakeet_tdt_v3_int8"], "pas de dictée du système");
+    assert_eq!(
+        ids,
+        ["parakeet_tdt_v3_int8", "whisper_small_int8", "whisper_large_v3_turbo_int8", "canary_180m_flash_int8"],
+        "pas de dictée du système"
+    );
     let int8 = &rows[0];
     assert_eq!(int8.name, "Parakeet v3 · int8");
     assert!(int8.bytes > 0 && !int8.languages_label.is_empty());
