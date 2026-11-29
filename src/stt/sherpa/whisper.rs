@@ -1,11 +1,11 @@
 //! Whisper small et large-v3-turbo int8 par sherpa-onnx, sur le processeur :
 //! la dictée sous Windows et Linux, et au terminal du Mac.
 //!
-//! La langue de la dictée est passée au modèle, flux par flux
-//! (`dictation_code`) ; sans langue connue (`"auto"`, `""`), Whisper la
-//! reconnaît seul.
+//! La langue de la dictée est passée au modèle, flux par flux ; sans langue
+//! connue (`"auto"`, `""`), c'est celle de l'interface (`whisper_lang`) :
+//! Whisper ne détecte jamais seul.
 
-use crate::stt::recognizer::{dictation_code, Recognizer};
+use crate::stt::recognizer::{interface_code, whisper_lang, Recognizer};
 use crate::stt::sherpa::{model_file, same_runtime, VAD_SAMPLE_RATE};
 use crate::tts::Cancel;
 use anyhow::{Context, Result};
@@ -74,8 +74,8 @@ impl WhisperSherpa {
 
     /// L'abandon est vérifié avant et après le calcul : sherpa-onnx ne
     /// l'interrompt pas en route. Moins de `MIN_SAMPLES` : aucun texte, sans
-    /// appeler sherpa-onnx. La langue va au flux quand `dictation_code` la
-    /// connaît ; sinon Whisper la reconnaît. Le texte rendu est celui de
+    /// appeler sherpa-onnx. La langue va toujours au flux : celle de la
+    /// dictée, sinon celle de l'interface (`whisper_lang`). Le texte rendu est celui de
     /// Whisper, inventions comprises.
     fn transcribe_raw(&self, samples: &[f32], language: &str, cancel: &Cancel) -> Result<String> {
         cancel.check()?;
@@ -89,9 +89,7 @@ impl WhisperSherpa {
             return Ok(String::new());
         }
         let stream = recognizer.create_stream();
-        if let Some(code) = dictation_code(language) {
-            stream.set_option("language", code);
-        }
+        stream.set_option("language", whisper_lang(language, interface_code()));
         // Sans condition : `has_option` dit seulement si la clé a déjà été
         // posée sur ce flux (faux sur un flux neuf, vrai après `set_option` ;
         // mesuré sur sherpa-onnx 2.0.2), pas si sherpa-onnx la connaît.
@@ -353,7 +351,10 @@ mod tests {
                     let heard = whisper
                         .transcribe(&samples, language, &Cancel::never())
                         .unwrap();
-                    println!("{folder}, {what}, {language:?} : brut {raw:?}, rendu {heard:?}");
+                    let written = whisper_lang(language, interface_code());
+                    println!(
+                        "{folder}, {what}, {language:?} (écrit en {written}) : brut {raw:?}, rendu {heard:?}"
+                    );
                     if !heard.is_empty() {
                         failures.push(format!("{folder}, {what}, {language:?} : {heard:?}"));
                     }

@@ -25,6 +25,24 @@ pub fn dictation_code(language: &str) -> Option<&'static str> {
     }
 }
 
+/// La langue que Whisper écrit : celle de la dictée (`dictation_code`),
+/// sinon `interface` (`"fr"` ou `"en"`, la langue de l'interface). Whisper ne
+/// détecte jamais seul : sur un souffle, la détection invente de l'anglais
+/// ou d'autres écritures dans un texte français.
+#[cfg_attr(not(feature = "stt-sherpa"), allow(dead_code))]
+pub(crate) fn whisper_lang(language: &str, interface: &'static str) -> &'static str {
+    dictation_code(language).unwrap_or(interface)
+}
+
+/// La langue de l'interface, en code nu (`"fr"` ou `"en"`).
+#[cfg_attr(not(feature = "stt-sherpa"), allow(dead_code))]
+pub(crate) fn interface_code() -> &'static str {
+    match crate::i18n::ui_lang() {
+        crate::i18n::UiLang::Fr => "fr",
+        crate::i18n::UiLang::En => "en",
+    }
+}
+
 /// Un reconnaisseur par lot : un énoncé entier en entrée, son texte en sortie.
 pub trait Recognizer: Send + Sync {
     fn load(&self, model_dir: &Path) -> Result<()>;
@@ -200,6 +218,21 @@ mod tests {
     fn auto_lets_whisper_detect() {
         assert_eq!(dictation_code("auto"), None);
         assert_eq!(dictation_code(""), None);
+    }
+
+    #[test]
+    fn auto_takes_the_interface_language() {
+        for language in ["auto", ""] {
+            assert_eq!(whisper_lang(language, "fr"), "fr", "{language:?}");
+            assert_eq!(whisper_lang(language, "en"), "en", "{language:?}");
+        }
+    }
+
+    #[test]
+    fn the_dictation_language_wins_over_the_interface() {
+        assert_eq!(whisper_lang("en", "fr"), "en");
+        assert_eq!(whisper_lang("fr-FR", "en"), "fr");
+        assert_eq!(whisper_lang("German", "fr"), "de");
     }
 
     #[test]
