@@ -71,6 +71,14 @@ pub trait Recognizer: Send + Sync {
     fn memory(&self) -> Option<u64> {
         None
     }
+
+    /// Vrai si la dictée peut relire l'énoncé en cours pour montrer un texte
+    /// provisoire (`Dictation`, au rythme de `Rolling`). Faux pour un modèle
+    /// dont un seul appel coûte trop, même sur un audio court : le texte
+    /// arrive alors à la fin de chaque énoncé. Par défaut, vrai.
+    fn rereads(&self) -> bool {
+        true
+    }
 }
 
 /// Un reconnaisseur partagé est un reconnaisseur : `Holder` garde ainsi
@@ -97,6 +105,9 @@ impl Recognizer for std::sync::Arc<dyn Recognizer> {
     }
     fn memory(&self) -> Option<u64> {
         (**self).memory()
+    }
+    fn rereads(&self) -> bool {
+        (**self).rereads()
     }
 }
 
@@ -187,10 +198,13 @@ mod tests {
         fn memory(&self) -> Option<u64> {
             Some(42)
         }
+        fn rereads(&self) -> bool {
+            false
+        }
     }
 
     /// Le partagé passe tout au reconnaisseur, ses méthodes propres comprises
-    /// (`memory`, et non le `None` par défaut).
+    /// (`memory` et `rereads`, et non leur défaut).
     #[test]
     fn a_shared_recognizer_forwards_everything() {
         let inner = Arc::new(Counted::default());
@@ -202,6 +216,7 @@ mod tests {
             "3 fr"
         );
         assert_eq!(Recognizer::memory(&shared), Some(42));
+        assert!(!Recognizer::rereads(&shared));
         Recognizer::release(&shared);
         assert_eq!(inner.releases.load(Ordering::SeqCst), 1);
         let holder = crate::stt::holder::Holder::new(shared, None);
@@ -212,6 +227,7 @@ mod tests {
             "le Holder charge par lui"
         );
         assert_eq!(holder.memory(), Some(42));
+        assert!(!holder.rereads());
     }
 
     #[test]

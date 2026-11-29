@@ -13,6 +13,10 @@
 //!   Le coût d'une relecture est borné par la longueur d'un énoncé, pas par
 //!   celle de la dictée. Sur une machine lente, les énoncés clos passent
 //!   avant toute relecture provisoire : le texte arrive phrase par phrase.
+//!   Un modèle qui ne relit pas (`Recognizer::rereads` faux, Whisper) n'a
+//!   aucune relecture provisoire : le texte arrive à la fin de chaque
+//!   énoncé. Un énoncé jeté (trop court, ou refusé par la découpe) efface
+//!   le texte provisoire qu'il avait montré.
 //! - `Engine::Streaming` : tout ce qui est arrivé part au flux, par pas de
 //!   80 ms ; chaque échantillon n'est lu qu'une fois.
 
@@ -443,6 +447,9 @@ struct Segmented {
     read_len: usize,
     /// Le détecteur a échoué et ne s'est pas repris : l'erreur est déjà dite.
     detector_failing: bool,
+    /// Le numéro (`Segmenter::opened`) de l'énoncé dont un texte provisoire
+    /// est affiché, s'il y en a un.
+    shown: Option<u64>,
 }
 
 impl Segmented {
@@ -460,6 +467,28 @@ impl Segmented {
             committed: String::new(),
             read_len: 0,
             detector_failing: false,
+            shown: None,
+        }
+    }
+
+    /// Efface le texte provisoire affiché, s'il y en a un : son énoncé ne
+    /// rendra aucun texte définitif.
+    fn clear_pending(&mut self, sink: &Sink) {
+        if self.shown.take().is_some() {
+            sink.emit(Event::Partial {
+                committed: self.committed.clone(),
+                pending: String::new(),
+            });
+        }
+    }
+
+    /// Après la découpe : l'énoncé du texte provisoire affiché n'est plus
+    /// ouvert et rien ne s'est clos (`segments` vide) : la découpe l'a jeté.
+    /// Clos, sa lecture définitive remplace le texte.
+    fn drop_stale(&mut self, closed: bool, sink: &Sink) {
+        let open = self.segmenter.open().map(|_| self.segmenter.opened());
+        if !closed && self.shown.is_some() && self.shown != open {
+            self.clear_pending(sink);
         }
     }
 
@@ -493,6 +522,7 @@ impl Segmented {
         sink: &Sink,
     ) {
         if segment.samples.len() < MIN_SAMPLES {
+            self.clear_pending(sink);
             return;
         }
         match self
@@ -509,16 +539,20 @@ impl Segmented {
                 }
                 let delay = clock.now().saturating_sub(at);
                 sink.emit(Event::Committed { text, delay });
+                self.shown = None;
                 sink.emit(Event::Partial {
                     committed: self.committed.clone(),
                     pending: String::new(),
                 });
             }
             Err(_) if cancel.is_cancelled() => return,
-            Err(err) => sink.emit(Event::Failed(crate::tr!(
-                en = "a sentence could not be read: {err:#}",
-                fr = "une phrase n'a pas pu être lue : {err:#}"
-            ))),
+            Err(err) => {
+                sink.emit(Event::Failed(crate::tr!(
+                    en = "a sentence could not be read: {err:#}",
+                    fr = "une phrase n'a pas pu être lue : {err:#}"
+                )));
+                self.clear_pending(sink);
+            }
         }
         report_memory(self.recognizer.memory(), sink);
     }
@@ -535,7 +569,9 @@ impl Work for Segmented {
         match self.segmenter.push(chunk) {
             Ok(segments) => {
                 self.detector_failing = false;
+                let closed = !segments.is_empty();
                 self.queue(segments, at);
+                self.drop_stale(closed, sink);
             }
             Err(err) => self.detector_failed(err, sink),
         }
@@ -547,6 +583,9 @@ impl Work for Segmented {
         if let Some((segment, at)) = self.finals.pop_front() {
             self.read_final(&segment, at, clock, cancel, sink);
             return Step::Worked;
+        }
+        if !self.recognizer.rereads() {
+            return Step::Idle(None);
         }
         let Some(open) = self.segmenter.open() else {
             return Step::Idle(None);
@@ -563,9 +602,11 @@ impl Work for Segmented {
         // la lecture définitive, la remplace.
         if let Ok(text) = self.recognizer.transcribe(open, &self.language, cancel) {
             self.rolling.adapt(clock.now().saturating_sub(now));
+            let pending = text.trim().to_string();
+            self.shown = (!pending.is_empty()).then(|| self.segmenter.opened());
             sink.emit(Event::Partial {
                 committed: self.committed.clone(),
-                pending: text.trim().to_string(),
+                pending,
             });
         }
         report_memory(self.recognizer.memory(), sink);
@@ -595,7 +636,9 @@ impl Work for Segmented {
                 })
             }
         };
+        let closed = last.is_some();
         self.queue(last, at);
+        self.drop_stale(closed, sink);
         while let Some((segment, at)) = self.finals.pop_front() {
             if cancel.is_cancelled() {
                 break;
@@ -882,6 +925,9 @@ mod tests {
         /// Le chargement échoue.
         broken: bool,
         memory: Option<u64>,
+        /// Un modèle trop lent pour relire l'énoncé en cours (`rereads`
+        /// faux, Whisper).
+        final_only: bool,
         releases: Arc<AtomicUsize>,
         log: Log,
     }
@@ -925,6 +971,9 @@ mod tests {
         }
         fn memory(&self) -> Option<u64> {
             self.memory
+        }
+        fn rereads(&self) -> bool {
+            !self.final_only
         }
     }
 
@@ -1685,6 +1734,114 @@ mod tests {
                 text: "w1 w3".into()
             })
         );
+    }
+
+    /// Le dernier texte provisoire montré.
+    fn last_pending(log: &Log) -> Option<String> {
+        said(log).into_iter().rev().find_map(|e| match e {
+            Event::Partial { pending, .. } => Some(pending),
+            _ => None,
+        })
+    }
+
+    /// Un claquement (moins de `MIN_SPEECH` de parole) relu en route puis
+    /// jeté par la découpe : son texte provisoire ne reste pas affiché.
+    #[test]
+    fn a_dropped_click_clears_its_provisional_text() {
+        let (clock, log) = (ManualClock::new(), Log::default());
+        let mut work = segmented(quick(&clock, &log));
+        let (sink, cancel) = (sink_into(&log), Cancel::never());
+        work.accept(
+            &[silence(0.5), sentence(1, 0.2)].concat(),
+            clock.now(),
+            &sink,
+        );
+        assert_eq!(work.step(&*clock, &cancel, &sink), Step::Worked);
+        assert_eq!(last_pending(&log).as_deref(), Some("w1"), "relu en route");
+        work.accept(&silence(1.0), clock.now(), &sink);
+        assert_eq!(last_pending(&log).as_deref(), Some(""), "{:?}", said(&log));
+        assert_eq!(work.end(clock.now(), &*clock, &cancel, &sink), "");
+        assert!(committed(&log).is_empty(), "jeté : aucun texte définitif");
+    }
+
+    /// Le claquement est jeté et la phrase suivante s'ouvre dans le même
+    /// morceau d'audio : l'énoncé ouvert n'est plus celui du texte montré.
+    #[test]
+    fn a_click_dropped_as_the_next_sentence_opens_clears_its_text() {
+        let (clock, log) = (ManualClock::new(), Log::default());
+        let mut work = segmented(quick(&clock, &log));
+        let (sink, cancel) = (sink_into(&log), Cancel::never());
+        work.accept(
+            &[silence(0.5), sentence(1, 0.2)].concat(),
+            clock.now(),
+            &sink,
+        );
+        work.step(&*clock, &cancel, &sink);
+        assert_eq!(last_pending(&log).as_deref(), Some("w1"));
+        work.accept(
+            &[silence(0.6), sentence(2, 1.0)].concat(),
+            clock.now(),
+            &sink,
+        );
+        assert_eq!(last_pending(&log).as_deref(), Some(""), "{:?}", said(&log));
+        assert_eq!(work.end(clock.now(), &*clock, &cancel, &sink), "w2");
+    }
+
+    /// Le claquement est encore ouvert quand la dictée finit : `finish` le
+    /// jette, son texte provisoire aussi.
+    #[test]
+    fn a_click_dropped_at_the_end_clears_its_text() {
+        let (clock, log) = (ManualClock::new(), Log::default());
+        let mut work = segmented(quick(&clock, &log));
+        let (sink, cancel) = (sink_into(&log), Cancel::never());
+        work.accept(
+            &[silence(0.5), sentence(1, 0.2)].concat(),
+            clock.now(),
+            &sink,
+        );
+        work.step(&*clock, &cancel, &sink);
+        assert_eq!(last_pending(&log).as_deref(), Some("w1"));
+        assert_eq!(work.end(clock.now(), &*clock, &cancel, &sink), "");
+        assert_eq!(last_pending(&log).as_deref(), Some(""), "{:?}", said(&log));
+    }
+
+    /// Un modèle qui ne relit pas (`rereads` faux) : aucune lecture de
+    /// l'énoncé ouvert, aucun texte provisoire ; chaque énoncé clos est lu
+    /// une fois et son texte arrive à la pause.
+    #[test]
+    fn a_model_that_does_not_reread_reads_each_sentence_once_at_its_end() {
+        let (clock, log) = (ManualClock::new(), Log::default());
+        let mut work = segmented(Marks {
+            final_only: true,
+            ..quick(&clock, &log)
+        });
+        let audio = [
+            silence(0.5),
+            sentence(1, 3.0),
+            silence(1.0),
+            sentence(2, 3.0),
+            silence(1.0),
+        ]
+        .concat();
+        let run = simulate(
+            &mut work,
+            &clock,
+            &audio,
+            1_600,
+            &sink_into(&log),
+            |_, _| {},
+        );
+        assert_eq!(run.text, "w1 w2");
+        assert_eq!(reads(&log), [vec![1], vec![2]], "une lecture par phrase");
+        assert!(
+            said(&log)
+                .iter()
+                .all(|e| !matches!(e, Event::Partial { pending, .. } if !pending.is_empty())),
+            "aucun texte provisoire : {:?}",
+            said(&log)
+        );
+        let texts: Vec<String> = committed(&log).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(texts, ["w1", "w2"]);
     }
 
     /// Une pause de 10 minutes au milieu d'une dictée, modèle gardé 5 s

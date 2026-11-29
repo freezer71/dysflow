@@ -46,6 +46,8 @@ pub struct Segmenter {
     state: Option<Open>,
     /// Erreur du détecteur qui attend l'appel suivant (voir `push`).
     deferred: Option<anyhow::Error>,
+    /// Le nombre d'énoncés ouverts depuis le début (`opened`).
+    opened: u64,
 }
 
 /// L'énoncé en cours. Les indices sont ceux de `buf`.
@@ -70,6 +72,7 @@ impl Segmenter {
             buf_start: 0,
             state: None,
             deferred: None,
+            opened: 0,
         }
     }
 
@@ -116,6 +119,14 @@ impl Segmenter {
         self.state.as_ref().map(|_| self.buf.as_slice())
     }
 
+    /// Le numéro de l'énoncé en cours (le nombre d'énoncés ouverts depuis le
+    /// début, celui-ci compris) ; la suite d'une coupe forcée garde le sien.
+    /// Un énoncé jeté puis un autre ouvert dans le même `push` changent ce
+    /// numéro : `open` seul ne le dirait pas.
+    pub fn opened(&self) -> u64 {
+        self.opened
+    }
+
     /// Fin de l'audio : rend l'énoncé resté ouvert, s'il y avait de la parole.
     /// Une erreur en attente (voir `push`) est rendue d'abord, sans rien clore.
     pub fn finish(&mut self) -> Result<Option<Segment>> {
@@ -156,6 +167,7 @@ impl Segmenter {
                 return Ok(());
             }
             (None, true) => {
+                self.opened += 1;
                 self.state = Some(Open {
                     speech_start: end - FRAME,
                     last_speech_end: end,

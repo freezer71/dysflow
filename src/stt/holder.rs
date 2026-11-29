@@ -356,6 +356,10 @@ impl<R: Recognizer + 'static> Recognizer for Holder<R> {
     fn memory(&self) -> Option<u64> {
         self.inner.model.memory()
     }
+
+    fn rereads(&self) -> bool {
+        self.inner.model.rereads()
+    }
 }
 
 /// Le flux ouvert n'est pas sous le verrou du modèle : une dictée le garde
