@@ -43,6 +43,9 @@ pub fn silent_reader() -> Reader {
         Instant::now(),
     );
     reader.set_persistent(false);
+    // Sans carte son, aucune sortie n'est branchée : la vraie sonde n'est
+    // jamais appelée (sous Linux, elle ouvrirait les PCM, micro compris).
+    reader.output_present = |_| false;
     reader
 }
 
@@ -55,5 +58,23 @@ mod tests {
         let reader = silent_reader();
         assert!(!reader.config().reading.autoplay);
         assert_eq!(reader.config().app.keep_voice_minutes, -1);
+    }
+
+    /// Le lecteur muet n'a pas de carte son : une sortie choisie ne fait
+    /// jamais énumérer les vraies (ALSA ouvrirait les PCM, capture
+    /// comprise). Sous test, la vraie sonde échoue (`Reader::new`).
+    #[test]
+    fn silent_reader_never_probes_the_sound_cards() {
+        let t0 = Instant::now();
+        let mut reader = silent_reader();
+        reader.open_text("Une phrase. Une autre.", "t", t0);
+        let casque = crate::reader::settings::SettingsPatch {
+            output_device: Some("Casque".into()),
+            ..Default::default()
+        };
+        reader.apply_patch(&casque, t0);
+        reader.tick(t0 + std::time::Duration::from_secs(2));
+        reader.tick(t0 + std::time::Duration::from_secs(4));
+        assert_eq!(reader.config().app.output_device, "Casque");
     }
 }

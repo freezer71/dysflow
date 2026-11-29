@@ -110,6 +110,24 @@ struct OutputWatch {
 /// environ 2 ms (mesuré sur M5, 14 oct. 2026).
 const OUTPUT_WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
+/// La sonde des sorties d'un lecteur neuf : la vraie, qui énumère les cartes
+/// son (sous Linux, ALSA ouvre chaque PCM, capture comprise).
+#[cfg(not(any(test, feature = "test-paths")))]
+const OUTPUT_PRESENT: fn(&str) -> bool = crate::audio::player::output_present;
+/// Dans les essais des crates qui lient le moteur (feature `test-paths`,
+/// jamais dans un build livré) : aucune sortie n'est jamais branchée.
+#[cfg(all(feature = "test-paths", not(test)))]
+const OUTPUT_PRESENT: fn(&str) -> bool = |_| false;
+/// Sous `cargo test` du moteur, un essai qui l'atteint sans doublure
+/// (`set_output_presence`) échoue au lieu d'ouvrir les cartes son.
+#[cfg(test)]
+const OUTPUT_PRESENT: fn(&str) -> bool = no_real_probe_under_test;
+
+#[cfg(test)]
+fn no_real_probe_under_test(name: &str) -> bool {
+    panic!("un essai a voulu énumérer les vraies sorties audio (« {name} ») : set_output_presence")
+}
+
 impl Reader {
     pub fn new(config: Config, voices: VoiceFactory, players: PlayerFactory, now: Instant) -> Self {
         Self {
@@ -140,7 +158,7 @@ impl Reader {
             start_download: crate::models::Download::start,
             free_space: crate::models::free_space,
             output_watch: None,
-            output_present: crate::audio::player::output_present,
+            output_present: OUTPUT_PRESENT,
         }
     }
 
