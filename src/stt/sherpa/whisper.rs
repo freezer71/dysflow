@@ -31,6 +31,11 @@ impl WhisperFiles {
 /// sans appeler sherpa-onnx (la même borne que Parakeet).
 pub const MIN_SAMPLES: usize = 1_600;
 
+/// Le plafond de jetons par seconde d'audio que sherpa-onnx laisse à Whisper
+/// (6 par défaut : une parole rapide était coupée, mesuré sur fr.wav
+/// accéléré 1,25×). 15 borne encore une invention longue.
+pub const MAX_TOKENS_PER_SECOND: &str = "15";
+
 /// Whisper int8. Un énoncé entier en entrée, son texte en sortie. Whisper
 /// ne lit que les [`WHISPER_MAX_SAMPLES`] premiers échantillons et jette le
 /// reste sans rien dire : la découpe borne chaque énoncé bien en deçà (essai
@@ -67,6 +72,40 @@ impl WhisperSherpa {
         Self::with_runtime(files, threads, same_runtime)
     }
 
+    /// L'abandon est vérifié avant et après le calcul : sherpa-onnx ne
+    /// l'interrompt pas en route. Moins de `MIN_SAMPLES` : aucun texte, sans
+    /// appeler sherpa-onnx. La langue va au flux quand `dictation_code` la
+    /// connaît ; sinon Whisper la reconnaît. Le texte rendu est celui de
+    /// Whisper, inventions comprises.
+    fn transcribe_raw(&self, samples: &[f32], language: &str, cancel: &Cancel) -> Result<String> {
+        cancel.check()?;
+        let guard = self.recognizer.lock().unwrap_or_else(|e| e.into_inner());
+        cancel.check()?;
+        let recognizer = guard.as_ref().context(crate::tr!(
+            "Whisper model not loaded",
+            "modèle Whisper non chargé"
+        ))?;
+        if samples.len() < MIN_SAMPLES {
+            return Ok(String::new());
+        }
+        let stream = recognizer.create_stream();
+        if let Some(code) = dictation_code(language) {
+            stream.set_option("language", code);
+        }
+        // Sans condition : `has_option` dit seulement si la clé a déjà été
+        // posée sur ce flux (faux sur un flux neuf, vrai après `set_option` ;
+        // mesuré sur sherpa-onnx 2.0.2), pas si sherpa-onnx la connaît.
+        stream.set_option("max_tokens_per_second", MAX_TOKENS_PER_SECOND);
+        stream.accept_waveform(VAD_SAMPLE_RATE as i32, samples);
+        recognizer.decode(&stream);
+        cancel.check()?;
+        let result = stream.get_result().context(crate::tr!(
+            "Whisper gives no result",
+            "Whisper ne rend aucun résultat"
+        ))?;
+        Ok(result.text.trim().to_string())
+    }
+
     /// `new`, la vérification d'ONNX Runtime passée en argument : les essais
     /// ne touchent pas à celle, gardée, du processus.
     fn with_runtime(files: WhisperFiles, threads: u32, runtime: fn() -> Result<String>) -> Self {
@@ -76,6 +115,33 @@ impl WhisperSherpa {
             runtime,
             recognizer: Mutex::new(None),
         }
+    }
+}
+
+/// `text`, ou rien s'il ne reste aucun mot une fois retirés les passages
+/// entre `[…]`, `(…)` ou `*…*` et la ponctuation : ce que Whisper invente
+/// sur un silence (« [Bruit de la porte] », « ... »). Un texte qui garde un
+/// mot est rendu tel quel, ses parenthèses comprises. Aucune liste de
+/// formules : une phrase en mots passe toujours.
+pub fn heard_or_nothing(text: &str) -> &str {
+    // Les passages entre crochets et parenthèses (imbriqués compris), puis
+    // entre astérisques, sont sautés ; un passage ouvert jusqu'au bout l'est
+    // aussi.
+    let mut depth = 0usize;
+    let mut starred = false;
+    let has_word = text.chars().any(|c| {
+        match c {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            '*' => starred = !starred,
+            _ => return depth == 0 && !starred && c.is_alphanumeric(),
+        }
+        false
+    });
+    if has_word {
+        text
+    } else {
+        ""
     }
 }
 
@@ -123,33 +189,11 @@ impl Recognizer for WhisperSherpa {
             .map(|_| ())
     }
 
-    /// L'abandon est vérifié avant et après le calcul : sherpa-onnx ne
-    /// l'interrompt pas en route. Moins de `MIN_SAMPLES` : aucun texte, sans
-    /// appeler sherpa-onnx. La langue va au flux quand `dictation_code` la
-    /// connaît ; sinon Whisper la reconnaît.
+    /// `transcribe_raw`, sans ce que Whisper invente sur un silence
+    /// (`heard_or_nothing`).
     fn transcribe(&self, samples: &[f32], language: &str, cancel: &Cancel) -> Result<String> {
-        cancel.check()?;
-        let guard = self.recognizer.lock().unwrap_or_else(|e| e.into_inner());
-        cancel.check()?;
-        let recognizer = guard.as_ref().context(crate::tr!(
-            "Whisper model not loaded",
-            "modèle Whisper non chargé"
-        ))?;
-        if samples.len() < MIN_SAMPLES {
-            return Ok(String::new());
-        }
-        let stream = recognizer.create_stream();
-        if let Some(code) = dictation_code(language) {
-            stream.set_option("language", code);
-        }
-        stream.accept_waveform(VAD_SAMPLE_RATE as i32, samples);
-        recognizer.decode(&stream);
-        cancel.check()?;
-        let result = stream.get_result().context(crate::tr!(
-            "Whisper gives no result",
-            "Whisper ne rend aucun résultat"
-        ))?;
-        Ok(result.text.trim().to_string())
+        let raw = self.transcribe_raw(samples, language, cancel)?;
+        Ok(heard_or_nothing(&raw).to_string())
     }
 
     fn release(&self) {
@@ -302,17 +346,86 @@ mod tests {
                 ("5 s de zéros", vec![0.0; five]),
                 ("5 s de bruit blanc à 0,001", white_noise(five, 0.001)),
             ] {
-                let heard = whisper
-                    .transcribe(&samples, "fr", &Cancel::never())
-                    .unwrap();
-                println!("{folder}, {what} : {heard:?}");
-                if !heard.is_empty() {
-                    failures.push(format!("{folder}, {what} : {heard:?}"));
+                for language in ["fr", "auto"] {
+                    let raw = whisper
+                        .transcribe_raw(&samples, language, &Cancel::never())
+                        .unwrap();
+                    let heard = whisper
+                        .transcribe(&samples, language, &Cancel::never())
+                        .unwrap();
+                    println!("{folder}, {what}, {language:?} : brut {raw:?}, rendu {heard:?}");
+                    if !heard.is_empty() {
+                        failures.push(format!("{folder}, {what}, {language:?} : {heard:?}"));
+                    }
                 }
             }
             whisper.release();
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// fr.wav accéléré : ramené de 16 kHz à `rate`, puis lu comme du 16 kHz.
+    fn sped_up(samples: &[f32], rate: i32) -> Vec<f32> {
+        sherpa_onnx::LinearResampler::create(VAD_SAMPLE_RATE as i32, rate)
+            .unwrap()
+            .resample(samples, true)
+    }
+
+    /// Une parole rapide n'est pas coupée par le plafond de jetons de
+    /// sherpa-onnx : fr.wav accéléré 1,25× et 1,5×, texte entier. Un
+    /// avertissement de plafond, s'il y en a, s'imprime sur la sortie
+    /// d'erreur (la bibliothèque C l'écrit elle-même).
+    #[test]
+    #[ignore = "demande le modèle (DYSFLOW_MODELS) et la bibliothèque de sherpa-onnx"]
+    fn fast_speech_is_not_cut_short() {
+        let samples = french();
+        let ending = crate::stt::wer::words("pour lui");
+        for (folder, files) in MODELS {
+            let whisper = WhisperSherpa::new(files, 4);
+            whisper.load(&model_dir(folder)).unwrap();
+            for (speed, rate) in [("1,25×", 12_800), ("1,5×", 10_667)] {
+                let fast = sped_up(&samples, rate);
+                let heard = whisper.transcribe(&fast, "fr", &Cancel::never()).unwrap();
+                let wer = crate::stt::wer::wer(FRENCH_SAMPLE, &heard);
+                let words = crate::stt::wer::words(&heard);
+                println!(
+                    "{folder}, {speed} ({:.2} s) : WER {wer:.3} : {heard}",
+                    fast.len() as f64 / f64::from(VAD_SAMPLE_RATE)
+                );
+                assert!(wer <= 0.15, "{folder}, {speed} : WER {wer:.3} : {heard}");
+                assert!(
+                    words.ends_with(&ending),
+                    "{folder}, {speed} : coupé : {heard}"
+                );
+            }
+            whisper.release();
+        }
+    }
+
+    #[test]
+    fn a_text_made_only_of_noise_tags_or_punctuation_is_nothing() {
+        for invented in [
+            "[Bruit de la porte]",
+            "(Bruit de la porte)",
+            "...",
+            "…",
+            "[Musique]",
+            "*rires*",
+            " [Musique] … (applaudissements) ",
+        ] {
+            assert_eq!(heard_or_nothing(invented), "", "{invented:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_with_words_is_kept_unchanged() {
+        for dictated in [
+            "Bonjour (rire)",
+            "Il a dit : « oui ».",
+            "Merci d'avoir regardé",
+        ] {
+            assert_eq!(heard_or_nothing(dictated), dictated);
+        }
     }
 
     /// Dans l'enfant : le dossier du modèle et le nombre d'échantillons du
