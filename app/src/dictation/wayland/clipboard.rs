@@ -1,0 +1,1092 @@
+//! Le presse-papiers de la saisie sous Wayland, hors de GPUI : sa propre
+//! connexion au compositeur, le premier `wl_seat` annoncé, et
+//! `ext-data-control-v1` (sinon `zwlr-data-control-unstable-v1`, version 2),
+//! qui lit et écrit la sélection sans que l'app ait le clavier.
+//!
+//! Un fil `dysflow-saisie` mène la connexion sous calloop : il ne se réveille
+//! que par un événement Wayland, un ordre du `Clipboard` (canal calloop) ou la
+//! minuterie d'une remise. Il sert les `send` de nos sources sans jamais
+//! bloquer (un petit fil par envoi) et finit quand le `Clipboard` est lâché.
+//!
+//! Les méthodes publiques du `Clipboard` sont des appels **bloquants** (jusqu'à
+//! une seconde), faits pour un fil de fond — le `Deliverer` les appelle dans sa
+//! future, sur l'exécuteur de fond. Jamais sur le fil de l'interface.
+//!
+//! La tâche 4 ajoute le clavier virtuel sur la même connexion, le même siège et
+//! la même boucle par `Clipboard::run` (une fermeture exécutée sur le fil, avec
+//! l'état `LoopState`) et rend l'ancien contenu par `Clipboard::restore_after`,
+//! dont la minuterie vit sur le fil, même si la future de l'appelant est lâchée.
+
+use super::rules::{
+    wants_wayland, what_to_restore, ReadError, Restore, Saved, SAVE_DEADLINE, SAVE_LIMIT,
+    SECRET_HINT, TEXT_MIMES,
+};
+use calloop::channel::{self, Channel};
+use calloop::timer::{TimeoutAction, Timer};
+use calloop::{EventLoop, LoopHandle, LoopSignal};
+use calloop_wayland_source::WaylandSource;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::io::Errno;
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use wayland_client::backend::{ObjectId, WaylandError};
+use wayland_client::globals::{registry_queue_init, GlobalList, GlobalListContents};
+use wayland_client::protocol::{wl_registry, wl_seat};
+use wayland_client::{event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols::ext::data_control::v1::client::{
+    ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
+    ext_data_control_manager_v1::{self, ExtDataControlManagerV1},
+    ext_data_control_offer_v1::{self, ExtDataControlOfferV1},
+    ext_data_control_source_v1::{self, ExtDataControlSourceV1},
+};
+use wayland_protocols_wlr::data_control::v1::client::{
+    zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
+    zwlr_data_control_manager_v1::{self, ZwlrDataControlManagerV1},
+    zwlr_data_control_offer_v1::{self, ZwlrDataControlOfferV1},
+    zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
+};
+
+/// L'attente maximale d'une réponse du fil (la lecture de l'ancien contenu
+/// prend au plus `SAVE_DEADLINE`) : au-delà, l'appel rend son échec.
+const REPLY_LIMIT: Duration = Duration::from_secs(1);
+/// Le temps laissé à une app pour lire ce qu'une de nos sources lui envoie.
+const SEND_LIMIT: Duration = Duration::from_secs(10);
+/// La taille des lectures d'un tube.
+const CHUNK: usize = 64 * 1024;
+
+/// Le presse-papiers Wayland de la saisie. `Send + Sync` : il se garde dans
+/// le `Deliverer` et s'appelle depuis n'importe quel fil de fond.
+pub struct Clipboard {
+    orders: channel::Sender<Order>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// La source écrite par `set_text` : dit si elle est toujours la sélection.
+#[derive(Debug, Clone)]
+pub struct Owned {
+    alive: Arc<AtomicBool>,
+}
+
+impl Owned {
+    /// Faux dès que le compositeur l'a remplacée (événement `cancelled`) :
+    /// quelqu'un a copié autre chose.
+    pub fn still_ours(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+}
+
+/// Un ordre pour le fil.
+enum Order {
+    Save(mpsc::SyncSender<Restore>),
+    /// La lecture finie, renvoyée par son fil pour être notée sur le fil.
+    Saved(Restore, mpsc::SyncSender<Restore>),
+    SetText {
+        text: String,
+        transient: bool,
+        reply: mpsc::SyncSender<Result<Owned, String>>,
+    },
+    Restore {
+        restore: Restore,
+        owned: Owned,
+        after: Duration,
+        done: Option<mpsc::SyncSender<()>>,
+    },
+    Run(Box<dyn FnOnce(&mut LoopState) + Send>),
+    Quit,
+}
+
+/// La ligne sur stderr, une fois par lancement.
+static WARNED: AtomicBool = AtomicBool::new(false);
+
+impl Clipboard {
+    /// `None` sans `WAYLAND_DISPLAY`, sans compositeur joignable, ou sans aucun
+    /// des deux gestionnaires de data-control (la raison sur stderr, une fois).
+    /// Bloquant (un aller-retour avec le compositeur) : jamais sur le fil de
+    /// l'interface.
+    pub fn connect() -> Option<Clipboard> {
+        if !wants_wayland(std::env::var("WAYLAND_DISPLAY").ok().as_deref()) {
+            return None;
+        }
+        match Clipboard::try_connect() {
+            Ok(clipboard) => Some(clipboard),
+            Err(why) => {
+                if !WARNED.swap(true, Ordering::SeqCst) {
+                    eprintln!("dysflow: pas de presse-papiers Wayland pour la saisie ({why})");
+                }
+                None
+            }
+        }
+    }
+
+    fn try_connect() -> Result<Clipboard, String> {
+        let conn = Connection::connect_to_env()
+            .map_err(|e| format!("pas de compositeur Wayland : {e}"))?;
+        let (globals, queue) = registry_queue_init::<LoopState>(&conn)
+            .map_err(|e| format!("registre Wayland illisible : {e}"))?;
+        let qh = queue.handle();
+        let seat: wl_seat::WlSeat = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|_| "aucun wl_seat annoncé".to_string())?;
+        let manager = if let Ok(m) = globals.bind::<ExtDataControlManagerV1, _, _>(&qh, 1..=1, ()) {
+            Manager::Ext(m)
+        } else if let Ok(m) = globals.bind::<ZwlrDataControlManagerV1, _, _>(&qh, 2..=2, ()) {
+            Manager::Wlr(m)
+        } else {
+            return Err(
+                "ni ext_data_control_manager_v1 ni zwlr_data_control_manager_v1 (version 2) \
+                 annoncé"
+                    .to_string(),
+            );
+        };
+        let device = manager.device(&seat, &qh);
+        let (orders, channel) = channel::channel();
+        let (ready, is_ready) = mpsc::sync_channel(1);
+        let back = orders.clone();
+        let parts = Parts {
+            conn,
+            queue,
+            globals,
+            seat,
+            manager,
+            device,
+        };
+        let thread = std::thread::Builder::new()
+            .name("dysflow-saisie".into())
+            .spawn(move || run(parts, channel, back, ready))
+            .map_err(|e| format!("fil dysflow-saisie : {e}"))?;
+        match is_ready.recv() {
+            Ok(Ok(())) => Ok(Clipboard {
+                orders,
+                thread: Some(thread),
+            }),
+            Ok(Err(why)) => {
+                let _ = thread.join();
+                Err(why)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err("le fil dysflow-saisie s'est arrêté".to_string())
+            }
+        }
+    }
+
+    fn ask<R>(&self, order: impl FnOnce(mpsc::SyncSender<R>) -> Order) -> Option<R> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.orders.send(order(reply)).ok()?;
+        answer.recv_timeout(REPLY_LIMIT).ok()
+    }
+
+    /// Lit la sélection courante (chaque format offert, `SAVE_DEADLINE` et
+    /// `SAVE_LIMIT` au total) et dit quoi remettre. Si la sélection courante
+    /// est l'une de nos sources, rend ce qu'elle tient lieu de garder (voir
+    /// `LoopState::stand_in`). `Leave` si le fil ne répond pas. Bloquant.
+    pub fn save(&self) -> Restore {
+        self.ask(Order::Save).unwrap_or(Restore::Leave)
+    }
+
+    /// Écrit `text` dans le presse-papiers : une source qui offre `TEXT_MIMES`
+    /// (et `SECRET_HINT` si `transient`) devient la sélection. Bloquant.
+    pub fn set_text(&self, text: &str, transient: bool) -> Result<Owned, String> {
+        self.ask(|reply| Order::SetText {
+            text: text.to_string(),
+            transient,
+            reply,
+        })
+        .unwrap_or_else(|| Err("le fil dysflow-saisie ne répond pas".to_string()))
+    }
+
+    /// Remet l'ancien contenu si `owned` est toujours la sélection : `Formats`
+    /// → une nouvelle source qui sert les octets gardés ; `Nothing` → plus de
+    /// sélection ; `Leave` → rien. Bloquant, jusqu'à ce que ce soit fait.
+    pub fn restore(&self, restore: Restore, owned: &Owned) {
+        let owned = owned.clone();
+        let _ = self.ask(|done| Order::Restore {
+            restore,
+            owned,
+            after: Duration::ZERO,
+            done: Some(done),
+        });
+    }
+
+    /// Comme `restore`, mais après `after`, par une minuterie du fil : rend
+    /// aussitôt, et la remise se fait même si l'appelant n'attend plus.
+    pub fn restore_after(&self, after: Duration, restore: Restore, owned: Owned) {
+        let _ = self.orders.send(Order::Restore {
+            restore,
+            owned,
+            after,
+            done: None,
+        });
+    }
+
+    /// Exécute `f` sur le fil, avec l'état de la boucle (la connexion, le
+    /// siège, les globaux, la poignée de la boucle) : le moyen d'y ajouter
+    /// d'autres objets Wayland (le clavier virtuel). `None` si le fil ne
+    /// répond pas. Bloquant.
+    pub fn run<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut LoopState) -> R + Send + 'static,
+    ) -> Option<R> {
+        self.ask(|reply| {
+            Order::Run(Box::new(move |state| {
+                let _ = reply.send(f(state));
+            }))
+        })
+    }
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        let _ = self.orders.send(Order::Quit);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+const _: fn() = || {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<Clipboard>();
+};
+
+/// Ce que le fil reçoit de `try_connect`.
+struct Parts {
+    conn: Connection,
+    queue: EventQueue<LoopState>,
+    globals: GlobalList,
+    seat: wl_seat::WlSeat,
+    manager: Manager,
+    device: Device,
+}
+
+/// Le corps du fil `dysflow-saisie`.
+fn run(
+    parts: Parts,
+    channel: Channel<Order>,
+    back: channel::Sender<Order>,
+    ready: mpsc::SyncSender<Result<(), String>>,
+) {
+    let mut event_loop: EventLoop<'static, LoopState> = match EventLoop::try_new() {
+        Ok(event_loop) => event_loop,
+        Err(e) => {
+            let _ = ready.send(Err(format!("boucle calloop : {e}")));
+            return;
+        }
+    };
+    let Parts {
+        conn,
+        mut queue,
+        globals,
+        seat,
+        manager,
+        device,
+    } = parts;
+    let mut state = LoopState {
+        conn: conn.clone(),
+        qh: queue.handle(),
+        globals,
+        seat,
+        manager,
+        device: Some(device),
+        selection: None,
+        ours: None,
+        last_save: Restore::Nothing,
+        orders: back,
+        handle: event_loop.handle(),
+        signal: event_loop.get_signal(),
+    };
+    // La sélection courante arrive avant le premier ordre : sans cet
+    // aller-retour, un `save` trop tôt la croirait vide et la remise l'effacerait.
+    if let Err(e) = queue.roundtrip(&mut state) {
+        let _ = ready.send(Err(format!("aller-retour Wayland : {e}")));
+        return;
+    }
+    if let Err(e) = WaylandSource::new(conn, queue).insert(event_loop.handle()) {
+        let _ = ready.send(Err(format!("source Wayland : {}", e.error)));
+        return;
+    }
+    let inserted = event_loop
+        .handle()
+        .insert_source(channel, |event, _, state: &mut LoopState| match event {
+            channel::Event::Msg(order) => state.order(order),
+            channel::Event::Closed => state.signal.stop(),
+        });
+    if let Err(e) = inserted {
+        let _ = ready.send(Err(format!("canal des ordres : {}", e.error)));
+        return;
+    }
+    let _ = ready.send(Ok(()));
+    if let Err(e) = event_loop.run(None, &mut state, |_| {}) {
+        eprintln!("dysflow: la connexion Wayland de la saisie s'est arrêtée ({e})");
+    }
+}
+
+/// Notre source, quand elle est (ou était) la sélection.
+struct Current {
+    data: Arc<SourceData>,
+    /// Ce que `save` rend tant qu'elle est la sélection : `None`, ce qu'elle
+    /// sert (une copie, une remise) ; `Some`, ce qu'avait l'utilisateur avant
+    /// un texte transitoire.
+    stands_for: Option<Restore>,
+}
+
+/// L'état du fil `dysflow-saisie`.
+pub struct LoopState {
+    conn: Connection,
+    qh: QueueHandle<LoopState>,
+    globals: GlobalList,
+    seat: wl_seat::WlSeat,
+    manager: Manager,
+    /// `None` après l'événement `finished` (le siège est parti).
+    device: Option<Device>,
+    /// L'offre de la sélection courante, d'où qu'elle vienne.
+    selection: Option<Offer>,
+    ours: Option<Current>,
+    /// Le dernier `save` : ce que tient lieu de garder un texte transitoire.
+    last_save: Restore,
+    orders: channel::Sender<Order>,
+    handle: LoopHandle<'static, LoopState>,
+    signal: LoopSignal,
+}
+
+impl LoopState {
+    /// La connexion du fil (jamais celle de GPUI).
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// La file des événements du fil : les objets créés avec elle sont menés ici.
+    pub fn queue_handle(&self) -> &QueueHandle<LoopState> {
+        &self.qh
+    }
+
+    /// Les globaux annoncés au départ.
+    pub fn globals(&self) -> &GlobalList {
+        &self.globals
+    }
+
+    /// Le premier siège annoncé.
+    pub fn seat(&self) -> &wl_seat::WlSeat {
+        &self.seat
+    }
+
+    /// La boucle du fil, pour une minuterie.
+    pub fn loop_handle(&self) -> &LoopHandle<'static, LoopState> {
+        &self.handle
+    }
+
+    fn order(&mut self, order: Order) {
+        match order {
+            Order::Save(reply) => self.save(reply),
+            Order::Saved(restore, reply) => {
+                self.last_save = restore.clone();
+                let _ = reply.send(restore);
+            }
+            Order::SetText {
+                text,
+                transient,
+                reply,
+            } => {
+                let _ = reply.send(self.set_text(&text, transient));
+            }
+            Order::Restore {
+                restore,
+                owned,
+                after,
+                done,
+            } => {
+                if after.is_zero() {
+                    self.restore(restore, &owned);
+                } else {
+                    let mut pending = Some((restore, owned));
+                    let timer = Timer::from_duration(after);
+                    let inserted = self.handle.insert_source(timer, move |_, _, state| {
+                        if let Some((restore, owned)) = pending.take() {
+                            state.restore(restore, &owned);
+                        }
+                        TimeoutAction::Drop
+                    });
+                    if let Err(e) = inserted {
+                        eprintln!("dysflow: minuterie de la remise : {}", e.error);
+                    }
+                }
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
+            }
+            Order::Run(f) => f(self),
+            Order::Quit => self.signal.stop(),
+        }
+    }
+
+    /// Ce que `save` rend si la sélection courante est notre source. Lire
+    /// notre propre offre rendrait le texte dicté comme « ancien contenu » :
+    /// on rend plutôt ce que la source tient lieu de garder.
+    fn stand_in(&self) -> Option<Restore> {
+        let current = self.ours.as_ref()?;
+        if !current.data.alive.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(match &current.stands_for {
+            Some(restore) => restore.clone(),
+            None => Restore::Formats(Saved {
+                formats: current
+                    .data
+                    .formats
+                    .iter()
+                    .map(|(mime, bytes)| (mime.clone(), bytes.to_vec()))
+                    .collect(),
+            }),
+        })
+    }
+
+    fn save(&mut self, reply: mpsc::SyncSender<Restore>) {
+        if let Some(restore) = self.stand_in() {
+            self.last_save = restore.clone();
+            let _ = reply.send(restore);
+            return;
+        }
+        let Some(offer) = &self.selection else {
+            self.last_save = Restore::Nothing;
+            let _ = reply.send(Restore::Nothing);
+            return;
+        };
+        let offered = offer.mimes();
+        let mut pipes = Vec::with_capacity(offered.len());
+        for mime in &offered {
+            let read = match rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) {
+                Ok((read, write)) => {
+                    // La requête copie le descripteur : notre bout d'écriture
+                    // se ferme aussitôt, et la lecture finit à la fermeture
+                    // du sien par le propriétaire.
+                    offer.receive(mime.clone(), write.as_fd());
+                    Some(read)
+                }
+                Err(_) => None,
+            };
+            pipes.push((mime.clone(), read));
+        }
+        let _ = self.conn.flush();
+        let back = self.orders.clone();
+        let spawned = std::thread::Builder::new()
+            .name("dysflow-saisie-lecture".into())
+            .spawn(move || {
+                let read = read_all(pipes, SAVE_DEADLINE, SAVE_LIMIT);
+                let restore = what_to_restore(&offered, read);
+                let _ = back.send(Order::Saved(restore, reply));
+            });
+        if spawned.is_err() {
+            self.last_save = Restore::Leave;
+        }
+    }
+
+    fn set_text(&mut self, text: &str, transient: bool) -> Result<Owned, String> {
+        let bytes: Arc<[u8]> = Arc::from(text.as_bytes());
+        let mut formats: Vec<(String, Arc<[u8]>)> = TEXT_MIMES
+            .iter()
+            .map(|mime| (mime.to_string(), bytes.clone()))
+            .collect();
+        let stands_for = if transient {
+            formats.push((SECRET_HINT.0.to_string(), Arc::from(SECRET_HINT.1)));
+            Some(self.last_save.clone())
+        } else {
+            None
+        };
+        self.become_selection(formats, stands_for)
+    }
+
+    fn restore(&mut self, restore: Restore, owned: &Owned) {
+        if !owned.still_ours() {
+            return;
+        }
+        match restore {
+            Restore::Leave => {}
+            Restore::Nothing => {
+                if let Some(device) = &self.device {
+                    device.set_selection(None);
+                }
+                self.ours = None;
+                // L'offre de notre texte ne doit plus passer pour la sélection.
+                if let Some(offer) = self.selection.take() {
+                    offer.destroy();
+                }
+                let _ = self.conn.flush();
+            }
+            Restore::Formats(saved) => {
+                let formats = saved
+                    .formats
+                    .into_iter()
+                    .map(|(mime, bytes)| (mime, Arc::from(bytes)))
+                    .collect();
+                if let Err(e) = self.become_selection(formats, None) {
+                    eprintln!("dysflow: l'ancien contenu n'a pas pu revenir ({e})");
+                }
+            }
+        }
+    }
+
+    /// Une nouvelle source qui sert `formats` devient la sélection.
+    fn become_selection(
+        &mut self,
+        formats: Vec<(String, Arc<[u8]>)>,
+        stands_for: Option<Restore>,
+    ) -> Result<Owned, String> {
+        let Some(device) = &self.device else {
+            return Err("plus de data-control pour ce siège".to_string());
+        };
+        let alive = Arc::new(AtomicBool::new(true));
+        let mimes: Vec<String> = formats.iter().map(|(mime, _)| mime.clone()).collect();
+        let data = Arc::new(SourceData {
+            formats,
+            alive: alive.clone(),
+        });
+        let source = self.manager.source(&self.qh, data.clone());
+        for mime in mimes {
+            source.offer(mime);
+        }
+        device.set_selection(Some(&source));
+        // L'ancienne source, s'il y en a une, reçoit `cancelled` du compositeur.
+        self.ours = Some(Current { data, stands_for });
+        match self.conn.flush() {
+            Ok(()) => Ok(Owned { alive }),
+            Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Ok(Owned { alive })
+            }
+            Err(e) => Err(format!("envoi au compositeur : {e}")),
+        }
+    }
+
+    fn on_selection(&mut self, offer: Option<Offer>) {
+        if let Some(old) = self.selection.take() {
+            if offer.as_ref().map(Offer::id) != Some(old.id()) {
+                old.destroy();
+            }
+        }
+        self.selection = offer;
+    }
+}
+
+/// Ce que sert une de nos sources.
+struct SourceData {
+    formats: Vec<(String, Arc<[u8]>)>,
+    alive: Arc<AtomicBool>,
+}
+
+/// Les types MIME d'une offre, annoncés par ses événements `offer`.
+#[derive(Default)]
+struct OfferData {
+    mimes: Mutex<Vec<String>>,
+}
+
+/// Sert un `send` : un petit fil écrit les octets puis ferme le descripteur,
+/// sans bloquer la boucle. Un format inconnu ferme le descripteur aussitôt.
+fn serve(data: &SourceData, mime: &str, fd: OwnedFd) {
+    let Some((_, bytes)) = data.formats.iter().find(|(m, _)| m == mime) else {
+        return;
+    };
+    let bytes = bytes.clone();
+    // Si le fil ne part pas, la fermeture lâchée ferme le descripteur.
+    let _ = std::thread::Builder::new()
+        .name("dysflow-saisie-envoi".into())
+        .spawn(move || write_all(&fd, &bytes, SEND_LIMIT));
+}
+
+// Les deux protocoles, derrière les mêmes appels.
+
+enum Manager {
+    Ext(ExtDataControlManagerV1),
+    Wlr(ZwlrDataControlManagerV1),
+}
+
+enum Device {
+    Ext(ExtDataControlDeviceV1),
+    Wlr(ZwlrDataControlDeviceV1),
+}
+
+enum Source {
+    Ext(ExtDataControlSourceV1),
+    Wlr(ZwlrDataControlSourceV1),
+}
+
+enum Offer {
+    Ext(ExtDataControlOfferV1),
+    Wlr(ZwlrDataControlOfferV1),
+}
+
+impl Manager {
+    fn device(&self, seat: &wl_seat::WlSeat, qh: &QueueHandle<LoopState>) -> Device {
+        match self {
+            Manager::Ext(m) => Device::Ext(m.get_data_device(seat, qh, ())),
+            Manager::Wlr(m) => Device::Wlr(m.get_data_device(seat, qh, ())),
+        }
+    }
+
+    fn source(&self, qh: &QueueHandle<LoopState>, data: Arc<SourceData>) -> Source {
+        match self {
+            Manager::Ext(m) => Source::Ext(m.create_data_source(qh, data)),
+            Manager::Wlr(m) => Source::Wlr(m.create_data_source(qh, data)),
+        }
+    }
+}
+
+impl Device {
+    fn set_selection(&self, source: Option<&Source>) {
+        match (self, source) {
+            (Device::Ext(d), None) => d.set_selection(None),
+            (Device::Wlr(d), None) => d.set_selection(None),
+            (Device::Ext(d), Some(Source::Ext(s))) => d.set_selection(Some(s)),
+            (Device::Wlr(d), Some(Source::Wlr(s))) => d.set_selection(Some(s)),
+            // Une source vient toujours du gestionnaire de son appareil.
+            _ => {}
+        }
+    }
+}
+
+impl Source {
+    fn offer(&self, mime: String) {
+        match self {
+            Source::Ext(s) => s.offer(mime),
+            Source::Wlr(s) => s.offer(mime),
+        }
+    }
+}
+
+impl Offer {
+    fn mimes(&self) -> Vec<String> {
+        let data = match self {
+            Offer::Ext(o) => o.data::<OfferData>(),
+            Offer::Wlr(o) => o.data::<OfferData>(),
+        };
+        data.map(|d| d.mimes.lock().map(|m| m.clone()).unwrap_or_default())
+            .unwrap_or_default()
+    }
+
+    fn receive(&self, mime: String, fd: std::os::fd::BorrowedFd<'_>) {
+        match self {
+            Offer::Ext(o) => o.receive(mime, fd),
+            Offer::Wlr(o) => o.receive(mime, fd),
+        }
+    }
+
+    fn id(&self) -> ObjectId {
+        match self {
+            Offer::Ext(o) => o.id(),
+            Offer::Wlr(o) => o.id(),
+        }
+    }
+
+    fn destroy(&self) {
+        match self {
+            Offer::Ext(o) => o.destroy(),
+            Offer::Wlr(o) => o.destroy(),
+        }
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for LoopState {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for LoopState {
+    fn event(
+        _: &mut Self,
+        _: &wl_seat::WlSeat,
+        _: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+/// Les objets d'un protocole de data-control, les deux ayant les mêmes
+/// événements.
+macro_rules! data_control {
+    ($variant:ident, $manager:ident, $manager_mod:ident, $device:ident, $device_mod:ident,
+     $offer:ident, $offer_mod:ident, $source:ident, $source_mod:ident) => {
+        impl Dispatch<$manager, ()> for LoopState {
+            fn event(
+                _: &mut Self,
+                _: &$manager,
+                _: $manager_mod::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
+        impl Dispatch<$device, ()> for LoopState {
+            fn event(
+                state: &mut Self,
+                device: &$device,
+                event: $device_mod::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    $device_mod::Event::Selection { id } => {
+                        state.on_selection(id.map(Offer::$variant));
+                    }
+                    // La sélection primaire (clic du milieu) ne sert pas ici.
+                    $device_mod::Event::PrimarySelection { id: Some(offer) } => offer.destroy(),
+                    $device_mod::Event::Finished => {
+                        device.destroy();
+                        state.device = None;
+                    }
+                    // `data_offer` : l'offre naît par `event_created_child`, ses
+                    // types arrivent par ses propres événements.
+                    _ => {}
+                }
+            }
+
+            event_created_child!(LoopState, $device, [
+                $device_mod::EVT_DATA_OFFER_OPCODE => ($offer, OfferData::default()),
+            ]);
+        }
+
+        impl Dispatch<$offer, OfferData> for LoopState {
+            fn event(
+                _: &mut Self,
+                _: &$offer,
+                event: $offer_mod::Event,
+                data: &OfferData,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let $offer_mod::Event::Offer { mime_type } = event {
+                    if let Ok(mut mimes) = data.mimes.lock() {
+                        mimes.push(mime_type);
+                    }
+                }
+            }
+        }
+
+        impl Dispatch<$source, Arc<SourceData>> for LoopState {
+            fn event(
+                _: &mut Self,
+                source: &$source,
+                event: $source_mod::Event,
+                data: &Arc<SourceData>,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    $source_mod::Event::Send { mime_type, fd } => serve(data, &mime_type, fd),
+                    $source_mod::Event::Cancelled => {
+                        data.alive.store(false, Ordering::SeqCst);
+                        source.destroy();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+}
+
+data_control!(
+    Ext,
+    ExtDataControlManagerV1,
+    ext_data_control_manager_v1,
+    ExtDataControlDeviceV1,
+    ext_data_control_device_v1,
+    ExtDataControlOfferV1,
+    ext_data_control_offer_v1,
+    ExtDataControlSourceV1,
+    ext_data_control_source_v1
+);
+data_control!(
+    Wlr,
+    ZwlrDataControlManagerV1,
+    zwlr_data_control_manager_v1,
+    ZwlrDataControlDeviceV1,
+    zwlr_data_control_device_v1,
+    ZwlrDataControlOfferV1,
+    zwlr_data_control_offer_v1,
+    ZwlrDataControlSourceV1,
+    zwlr_data_control_source_v1
+);
+
+// Les tubes, sans Wayland : s'essaient avec de vrais tubes locaux.
+
+fn set_nonblocking(fd: impl AsFd) -> rustix::io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(&fd)?;
+    rustix::fs::fcntl_setfl(&fd, flags | rustix::fs::OFlags::NONBLOCK)
+}
+
+/// Attend que `fd` soit prêt pour `flags` avant `end` ; faux à l'échéance.
+fn wait(fd: impl AsFd, flags: PollFlags, end: Instant) -> bool {
+    let left = end.saturating_duration_since(Instant::now());
+    let Ok(timeout) = Timespec::try_from(left) else {
+        return false;
+    };
+    if left.is_zero() {
+        return false;
+    }
+    let mut fds = [PollFd::new(&fd, flags)];
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(n) => n > 0,
+        Err(Errno::INTR) => true,
+        Err(_) => false,
+    }
+}
+
+/// Écrit `bytes` en entier dans `fd` en au plus `limit` ; faux sinon (lecteur
+/// parti, trop lent). Le descripteur se ferme quand l'appelant le lâche.
+fn write_all(fd: &OwnedFd, bytes: &[u8], limit: Duration) -> bool {
+    if set_nonblocking(fd).is_err() {
+        return false;
+    }
+    let end = Instant::now() + limit;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        match rustix::io::write(fd, rest) {
+            Ok(n) => rest = &rest[n..],
+            Err(Errno::INTR) => {}
+            Err(Errno::AGAIN) => {
+                if !wait(fd, PollFlags::OUT, end) {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Lit chaque tube jusqu'à sa fin, en au plus `deadline` au total et `limit`
+/// octets tous formats confondus. Un tube absent (`None`) ou illisible :
+/// `Failed` ; pas fini à l'échéance : `TooSlow` ; au-delà de la limite :
+/// `TooBig` pour tout ce qui n'est pas fini.
+fn read_all(
+    pipes: Vec<(String, Option<OwnedFd>)>,
+    deadline: Duration,
+    limit: usize,
+) -> Vec<(String, Result<Vec<u8>, ReadError>)> {
+    let end = Instant::now() + deadline;
+    let mut mimes = Vec::with_capacity(pipes.len());
+    let mut fds = Vec::with_capacity(pipes.len());
+    let mut done: Vec<Option<Result<(), ReadError>>> = Vec::with_capacity(pipes.len());
+    for (mime, fd) in pipes {
+        let fd = fd.filter(|fd| set_nonblocking(fd).is_ok());
+        done.push(match fd {
+            Some(_) => None,
+            None => Some(Err(ReadError::Failed)),
+        });
+        mimes.push(mime);
+        fds.push(fd);
+    }
+    let mut bytes: Vec<Vec<u8>> = vec![Vec::new(); fds.len()];
+    let mut total = 0usize;
+    let mut buf = vec![0u8; CHUNK];
+    'reading: loop {
+        let open: Vec<(usize, &OwnedFd)> = fds
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| done[*i].is_none())
+            .filter_map(|(i, fd)| fd.as_ref().map(|fd| (i, fd)))
+            .collect();
+        if open.is_empty() {
+            break;
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        let timeout = match Timespec::try_from(left) {
+            Ok(timeout) if !left.is_zero() => timeout,
+            _ => {
+                for (i, _) in open {
+                    done[i] = Some(Err(ReadError::TooSlow));
+                }
+                break;
+            }
+        };
+        let mut polled: Vec<PollFd<'_>> = open
+            .iter()
+            .map(|(_, fd)| PollFd::new(*fd, PollFlags::IN))
+            .collect();
+        match poll(&mut polled, Some(&timeout)) {
+            Ok(_) => {}
+            Err(Errno::INTR) => continue,
+            Err(_) => {
+                for (i, _) in open {
+                    done[i] = Some(Err(ReadError::Failed));
+                }
+                break;
+            }
+        }
+        let ready: Vec<(usize, &OwnedFd)> = open
+            .iter()
+            .zip(&polled)
+            .filter(|(_, p)| !p.revents().is_empty())
+            .map(|(&(i, fd), _)| (i, fd))
+            .collect();
+        drop(polled);
+        for (i, fd) in ready {
+            loop {
+                match rustix::io::read(fd, &mut buf[..]) {
+                    Ok(0) => {
+                        done[i] = Some(Ok(()));
+                        break;
+                    }
+                    Ok(n) => {
+                        total += n;
+                        if total > limit {
+                            for d in done.iter_mut().filter(|d| d.is_none()) {
+                                *d = Some(Err(ReadError::TooBig));
+                            }
+                            break 'reading;
+                        }
+                        bytes[i].extend_from_slice(&buf[..n]);
+                    }
+                    Err(Errno::AGAIN) => break,
+                    Err(Errno::INTR) => {}
+                    Err(_) => {
+                        done[i] = Some(Err(ReadError::Failed));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    mimes
+        .into_iter()
+        .zip(bytes)
+        .zip(done)
+        .map(|((mime, bytes), done)| {
+            let read = match done {
+                Some(Ok(())) => Ok(bytes),
+                Some(Err(e)) => Err(e),
+                None => Err(ReadError::TooSlow),
+            };
+            (mime, read)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::pipe::{pipe_with, PipeFlags};
+
+    fn pipe() -> (OwnedFd, OwnedFd) {
+        pipe_with(PipeFlags::CLOEXEC).unwrap()
+    }
+
+    fn s(x: &str) -> String {
+        x.to_string()
+    }
+
+    #[test]
+    fn every_pipe_closed_by_its_writer_is_read_whole() {
+        let (r1, w1) = pipe();
+        let (r2, w2) = pipe();
+        rustix::io::write(&w1, b"abc").unwrap();
+        rustix::io::write(&w2, &[1, 2, 3, 4]).unwrap();
+        drop((w1, w2));
+        let read = read_all(
+            vec![(s("text/plain"), Some(r1)), (s("image/png"), Some(r2))],
+            Duration::from_millis(300),
+            1024,
+        );
+        assert_eq!(
+            read,
+            vec![
+                (s("text/plain"), Ok(b"abc".to_vec())),
+                (s("image/png"), Ok(vec![1, 2, 3, 4])),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_writer_that_never_closes_is_too_slow_and_the_deadline_holds() {
+        let (r1, w1) = pipe();
+        let (r2, w2) = pipe();
+        rustix::io::write(&w1, b"abc").unwrap();
+        drop(w1);
+        let start = Instant::now();
+        let read = read_all(
+            vec![(s("text/plain"), Some(r1)), (s("image/png"), Some(r2))],
+            Duration::from_millis(50),
+            1024,
+        );
+        let took = start.elapsed();
+        drop(w2);
+        assert_eq!(read[0], (s("text/plain"), Ok(b"abc".to_vec())));
+        assert_eq!(read[1], (s("image/png"), Err(ReadError::TooSlow)));
+        assert!(took >= Duration::from_millis(50), "{took:?}");
+        assert!(took < Duration::from_millis(250), "{took:?}");
+    }
+
+    #[test]
+    fn the_limit_counts_every_format_together() {
+        let (r1, w1) = pipe();
+        let (r2, w2) = pipe();
+        rustix::io::write(&w1, &[0; 6]).unwrap();
+        rustix::io::write(&w2, &[0; 6]).unwrap();
+        drop((w1, w2));
+        let read = read_all(
+            vec![(s("a"), Some(r1)), (s("b"), Some(r2))],
+            Duration::from_millis(300),
+            10,
+        );
+        assert!(
+            read.iter().any(|(_, r)| *r == Err(ReadError::TooBig)),
+            "{read:?}"
+        );
+        assert_eq!(
+            what_to_restore(&[s("a"), s("b")], read),
+            Restore::Leave,
+            "jamais de contenu tronqué"
+        );
+    }
+
+    #[test]
+    fn a_missing_pipe_failed() {
+        let read = read_all(vec![(s("a"), None)], Duration::from_millis(50), 10);
+        assert_eq!(read, vec![(s("a"), Err(ReadError::Failed))]);
+    }
+
+    #[test]
+    fn a_send_writes_every_byte_then_closes() {
+        let (r, w) = pipe();
+        // Plus qu'un tube n'en tient (64 Kio) : l'écriture attend le lecteur.
+        let big: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+        let expected = big.clone();
+        let writer = std::thread::spawn(move || {
+            let ok = write_all(&w, &big, Duration::from_secs(5));
+            drop(w);
+            ok
+        });
+        let read = read_all(vec![(s("a"), Some(r))], Duration::from_secs(5), 1 << 20);
+        assert!(writer.join().unwrap());
+        assert_eq!(read, vec![(s("a"), Ok(expected))]);
+    }
+
+    #[test]
+    fn a_reader_that_never_reads_gives_up_at_the_limit() {
+        let (r, w) = pipe();
+        let big = vec![0u8; 1 << 20];
+        let start = Instant::now();
+        assert!(!write_all(&w, &big, Duration::from_millis(50)));
+        assert!(start.elapsed() < Duration::from_millis(250));
+        drop(r);
+    }
+
+    #[test]
+    fn a_reader_gone_ends_the_send() {
+        let (r, w) = pipe();
+        drop(r);
+        assert!(!write_all(&w, b"abc", Duration::from_secs(5)));
+    }
+}

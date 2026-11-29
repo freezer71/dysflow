@@ -26,6 +26,12 @@ pub const SAVE_LIMIT: usize = 64 * 1024 * 1024;
 /// Le temps maximal de la lecture de l'ancien contenu.
 pub const SAVE_DEADLINE: Duration = Duration::from_millis(300);
 
+/// Vrai si `WAYLAND_DISPLAY` (donné ici, lu ailleurs) nomme un compositeur :
+/// sans lui, rien ne tente de s'y connecter.
+pub fn wants_wayland(display: Option<&str>) -> bool {
+    display.is_some_and(|d| !d.is_empty())
+}
+
 /// L'ancien contenu du presse-papiers : chaque format, avec ses octets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Saved {
@@ -273,6 +279,13 @@ mod tests {
         let offered = [s("text/plain"), s("image/png")];
         let read = vec![(s("text/plain"), Ok(b"abc".to_vec()))];
         assert_eq!(what_to_restore(&offered, read), Restore::Leave);
+    }
+
+    #[test]
+    fn without_a_wayland_display_nothing_is_tried() {
+        assert!(!wants_wayland(None));
+        assert!(!wants_wayland(Some("")));
+        assert!(wants_wayland(Some("wayland-1")));
     }
 
     #[test]

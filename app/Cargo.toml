@@ -90,6 +90,21 @@ async-io = "=2.6.0"
 # par le cœur du protocole seul (aucune feature : xproto est toujours là).
 # Déjà dans Cargo.lock par gpui.
 x11rb = { version = "=0.13.2", default-features = false }
+# Le presse-papiers de la saisie sous Wayland (`dictation::wayland::clipboard`) :
+# une connexion à soi, hors de GPUI, menée par un fil sous calloop. Toutes déjà
+# dans Cargo.lock par gpui (le backend `client_system` + `dlopen` vient de lui :
+# libwayland-client n'est pas liée en dur).
+wayland-client = "=0.31.15"
+# `ext-data-control-v1` (staging).
+wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
+# `zwlr-data-control-unstable-v1`, quand le compositeur n'offre pas le précédent.
+wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
+# La boucle du fil `dysflow-saisie` : la connexion, les ordres, la minuterie.
+calloop = "=0.14.5"
+calloop-wayland-source = "=0.4.1"
+# Les tubes de la lecture de l'ancien contenu, `poll` et `O_NONBLOCK` (et,
+# tâche 4, le memfd du keymap).
+rustix = { version = "=1.1.4", features = ["pipe", "event", "fs"] }
 
 # Le micro de la dictée (`dictation::mic`) : WASAPI sous Windows, ALSA (PulseAudio
 # et PipeWire par son greffon) sous Linux. Déjà dans Cargo.lock par rodio.
