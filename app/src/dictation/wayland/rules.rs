@@ -61,7 +61,8 @@ pub enum Restore {
 /// du presse-papiers, dans son ordre ; `read` : le résultat de la lecture de
 /// chacun. Les formats lus en entier reviennent, dans l'ordre offert ; un
 /// format trop lent, trop gros, illisible ou absent tombe seul (jamais un
-/// format tronqué, Ruling 9). Aucun format lu en entier : `Leave`.
+/// format tronqué, Ruling 9), sauf l'indice `SECRET_HINT` offert, remis
+/// toujours. Aucun format de contenu lu en entier : `Leave`.
 pub fn what_to_restore(
     offered: &[String],
     read: Vec<(String, Result<Vec<u8>, ReadError>)>,
@@ -76,9 +77,15 @@ pub fn what_to_restore(
             if let (m, Ok(bytes)) = read.swap_remove(i) {
                 formats.push((m, bytes));
             }
+        } else if mime == SECRET_HINT.0 {
+            // L'indice d'un gestionnaire de mots de passe revient toujours,
+            // même illisible : sans lui, les historiques (Klipper, cliphist)
+            // garderaient le mot de passe remis.
+            formats.push((mime.clone(), SECRET_HINT.1.to_vec()));
         }
     }
-    if formats.is_empty() {
+    // L'indice seul n'est pas un contenu.
+    if formats.iter().all(|(m, _)| m == SECRET_HINT.0) {
         Restore::Leave
     } else {
         Restore::Formats(Saved { formats })
@@ -379,6 +386,49 @@ mod tests {
         ];
         assert_eq!(what_to_restore(&offered, read), Restore::Leave);
         assert_eq!(what_to_restore(&offered, vec![]), Restore::Leave);
+    }
+
+    #[test]
+    fn a_password_hint_offered_is_always_restored() {
+        // Une copie d'un gestionnaire de mots de passe : l'indice revient
+        // avec le texte, sinon les historiques garderaient le mot de passe.
+        let offered = [s("text/plain"), s(SECRET_HINT.0)];
+        let read = vec![
+            (s("text/plain"), Ok(b"hunter2".to_vec())),
+            (s(SECRET_HINT.0), Ok(b"secret".to_vec())),
+        ];
+        assert_eq!(
+            what_to_restore(&offered, read),
+            Restore::Formats(Saved {
+                formats: vec![
+                    (s("text/plain"), b"hunter2".to_vec()),
+                    (s(SECRET_HINT.0), b"secret".to_vec())
+                ]
+            })
+        );
+        // L'indice illisible : remis quand même, avec la valeur connue.
+        for e in [ReadError::TooSlow, ReadError::TooBig, ReadError::Failed] {
+            let read = vec![
+                (s("text/plain"), Ok(b"hunter2".to_vec())),
+                (s(SECRET_HINT.0), Err(e)),
+            ];
+            assert_eq!(
+                what_to_restore(&offered, read),
+                Restore::Formats(Saved {
+                    formats: vec![
+                        (s("text/plain"), b"hunter2".to_vec()),
+                        (s(SECRET_HINT.0), SECRET_HINT.1.to_vec())
+                    ]
+                }),
+                "{e:?}"
+            );
+        }
+        // L'indice seul, sans contenu lu : rien à remettre.
+        let read = vec![
+            (s("text/plain"), Err(ReadError::TooSlow)),
+            (s(SECRET_HINT.0), Ok(b"secret".to_vec())),
+        ];
+        assert_eq!(what_to_restore(&offered, read), Restore::Leave);
     }
 
     #[test]
