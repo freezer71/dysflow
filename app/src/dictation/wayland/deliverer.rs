@@ -19,7 +19,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::rules::{chord_for, steps, KeyStep, Restore, RESTORE_DELAY};
+use super::rules::{chord_for, steps, KeyStep, Restore, Target, RESTORE_DELAY};
 use crate::dictation::deliver::Delivery;
 
 /// Le presse-papiers, vu par la séquence.
@@ -41,45 +41,68 @@ trait Keys {
     fn send(&self, steps: &[KeyStep]) -> Result<(), String>;
 }
 
-/// Ce qu'a donné un collage : la réponse au contrôleur, et si la connexion
-/// a failli (écriture ou touches en échec : elle sera refaite).
+/// Ce qu'a donné un collage : la réponse au contrôleur, si le presse-papiers
+/// a failli (la connexion sera refaite) et si les touches ont failli (le
+/// clavier virtuel sera redemandé, le presse-papiers gardé).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pasting {
     delivery: Delivery,
     failed: bool,
+    keys_failed: bool,
 }
 
-/// Le collage : `class`, la classe de la fenêtre active, n'est demandée
-/// qu'avec un clavier virtuel. `abandoned` dit que le contrôleur a lâché la
-/// future (`DELIVERY_LIMIT`, la pilule montre déjà « Copier ») : rien ne
-/// s'écrit et aucune touche ne part, pour ne pas coller plus tard dans
-/// n'importe quelle fenêtre.
-fn paste_with<B: Board, K: Keys>(
-    board: &B,
-    keys: Option<&K>,
-    class: impl FnOnce() -> Option<String>,
-    text: &str,
-    abandoned: &dyn Fn() -> bool,
-) -> Pasting {
-    if abandoned() {
-        return Pasting {
-            delivery: Delivery::Unreachable,
+impl Pasting {
+    fn done(delivery: Delivery) -> Pasting {
+        Pasting {
+            delivery,
             failed: false,
-        };
+            keys_failed: false,
+        }
     }
-    let Some(keys) = keys else {
-        // Aucun collage possible : une copie ordinaire, qui reste pour
-        // Ctrl+V (le message le dit) ; l'ancien contenu n'est pas gardé.
-        let copied = copy_with(board, text, abandoned);
-        return Pasting {
+
+    /// Une copie ordinaire : `Copied`, sinon `Unreachable` et le
+    /// presse-papiers a failli (sauf future lâchée).
+    fn copied(copied: bool, abandoned: &dyn Fn() -> bool) -> Pasting {
+        Pasting {
             delivery: if copied {
                 Delivery::Copied
             } else {
                 Delivery::Unreachable
             },
             failed: !copied && !abandoned(),
-        };
+            keys_failed: false,
+        }
+    }
+}
+
+/// Le collage : `window`, la fenêtre active, n'est demandée qu'avec un
+/// clavier virtuel (avant tout, pour qu'un espace de travail vide n'ait
+/// qu'une copie ordinaire). `abandoned` dit que le contrôleur a lâché la
+/// future (`DELIVERY_LIMIT`, la pilule montre déjà « Copier ») : rien ne
+/// s'écrit et aucune touche ne part, pour ne pas coller plus tard dans
+/// n'importe quelle fenêtre.
+fn paste_with<B: Board, K: Keys>(
+    board: &B,
+    keys: Option<&K>,
+    window: impl FnOnce() -> Target,
+    text: &str,
+    abandoned: &dyn Fn() -> bool,
+) -> Pasting {
+    if abandoned() {
+        return Pasting::done(Delivery::Unreachable);
+    }
+    let Some(keys) = keys else {
+        // Aucun collage possible : une copie ordinaire, qui reste pour
+        // Ctrl+V (le message le dit) ; l'ancien contenu n'est pas gardé.
+        return Pasting::copied(copy_with(board, text, abandoned), abandoned);
     };
+    let class = match window() {
+        // Aucune fenêtre ne recevrait Ctrl+V : le texte reste copié.
+        Target::NoWindow => return Pasting::copied(copy_with(board, text, abandoned), abandoned),
+        Target::App(class) => class,
+        Target::Unknown => None,
+    };
+    let chord = chord_for(class.as_deref());
     let saved = board.save();
     let owned = match board.set_text(text, true) {
         Ok(owned) => owned,
@@ -88,26 +111,20 @@ fn paste_with<B: Board, K: Keys>(
             return Pasting {
                 delivery: Delivery::Unreachable,
                 failed: true,
+                keys_failed: false,
             };
         }
     };
-    let chord = chord_for(class().as_deref());
     if abandoned() {
         // Lâché pendant l'écriture : aucune touche, l'ancien contenu revient
         // tout de suite.
         board.restore_after(Duration::ZERO, saved, owned);
-        return Pasting {
-            delivery: Delivery::Unreachable,
-            failed: false,
-        };
+        return Pasting::done(Delivery::Unreachable);
     }
     match keys.send(&steps(chord)) {
         Ok(()) => {
             board.restore_after(RESTORE_DELAY, saved, owned);
-            Pasting {
-                delivery: Delivery::Pasted,
-                failed: false,
-            }
+            Pasting::done(Delivery::Pasted)
         }
         Err(why) => {
             // Les touches ont pu partir ou non : rien n'est remis, le texte
@@ -116,14 +133,9 @@ fn paste_with<B: Board, K: Keys>(
             // contenu de l'utilisateur est perdu et la copie échoue aussi —
             // seule la pilule garde le texte, avec « Copier ».
             eprintln!("dysflow: le raccourci de collage n'a pas pu partir ({why})");
-            let copied = copy_with(board, text, abandoned);
             Pasting {
-                delivery: if copied {
-                    Delivery::Copied
-                } else {
-                    Delivery::Unreachable
-                },
-                failed: true,
+                keys_failed: true,
+                ..Pasting::copied(copy_with(board, text, abandoned), abandoned)
             }
         }
     }
@@ -167,7 +179,7 @@ pub use self::linux::WaylandDeliverer;
 mod linux {
     use super::super::clipboard::{Clipboard, Owned};
     use super::super::keyboard::{Missing, VirtualKeyboard};
-    use super::super::rules::active_class;
+    use super::super::rules::active_window;
     use super::*;
     use crate::dictation::deliver::Deliverer;
     use crate::hotkey::portal::BoxFuture;
@@ -358,14 +370,22 @@ mod linux {
                 let pasting = paste_with(
                     &link.clipboard,
                     link.keyboard.as_ref(),
-                    hyprland_class,
+                    hyprland_window,
                     &text,
                     abandoned,
                 );
                 if pasting.failed {
-                    // Écriture ou touches en échec : connexion neuve au
+                    // Le presse-papiers a failli : connexion neuve au
                     // prochain appel.
                     inner.link = None;
+                } else if pasting.keys_failed {
+                    // Seules les touches ont failli et le texte est copié :
+                    // garder le presse-papiers (une connexion lâchée viderait
+                    // la sélection), redemander le clavier au collage suivant.
+                    if let Some(link) = inner.link.as_mut() {
+                        link.keyboard = None;
+                        link.ask_keyboard = !inner.keyboard_refused;
+                    }
                 }
                 pasting.delivery
             })
@@ -385,9 +405,15 @@ mod linux {
         }
     }
 
-    /// La classe de la fenêtre active sous Hyprland (`j/activewindow`), en
-    /// `HYPRLAND_LIMIT` au plus ; `None` hors de Hyprland ou au moindre échec.
-    fn hyprland_class() -> Option<String> {
+    /// La fenêtre active sous Hyprland (`j/activewindow`), en
+    /// `HYPRLAND_LIMIT` au plus ; `Unknown` hors de Hyprland ou au moindre
+    /// échec.
+    fn hyprland_window() -> Target {
+        hyprland_reply().map_or(Target::Unknown, |json| active_window(&json))
+    }
+
+    /// La réponse brute de `j/activewindow`.
+    fn hyprland_reply() -> Option<String> {
         let path = hyprland_socket(
             std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
             std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().as_deref(),
@@ -414,13 +440,13 @@ mod linux {
             .take(HYPRLAND_REPLY_LIMIT)
             .read_to_end(&mut json)
             .ok()?;
-        active_class(&String::from_utf8_lossy(&json))
+        Some(String::from_utf8_lossy(&json).into_owned())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::rules::{Chord, Saved};
+    use super::super::rules::{Chord, Saved, Target};
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -541,12 +567,20 @@ mod tests {
         }
     }
 
-    fn class(log: &Log, class: Option<&str>) -> impl FnOnce() -> Option<String> {
+    /// La fenêtre active : une app de cette classe, ou inconnue (`None`).
+    fn class(log: &Log, class: Option<&str>) -> impl FnOnce() -> Target {
+        let target = match class {
+            Some(c) => Target::App(Some(c.to_string())),
+            None => Target::Unknown,
+        };
+        window(log, target)
+    }
+
+    fn window(log: &Log, target: Target) -> impl FnOnce() -> Target {
         let log = log.clone();
-        let class = class.map(str::to_string);
         move || {
             log.borrow_mut().push(Call::Class);
-            class
+            target
         }
     }
 
@@ -561,7 +595,7 @@ mod tests {
     fn paste<B: Board>(
         board: &B,
         keys: Option<&FakeKeys>,
-        class: impl FnOnce() -> Option<String>,
+        class: impl FnOnce() -> Target,
         text: &str,
     ) -> Pasting {
         paste_with(board, keys, class, text, &|| false)
@@ -571,6 +605,7 @@ mod tests {
         Pasting {
             delivery,
             failed: false,
+            keys_failed: false,
         }
     }
 
@@ -578,6 +613,7 @@ mod tests {
         Pasting {
             delivery,
             failed: true,
+            keys_failed: false,
         }
     }
 
@@ -592,9 +628,9 @@ mod tests {
         assert_eq!(
             *log.borrow(),
             vec![
+                Call::Class,
                 Call::Save,
                 set("bonjour", true),
-                Call::Class,
                 Call::Send(steps(Chord::CtrlV)),
             ]
         );
@@ -657,8 +693,66 @@ mod tests {
         let board = FakeBoard::new(&log, old());
         let keys = keys(&log, true);
         let outcome = paste(&board, Some(&keys), class(&log, None), "bonjour");
-        assert_eq!(outcome, failed(Delivery::Copied));
+        // La copie a réussi : le presse-papiers reste (la connexion n'est pas
+        // refaite, sans quoi le compositeur viderait la sélection), seul le
+        // clavier virtuel est à redemander.
+        assert_eq!(
+            outcome,
+            Pasting {
+                delivery: Delivery::Copied,
+                failed: false,
+                keys_failed: true,
+            }
+        );
         assert_eq!(log.borrow().last(), Some(&set("bonjour", false)));
+        assert!(board.fire().is_empty(), "aucune remise");
+    }
+
+    #[test]
+    fn keys_that_fail_then_a_copy_that_fails_redo_the_connection() {
+        struct SetOnce(FakeBoard, RefCell<bool>);
+        impl Board for SetOnce {
+            type Owned = Ours;
+            fn save(&self) -> Restore {
+                self.0.save()
+            }
+            fn set_text(&self, text: &str, transient: bool) -> Result<Ours, String> {
+                if self.1.replace(true) {
+                    return Err("connexion perdue".to_string());
+                }
+                self.0.set_text(text, transient)
+            }
+            fn restore_after(&self, after: Duration, restore: Restore, owned: Ours) {
+                self.0.restore_after(after, restore, owned)
+            }
+        }
+        let log = Log::default();
+        let board = SetOnce(FakeBoard::new(&log, old()), RefCell::new(false));
+        let keys = keys(&log, true);
+        let outcome = paste(&board, Some(&keys), class(&log, None), "bonjour");
+        assert_eq!(
+            outcome,
+            Pasting {
+                delivery: Delivery::Unreachable,
+                failed: true,
+                keys_failed: true,
+            }
+        );
+    }
+
+    #[test]
+    fn an_empty_hyprland_workspace_gets_a_plain_copy_and_no_key() {
+        let log = Log::default();
+        let board = FakeBoard::new(&log, old());
+        let keys = keys(&log, false);
+        let outcome = paste(
+            &board,
+            Some(&keys),
+            window(&log, Target::NoWindow),
+            "bonjour",
+        );
+        assert_eq!(outcome, ok(Delivery::Copied));
+        assert_eq!(*log.borrow(), vec![Call::Class, set("bonjour", false)]);
         assert!(board.fire().is_empty(), "aucune remise");
     }
 
@@ -696,7 +790,7 @@ mod tests {
         let flag = dropped.clone();
         let class = move || {
             *flag.borrow_mut() = true;
-            None
+            Target::Unknown
         };
         let outcome = paste_with(&board, Some(&keys), class, "bonjour", &|| *dropped.borrow());
         assert_eq!(outcome, ok(Delivery::Unreachable));

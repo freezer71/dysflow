@@ -4,7 +4,7 @@
 //! Ctrl+V ou Ctrl+Maj+V (`rules::steps`), avec son propre keymap de trois
 //! touches (`rules::keymap`) : le vrai clavier garde le sien.
 
-use super::clipboard::{Clipboard, LoopState};
+use super::clipboard::{Clipboard, LoopState, Waker};
 use super::rules::{keymap, KeyStep};
 use rustix::fs::{memfd_create, MemfdFlags};
 use rustix::time::{clock_gettime, ClockId};
@@ -48,6 +48,8 @@ const XKB_V1: u32 = 1;
 pub struct VirtualKeyboard {
     keyboard: ZwpVirtualKeyboardV1,
     conn: Connection,
+    /// Réveille le fil après un envoi partiel.
+    waker: Waker,
 }
 
 /// Pourquoi le clavier virtuel manque.
@@ -84,7 +86,8 @@ impl VirtualKeyboard {
     /// voit là. Bloquant : jamais sur le fil de l'interface ; le fil
     /// `dysflow-saisie`, lui, ne bloque jamais.
     pub fn create(clipboard: &Clipboard) -> Result<VirtualKeyboard, Missing> {
-        let created = clipboard.run(|state: &mut LoopState| {
+        let waker = clipboard.waker();
+        let created = clipboard.run(move |state: &mut LoopState| {
             let qh = state.queue_handle();
             let manager = state
                 .globals()
@@ -102,6 +105,7 @@ impl VirtualKeyboard {
                 VirtualKeyboard {
                     keyboard,
                     conn: state.connection().clone(),
+                    waker,
                 },
                 synced,
             ))
@@ -139,8 +143,12 @@ impl VirtualKeyboard {
         }
         match self.conn.flush() {
             Ok(()) => Ok(()),
-            // Le reste part au prochain envoi du fil `dysflow-saisie`.
-            Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+            // Envoi partiel : le fil `dysflow-saisie`, réveillé, envoie le
+            // reste avant de se rendormir, bien avant la minuterie de remise.
+            Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                self.waker.wake();
+                Ok(())
+            }
             Err(e) => Err(format!("envoi des touches au compositeur : {e}")),
         }
     }

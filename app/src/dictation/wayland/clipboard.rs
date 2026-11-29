@@ -18,8 +18,8 @@
 //! dont la minuterie vit sur le fil, même si la future de l'appelant est lâchée.
 
 use super::rules::{
-    wants_wayland, what_to_restore, ReadError, Restore, Saved, SAVE_DEADLINE, SAVE_LIMIT,
-    SECRET_HINT, TEXT_MIMES,
+    should_restore, wants_wayland, what_to_restore, ReadError, Restore, Saved, SAVE_DEADLINE,
+    SAVE_LIMIT, SECRET_HINT, TEXT_MIMES,
 };
 use calloop::channel::{self, Channel};
 use calloop::timer::{TimeoutAction, Timer};
@@ -70,6 +70,8 @@ pub struct Clipboard {
 #[derive(Debug, Clone)]
 pub struct Owned {
     alive: Arc<AtomicBool>,
+    /// Vrai dès qu'une autre de nos sources l'a remplacée (`take_over`).
+    replaced: Arc<AtomicBool>,
 }
 
 impl Owned {
@@ -77,6 +79,12 @@ impl Owned {
     /// quelqu'un a copié autre chose.
     pub fn still_ours(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    /// Vrai si c'est notre source suivante qui l'a remplacée (la dictée
+    /// suivante, une copie, une remise), pas une autre app.
+    fn replaced_by_us(&self) -> bool {
+        self.replaced.load(Ordering::SeqCst)
     }
 }
 
@@ -97,7 +105,21 @@ enum Order {
         done: Option<mpsc::SyncSender<()>>,
     },
     Run(Box<dyn FnOnce(&mut LoopState) + Send>),
+    /// Rien : réveille la boucle, dont la `WaylandSource` envoie avant de se
+    /// rendormir ce qu'un envoi partiel a laissé (`Waker`).
+    Wake,
     Quit,
+}
+
+/// Réveille le fil `dysflow-saisie` depuis un autre fil, pour qu'il envoie
+/// au compositeur ce qu'un `flush` partiel (`WouldBlock`) a laissé.
+#[derive(Clone)]
+pub struct Waker(channel::Sender<Order>);
+
+impl Waker {
+    pub fn wake(&self) {
+        let _ = self.0.send(Order::Wake);
+    }
 }
 
 /// La ligne sur stderr, une fois par lancement.
@@ -124,41 +146,22 @@ impl Clipboard {
     }
 
     fn try_connect() -> Result<Clipboard, String> {
-        let conn = Connection::connect_to_env()
-            .map_err(|e| format!("pas de compositeur Wayland : {e}"))?;
-        let (globals, queue) = registry_queue_init::<LoopState>(&conn)
-            .map_err(|e| format!("registre Wayland illisible : {e}"))?;
-        let qh = queue.handle();
-        let seat: wl_seat::WlSeat = globals
-            .bind(&qh, 1..=1, ())
-            .map_err(|_| "aucun wl_seat annoncé".to_string())?;
-        let manager = if let Ok(m) = globals.bind::<ExtDataControlManagerV1, _, _>(&qh, 1..=1, ()) {
-            Manager::Ext(m)
-        } else if let Ok(m) = globals.bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ()) {
-            Manager::Wlr(m)
-        } else {
-            return Err(
-                "ni ext_data_control_manager_v1 ni zwlr_data_control_manager_v1 annoncé"
-                    .to_string(),
-            );
-        };
-        let device = manager.device(&seat, &qh);
         let device_alive = Arc::new(AtomicBool::new(true));
         let (orders, channel) = channel::channel();
         let (ready, is_ready) = mpsc::sync_channel(1);
         let back = orders.clone();
-        let parts = Parts {
-            conn,
-            queue,
-            globals,
-            seat,
-            manager,
-            device,
-            device_alive: device_alive.clone(),
-        };
+        let alive = device_alive.clone();
+        // La connexion, le registre (un aller-retour) et tout le reste se font
+        // sur le fil : un compositeur figé n'y retient que lui, et `connect`
+        // rend au plus `REPLY_LIMIT` plus tard.
         let thread = std::thread::Builder::new()
             .name("dysflow-saisie".into())
-            .spawn(move || run(parts, channel, back, ready))
+            .spawn(move || match prepare(alive) {
+                Ok(parts) => run(parts, channel, back, ready),
+                Err(why) => {
+                    let _ = ready.send(Err(why));
+                }
+            })
             .map_err(|e| format!("fil dysflow-saisie : {e}"))?;
         match is_ready.recv_timeout(REPLY_LIMIT) {
             Ok(Ok(())) => Ok(Clipboard {
@@ -244,6 +247,11 @@ impl Clipboard {
             && self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
+    /// De quoi réveiller le fil (le clavier virtuel, après un envoi partiel).
+    pub fn waker(&self) -> Waker {
+        Waker(self.orders.clone())
+    }
+
     /// Exécute `f` sur le fil, avec l'état de la boucle (la connexion, le
     /// siège, les globaux, la poignée de la boucle) : le moyen d'y ajouter
     /// d'autres objets Wayland (le clavier virtuel). `None` si le fil ne
@@ -274,7 +282,39 @@ const _: fn() = || {
     send_sync::<Clipboard>();
 };
 
-/// Ce que le fil reçoit de `try_connect`.
+/// La connexion à soi, le premier siège et data-control (ext, sinon wlr),
+/// sur le fil `dysflow-saisie`.
+fn prepare(device_alive: Arc<AtomicBool>) -> Result<Parts, String> {
+    let conn =
+        Connection::connect_to_env().map_err(|e| format!("pas de compositeur Wayland : {e}"))?;
+    let (globals, queue) = registry_queue_init::<LoopState>(&conn)
+        .map_err(|e| format!("registre Wayland illisible : {e}"))?;
+    let qh = queue.handle();
+    let seat: wl_seat::WlSeat = globals
+        .bind(&qh, 1..=1, ())
+        .map_err(|_| "aucun wl_seat annoncé".to_string())?;
+    let manager = if let Ok(m) = globals.bind::<ExtDataControlManagerV1, _, _>(&qh, 1..=1, ()) {
+        Manager::Ext(m)
+    } else if let Ok(m) = globals.bind::<ZwlrDataControlManagerV1, _, _>(&qh, 1..=2, ()) {
+        Manager::Wlr(m)
+    } else {
+        return Err(
+            "ni ext_data_control_manager_v1 ni zwlr_data_control_manager_v1 annoncé".to_string(),
+        );
+    };
+    let device = manager.device(&seat, &qh);
+    Ok(Parts {
+        conn,
+        queue,
+        globals,
+        seat,
+        manager,
+        device,
+        device_alive,
+    })
+}
+
+/// Ce que `prepare` donne au corps du fil.
 struct Parts {
     conn: Connection,
     queue: EventQueue<LoopState>,
@@ -453,6 +493,7 @@ impl LoopState {
                 }
             }
             Order::Run(f) => f(self),
+            Order::Wake => {}
             Order::Quit => self.signal.stop(),
         }
     }
@@ -511,6 +552,13 @@ impl LoopState {
             .spawn(move || {
                 let read = read_all(pipes, SAVE_DEADLINE, SAVE_LIMIT);
                 let restore = what_to_restore(&offered, read);
+                if restore == Restore::Leave {
+                    eprintln!(
+                        "dysflow: l'ancien contenu du presse-papiers n'a pas pu être gardé \
+                         (aucun format lu en entier en {} ms) : il ne reviendra pas après le collage",
+                        SAVE_DEADLINE.as_millis()
+                    );
+                }
                 let _ = back.send(Order::Saved(restore, reply));
             });
         if spawned.is_err() {
@@ -534,7 +582,12 @@ impl LoopState {
     }
 
     fn restore(&mut self, restore: Restore, owned: &Owned) {
-        if !owned.still_ours() {
+        let offered = self
+            .selection
+            .as_ref()
+            .map(Offer::mimes)
+            .unwrap_or_default();
+        if !should_restore(owned.still_ours(), owned.replaced_by_us(), &offered) {
             return;
         }
         match restore {
@@ -573,10 +626,12 @@ impl LoopState {
             return Err("plus de data-control pour ce siège".to_string());
         };
         let alive = Arc::new(AtomicBool::new(true));
+        let replaced = Arc::new(AtomicBool::new(false));
         let mimes: Vec<String> = formats.iter().map(|(mime, _)| mime.clone()).collect();
         let data = Arc::new(SourceData {
             formats,
             alive: alive.clone(),
+            replaced: replaced.clone(),
         });
         let source = self.manager.source(&self.qh, data.clone());
         for mime in mimes {
@@ -586,9 +641,9 @@ impl LoopState {
         // L'ancienne source, s'il y en a une, recevra aussi `cancelled`.
         take_over(&mut self.ours, Some(Current { data, stands_for }));
         match self.conn.flush() {
-            Ok(()) => Ok(Owned { alive }),
+            Ok(()) => Ok(Owned { alive, replaced }),
             Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                Ok(Owned { alive })
+                Ok(Owned { alive, replaced })
             }
             Err(e) => Err(format!("envoi au compositeur : {e}")),
         }
@@ -609,6 +664,7 @@ impl LoopState {
 /// (la dictée d'avant) ne peut plus écraser le texte qui vient d'être écrit.
 fn take_over(slot: &mut Option<Current>, next: Option<Current>) {
     if let Some(old) = std::mem::replace(slot, next) {
+        old.data.replaced.store(true, Ordering::SeqCst);
         old.data.alive.store(false, Ordering::SeqCst);
     }
 }
@@ -617,6 +673,8 @@ fn take_over(slot: &mut Option<Current>, next: Option<Current>) {
 struct SourceData {
     formats: Vec<(String, Arc<[u8]>)>,
     alive: Arc<AtomicBool>,
+    /// Celui de `Owned::replaced_by_us`.
+    replaced: Arc<AtomicBool>,
 }
 
 /// Les types MIME d'une offre, annoncés par ses événements `offer`.
@@ -1034,16 +1092,18 @@ mod tests {
 
     fn ours(text: &str) -> (Current, Owned) {
         let alive = Arc::new(AtomicBool::new(true));
+        let replaced = Arc::new(AtomicBool::new(false));
         let data = Arc::new(SourceData {
             formats: vec![(s("text/plain"), Arc::from(text.as_bytes()))],
             alive: alive.clone(),
+            replaced: replaced.clone(),
         });
         (
             Current {
                 data,
                 stands_for: None,
             },
-            Owned { alive },
+            Owned { alive, replaced },
         )
     }
 
@@ -1058,7 +1118,11 @@ mod tests {
         // Sans attendre le `cancelled` du compositeur : la remise en attente
         // de la dictée 1 ne peut plus écraser la dictée 2.
         assert!(!first_owned.still_ours());
+        // Remplacée par nous : un gardien de presse-papiers ne la fera pas
+        // passer pour la nôtre (Ruling 10).
+        assert!(first_owned.replaced_by_us());
         assert!(second_owned.still_ours());
+        assert!(!second_owned.replaced_by_us());
         take_over(&mut slot, None);
         assert!(!second_owned.still_ours());
         assert!(slot.is_none());
@@ -1121,11 +1185,22 @@ mod tests {
             read.iter().any(|(_, r)| *r == Err(ReadError::TooBig)),
             "{read:?}"
         );
-        assert_eq!(
-            what_to_restore(&[s("a"), s("b")], read),
-            Restore::Leave,
-            "jamais de contenu tronqué"
-        );
+        let too_big: Vec<String> = read
+            .iter()
+            .filter(|(_, r)| *r == Err(ReadError::TooBig))
+            .map(|(m, _)| m.clone())
+            .collect();
+        // Ruling 9 : les formats lus en entier reviennent, jamais un format tronqué.
+        match what_to_restore(&[s("a"), s("b")], read) {
+            Restore::Formats(saved) => {
+                for (mime, bytes) in &saved.formats {
+                    assert!(!too_big.contains(mime), "{mime} tronqué");
+                    assert_eq!(bytes.len(), 6, "{mime} entier");
+                }
+            }
+            Restore::Leave => {}
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -391,7 +391,12 @@ impl DictationController {
         cx.spawn(async move |this, cx| {
             let outcome = pasted.await;
             let _ = this.update(cx, |this, cx| {
-                if this.dictation == n {
+                // Le numéro écarte la réponse d'une dictée annulée. Mais une
+                // marche en `Delivering` n'attend que cette réponse-ci (une
+                // remise à la fois, ni appui ni Échap ne la quittent) : elle
+                // la reçoit même si le numéro a changé, pour ne jamais rester
+                // en remise.
+                if this.dictation == n || *this.flow.phase() == Phase::Delivering {
                     this.input(Input::Delivered(outcome), cx);
                 }
             });

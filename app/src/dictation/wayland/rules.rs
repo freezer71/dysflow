@@ -24,7 +24,7 @@ pub const SECRET_HINT: (&str, &[u8]) = ("x-kde-passwordManagerHint", b"secret");
 /// La taille maximale de ce qu'on garde de l'ancien contenu, tous formats confondus.
 pub const SAVE_LIMIT: usize = 64 * 1024 * 1024;
 /// Le temps maximal de la lecture de l'ancien contenu.
-pub const SAVE_DEADLINE: Duration = Duration::from_millis(300);
+pub const SAVE_DEADLINE: Duration = Duration::from_millis(800);
 
 /// Vrai si `WAYLAND_DISPLAY` (donné ici, lu ailleurs) nomme un compositeur :
 /// sans lui, rien ne tente de s'y connecter.
@@ -58,7 +58,10 @@ pub enum Restore {
 }
 
 /// Décide de la remise. `offered` : les types MIME offerts par le propriétaire
-/// du presse-papiers, dans son ordre ; `read` : le résultat de la lecture de chacun.
+/// du presse-papiers, dans son ordre ; `read` : le résultat de la lecture de
+/// chacun. Les formats lus en entier reviennent, dans l'ordre offert ; un
+/// format trop lent, trop gros, illisible ou absent tombe seul (jamais un
+/// format tronqué, Ruling 9). Aucun format lu en entier : `Leave`.
 pub fn what_to_restore(
     offered: &[String],
     read: Vec<(String, Result<Vec<u8>, ReadError>)>,
@@ -66,15 +69,20 @@ pub fn what_to_restore(
     if offered.is_empty() {
         return Restore::Nothing;
     }
+    let mut read = read;
     let mut formats = Vec::with_capacity(offered.len());
     for mime in offered {
-        match read.iter().find(|(m, _)| m == mime) {
-            Some((_, Ok(bytes))) => formats.push((mime.clone(), bytes.clone())),
-            // Illisible, trop gros, trop lent ou absent : rien plutôt que du tronqué.
-            _ => return Restore::Leave,
+        if let Some(i) = read.iter().position(|(m, r)| m == mime && r.is_ok()) {
+            if let (m, Ok(bytes)) = read.swap_remove(i) {
+                formats.push((m, bytes));
+            }
         }
     }
-    Restore::Formats(Saved { formats })
+    if formats.is_empty() {
+        Restore::Leave
+    } else {
+        Restore::Formats(Saved { formats })
+    }
 }
 
 /// Le keymap XKB v1 du clavier virtuel : trois touches (evdev 29, 42 et 47,
@@ -109,7 +117,7 @@ pub enum Chord {
 }
 
 /// Les terminaux, qui collent par Ctrl+Maj+V (Ctrl+V leur envoie `^V`).
-const TERMINALS: [&str; 16] = [
+const TERMINALS: [&str; 21] = [
     "kitty",
     "foot",
     "footclient",
@@ -126,6 +134,11 @@ const TERMINALS: [&str; 16] = [
     "Xfce4-terminal",
     "tilix",
     "com.raggesilver.BlackBox",
+    "org.gnome.Ptyxis",
+    "terminator",
+    "Terminator",
+    "rio",
+    "com.system76.CosmicTerm",
 ];
 
 /// Le raccourci de collage de l'app dont la classe est donnée (sans casse).
@@ -165,11 +178,61 @@ pub fn steps(chord: Chord) -> Vec<KeyStep> {
     vec![mods(held), key(true), key(false), mods(0)]
 }
 
+/// La fenêtre qui recevra le collage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// Inconnue (hors de Hyprland, réponse illisible) : Ctrl+V.
+    Unknown,
+    /// Une fenêtre, et sa classe si elle en a une.
+    App(Option<String>),
+    /// Hyprland ne montre aucune fenêtre (espace de travail vide).
+    NoWindow,
+}
+
+/// La fenêtre active, dans la réponse de `j/activewindow` de Hyprland :
+/// un objet sans classe ni adresse dit qu'aucune fenêtre n'a le focus.
+pub fn active_window(json: &str) -> Target {
+    let Ok(serde_json::Value::Object(window)) = serde_json::from_str(json) else {
+        return Target::Unknown;
+    };
+    let field = |name: &str| {
+        window
+            .get(name)
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    match (field("class"), field("address")) {
+        (None, None) => Target::NoWindow,
+        (class, _) => Target::App(class),
+    }
+}
+
+/// Faut-il remettre l'ancien contenu à l'échéance ? Oui si notre texte est
+/// toujours la sélection ; ou si un gardien de presse-papiers
+/// (wl-clip-persist…) l'a repris aussitôt : la sélection n'est plus à nous,
+/// mais son offre porte exactement les types de notre texte transitoire,
+/// indice secret compris (Ruling 10). Jamais si notre texte suivant l'a
+/// remplacé (`replaced_by_us`).
+pub fn should_restore(still_ours: bool, replaced_by_us: bool, offered: &[String]) -> bool {
+    if still_ours {
+        return true;
+    }
+    if replaced_by_us {
+        return false;
+    }
+    let ours: Vec<&str> = TEXT_MIMES.iter().copied().chain([SECRET_HINT.0]).collect();
+    offered.len() == ours.len()
+        && ours.iter().all(|m| offered.iter().any(|o| o == m))
+        && offered.iter().all(|o| ours.contains(&o.as_str()))
+}
+
 /// La classe de la fenêtre active, dans la réponse de `j/activewindow` de Hyprland.
 pub fn active_class(json: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    let class = value.get("class")?.as_str()?;
-    (!class.is_empty()).then(|| class.to_string())
+    match active_window(json) {
+        Target::App(class) => class,
+        Target::Unknown | Target::NoWindow => None,
+    }
 }
 
 #[cfg(test)]
@@ -184,6 +247,15 @@ mod tests {
     fn a_terminal_gets_ctrl_shift_v() {
         assert_eq!(chord_for(Some("kitty")), Chord::CtrlShiftV);
         assert_eq!(chord_for(Some("ALACRITTY")), Chord::CtrlShiftV);
+        for c in [
+            "org.gnome.Ptyxis",
+            "terminator",
+            "Terminator",
+            "rio",
+            "com.system76.CosmicTerm",
+        ] {
+            assert_eq!(chord_for(Some(c)), Chord::CtrlShiftV, "{c}");
+        }
         for c in TERMINALS {
             assert_eq!(chord_for(Some(c)), Chord::CtrlShiftV, "{c}");
         }
@@ -263,22 +335,108 @@ mod tests {
     }
 
     #[test]
-    fn one_format_too_slow_or_too_big_leaves_the_clipboard_alone() {
-        let offered = [s("text/plain"), s("image/png")];
+    fn only_the_formats_read_in_full_are_restored() {
+        // Ruling 9 : un format trop lent, trop gros ou illisible tombe seul ;
+        // les autres reviennent, entiers (jamais un format tronqué).
+        let offered = [s("text/plain"), s("image/png"), s("text/html")];
         for e in [ReadError::TooSlow, ReadError::TooBig, ReadError::Failed] {
             let read = vec![
                 (s("text/plain"), Ok(b"abc".to_vec())),
                 (s("image/png"), Err(e)),
+                (s("text/html"), Ok(b"<b>abc</b>".to_vec())),
             ];
-            assert_eq!(what_to_restore(&offered, read), Restore::Leave, "{e:?}");
+            assert_eq!(
+                what_to_restore(&offered, read),
+                Restore::Formats(Saved {
+                    formats: vec![
+                        (s("text/plain"), b"abc".to_vec()),
+                        (s("text/html"), b"<b>abc</b>".to_vec())
+                    ]
+                }),
+                "{e:?}"
+            );
         }
     }
 
     #[test]
-    fn an_offered_format_missing_from_the_read_leaves_the_clipboard_alone() {
+    fn an_offered_format_missing_from_the_read_is_dropped() {
         let offered = [s("text/plain"), s("image/png")];
         let read = vec![(s("text/plain"), Ok(b"abc".to_vec()))];
+        assert_eq!(
+            what_to_restore(&offered, read),
+            Restore::Formats(Saved {
+                formats: vec![(s("text/plain"), b"abc".to_vec())]
+            })
+        );
+    }
+
+    #[test]
+    fn nothing_read_in_full_leaves_the_clipboard_alone() {
+        let offered = [s("text/plain"), s("image/png")];
+        let read = vec![
+            (s("text/plain"), Err(ReadError::TooSlow)),
+            (s("image/png"), Err(ReadError::TooBig)),
+        ];
         assert_eq!(what_to_restore(&offered, read), Restore::Leave);
+        assert_eq!(what_to_restore(&offered, vec![]), Restore::Leave);
+    }
+
+    #[test]
+    fn the_save_deadline_is_800_ms() {
+        assert_eq!(SAVE_DEADLINE, Duration::from_millis(800));
+    }
+
+    fn transient() -> Vec<String> {
+        TEXT_MIMES
+            .iter()
+            .map(|m| m.to_string())
+            .chain([SECRET_HINT.0.to_string()])
+            .collect()
+    }
+
+    #[test]
+    fn a_clipboard_keeper_holding_our_text_does_not_stop_the_restore() {
+        // Ruling 10 : wl-clip-persist reprend chaque sélection aussitôt,
+        // avec nos types exacts (et l'indice secret), dans n'importe quel ordre.
+        let mut kept = transient();
+        kept.reverse();
+        assert!(should_restore(true, false, &[]));
+        assert!(should_restore(false, false, &kept));
+        assert!(should_restore(false, false, &transient()));
+    }
+
+    #[test]
+    fn a_real_copy_or_our_next_text_stops_the_restore() {
+        // Une copie de l'utilisateur : d'autres types.
+        assert!(!should_restore(false, false, &[s("text/plain")]));
+        let mut without_hint = transient();
+        without_hint.pop();
+        assert!(!should_restore(false, false, &without_hint));
+        let mut more = transient();
+        more.push(s("image/png"));
+        assert!(!should_restore(false, false, &more));
+        assert!(!should_restore(false, false, &[]));
+        // Notre texte suivant l'a remplacé : même forme, mais pas de remise.
+        assert!(!should_restore(false, true, &transient()));
+    }
+
+    #[test]
+    fn the_hyprland_active_window_tells_an_empty_workspace() {
+        assert_eq!(
+            active_window(r#"{"class":"kitty","address":"0x5f"}"#),
+            Target::App(Some("kitty".into()))
+        );
+        assert_eq!(
+            active_window(r#"{"class":"","address":"0x5f"}"#),
+            Target::App(None)
+        );
+        assert_eq!(active_window("{}"), Target::NoWindow);
+        assert_eq!(
+            active_window(r#"{"class":"","address":""}"#),
+            Target::NoWindow
+        );
+        assert_eq!(active_window("pas du json"), Target::Unknown);
+        assert_eq!(active_window("[]"), Target::Unknown);
     }
 
     #[test]
