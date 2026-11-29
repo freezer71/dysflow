@@ -161,10 +161,6 @@ pub fn recognizer_for(
             };
             Ok(std::sync::Arc::new(WhisperSherpa::new(files, threads)))
         }
-        #[cfg(feature = "stt-sherpa")]
-        crate::models::Runtime::CanarySherpa => Ok(std::sync::Arc::new(
-            sherpa::canary::CanarySherpa::new(threads),
-        )),
         // Au catalogue (tâche 1), moteur pas encore écrit : une erreur
         // franche, jamais un autre moteur à sa place.
         crate::models::Runtime::PiperSherpa => {
@@ -211,9 +207,7 @@ pub fn streaming_recognizer_for(
 pub fn detector_for(package: &ModelPackage) -> Result<Box<dyn detector::SpeechDetector>> {
     match package.runtime {
         #[cfg(feature = "stt-sherpa")]
-        crate::models::Runtime::ParakeetSherpa
-        | crate::models::Runtime::WhisperSherpa
-        | crate::models::Runtime::CanarySherpa => {
+        crate::models::Runtime::ParakeetSherpa | crate::models::Runtime::WhisperSherpa => {
             let silero = crate::tts::kokoro::phonemes::exe_dir().map(|dir| dir.join(SILERO_FILE));
             Ok(match sherpa_detector(silero.as_deref(), PACKAGED)? {
                 Detector::Silero(model) => Box::new(sherpa::vad::SileroDetector::new(&model)?),
@@ -256,7 +250,6 @@ mod tests {
             ("parakeet_tdt_v3_int8", "Parakeet"),
             ("whisper_small_int8", "Whisper small"),
             ("whisper_large_v3_turbo_int8", "Whisper large-v3-turbo"),
-            ("canary_180m_flash_int8", "Canary 180M Flash"),
         ] {
             let engine = engine_for(package(id), 4);
             if cfg!(feature = "stt-sherpa") {

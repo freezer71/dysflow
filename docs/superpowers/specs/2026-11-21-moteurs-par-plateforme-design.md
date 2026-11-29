@@ -273,6 +273,15 @@ Après le lot 7, `macos/Vendor/KokoroMLX` est vide et supprimé.
 - **Mémoire de Kokoro sur les phrases longues** : pic MLX ~1,44 Go sur
   162 jetons, en Rust comme en Swift (la spec Kokoro annonce 0,68 Go, mesuré
   sur des phrases plus courtes). Touche l'app actuelle.
+- **Canary 180M flash int8 par sherpa-onnx : retiré du lot « modèles du
+  processeur »** (plan `2026-11-29-modeles-processeur.md`, Task 3). Sur 5 s de
+  bruit blanc très faible (0,001), en français, il invente une phrase (« je
+  pense que c'est vrai, » ×13). Cause : sherpa-onnx 2.0.2 force un premier jeton
+  autre que la fin du texte quand l'audio contient du signal
+  (`SelectCanaryFirstToken`, issue #3919). Une phrase inventée est la pire faute
+  pour un public dys, et Parakeet v3 couvre déjà les quatre langues. Il revient
+  quand une sherpa-onnx laisse Canary finir sur son premier jeton, ou expose ce
+  choix (code dans `c295d9b`).
 
 ## Laissé au constructeur
 

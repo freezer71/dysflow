@@ -1,10 +1,10 @@
-# Plus de modèles sur le processeur (Whisper, Canary, voix Piper) — plan d'implémentation
+# Plus de modèles sur le processeur (Whisper, voix Piper) — plan d'implémentation
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal :** sous Linux et Windows (app GPUI et terminal), proposer plus que Parakeet v3 int8 pour la dictée et Kokoro int8 pour la voix : Whisper small int8, Whisper large-v3-turbo int8 et Canary 180M flash int8 pour la dictée ; trois voix Piper (fr siwis, fr gilles, en_GB alba) pour la lecture. Le calcul passe par sherpa-onnx, sur le processeur.
+**Goal :** sous Linux et Windows (app GPUI et terminal), proposer plus que Parakeet v3 int8 pour la dictée et Kokoro int8 pour la voix : Whisper small int8 et Whisper large-v3-turbo int8 pour la dictée (Canary 180M flash int8 retiré, Task 3) ; trois voix Piper (fr siwis, fr gilles, en_GB alba) pour la lecture. Le calcul passe par sherpa-onnx, sur le processeur.
 
-**Architecture :** de nouvelles entrées du catalogue (`src/models.rs`), de la forme de `parakeet_tdt_v3_int8`, et trois moteurs : `Runtime::WhisperSherpa`, `Runtime::CanarySherpa` (des `Recognizer` dans `src/stt/sherpa/`, calqués sur `parakeet.rs`) et `Runtime::PiperSherpa` (un `TtsEngine` dans `src/tts/piper/`). Piper reçoit ses phonèmes de `dysflow-espeak`, le programme espeak-ng séparé que Kokoro lance déjà ; sherpa-onnx n'a plus espeak-ng depuis la 2.0.
+**Architecture :** de nouvelles entrées du catalogue (`src/models.rs`), de la forme de `parakeet_tdt_v3_int8`, et deux moteurs : `Runtime::WhisperSherpa` (un `Recognizer` dans `src/stt/sherpa/`, calqué sur `parakeet.rs`) et `Runtime::PiperSherpa` (un `TtsEngine` dans `src/tts/piper/`). Piper reçoit ses phonèmes de `dysflow-espeak`, le programme espeak-ng séparé que Kokoro lance déjà ; sherpa-onnx n'a plus espeak-ng depuis la 2.0.
 
 **Tech Stack :** Rust, `sherpa-onnx =2.0.2` (déjà lié, feature `stt-sherpa`), ONNX Runtime 1.31, `dysflow-espeak` (GPL-3.0, processus séparé). Aucune nouvelle crate.
 
@@ -14,15 +14,15 @@
 
 Décisions prises, à ne pas rouvrir :
 
-- Dictée : trois entrées, dépôt et révision épinglés, fichiers avec leur taille en octets (valeurs de la Task 1). Elles se chargent sous la même règle que `ParakeetSherpa` : `!app_mlx && cfg!(feature = "stt-sherpa")`. Accélérateur `Accelerator::OrtCpu`.
-- La langue de la dictée est passée au modèle : Whisper `language`, Canary `src_lang` = `tgt_lang`. Elle arrive par `Recognizer::transcribe(samples, language, cancel)`. Le terminal y met `"fr"` ou `"en"` (`launch::transcribe_file`) ; **l'app GPUI y met `"auto"`** (`app/src/dictation/engine.rs`) ; `warm_up` y met `""`.
+- Dictée : deux entrées (les deux Whisper), dépôt et révision épinglés, fichiers avec leur taille en octets (valeurs de la Task 1). Elles se chargent sous la même règle que `ParakeetSherpa` : `!app_mlx && cfg!(feature = "stt-sherpa")`. Accélérateur `Accelerator::OrtCpu`.
+- La langue de la dictée est passée au modèle : Whisper `language`. Elle arrive par `Recognizer::transcribe(samples, language, cancel)`. Le terminal y met `"fr"` ou `"en"` (`launch::transcribe_file`) ; **l'app GPUI y met `"auto"`** (`app/src/dictation/engine.rs`) ; `warm_up` y met `""`.
 - Whisper n'accepte que moins de 30 s : sherpa-onnx garde les 2 950 premières trames (29,5 s) et jette le reste. La découpe borne un énoncé à `MAX_SEGMENT` = 192 000 échantillons (12 s), marges comprises au plus `MAX_SEGMENT + 2 * MARGIN + FRAME`. Un essai fige cette borne.
 - Whisper et le silence : le détecteur (Silero) ne laisse passer que la parole. On ne promet rien de plus : un essai ignoré mesure (silence seul → texte vide).
 - Voix : Piper VITS par le TTS hors ligne de sherpa-onnx. **Jamais** la crate `piper-phonemize` (GPL-3.0-or-later). Les phonèmes viennent de `dysflow-espeak` (`EspeakProcess`, `src/tts/kokoro/phonemes.rs`) et passent par `GenerationConfig::phoneme_codepoints: Option<Vec<Vec<i32>>>`. **Vérifié dans le source de la crate 2.0.2** (`~/.cargo/registry/src/index.crates.io-*/sherpa-onnx-2.0.2/src/tts.rs:438`) : le champ existe, une liste par phrase. Il prend des **points de code Unicode**, pas des identifiants : sherpa-onnx les traduit lui-même avec le `tokens.txt` de la voix. Notre travail est donc de garder les points de code que `tokens.txt` connaît.
 - Voix retenues (licence du jeu de données compatible avec un usage commercial) : fr_FR siwis medium (CC-BY 4.0, la voix Piper française conseillée), fr_FR gilles low (CC0), en_GB alba medium (CC BY 4.0). Écartées : tom (AGPLv3), ryan (CC BY-NC-SA 4.0, non commercial), upmc (CC-BY-SA 4.0), lessac (licence propre de Blizzard 2013), amy et jenny_dioco (licence non précisée). Une entrée par voix (`Kind::Speech`, `Runtime::PiperSherpa`), chacune avec sa `VoiceOption`.
 - Surlignage mot par mot : sherpa-onnx ne rend aucun minutage. Piper garde `synthesize_timed` par défaut (durée répartie selon les lettres), et sa description le dit : « Suivi des mots approché ».
 - Licences : la ligne `licenses` de chaque entrée, et `NOTICE` (les poids sont téléchargés à la demande, jamais livrés : le paquet n'a rien à joindre de plus).
-- L'app Mac ne change pas (ses modèles MLX restent). Les nouvelles entrées apparaissent là où `ParakeetSherpa` apparaît. Recommandés : Parakeet v3 int8 et Kokoro int8 seulement (`recommended: false` pour les six nouvelles).
+- L'app Mac ne change pas (ses modèles MLX restent). Les nouvelles entrées apparaissent là où `ParakeetSherpa` apparaît. Recommandés : Parakeet v3 int8 et Kokoro int8 seulement (`recommended: false` pour les cinq nouvelles).
 - Essais sans son, sans micro, sans fenêtre, sans vrai téléchargement. Les essais sur vrai modèle sont `#[ignore]`, lancés à la main sur `linux.me` avec `DYSFLOW_MODELS`. L'audio des essais ne vient jamais des voix du système macOS : on prend `parakeet_tdt_v3_int8/test_wavs/fr.wav` (publié par sherpa-onnx, déjà épinglé dans `scripts/modeles-epingles.txt`) et le texte `FRENCH_SAMPLE` de `parakeet.rs`.
 - Les nouveaux essais ignorés ne vont pas dans `scripts/ort-gate.sh` ni dans `modeles-epingles.txt` (1,04 Go pour le turbo dans le cache de la CI).
 - Projet : `CARGO_BUILD_JOBS=4 ORT_DISABLE_TELEMETRY=1` ; rustfmt fichier par fichier, `--config skip_children=true`, sur les lignes écrites seulement ; `cargo clippy --all-targets -- -D warnings` sur le Mac ; sur `linux.me`, les essais avec et sans features (`. scripts/sherpa-onnx.sh && sherpa_fetch`, puis `cargo test … --features stt-sherpa --config "$SHERPA_CONFIG_SEARCH" --config "$SHERPA_CONFIG_LIB"`) ; paquet : `GLIBC_MAX=2.44 DYSFLOW_DESKTOP=1 OUT=dist-t5 ./scripts/package.sh` (ne jamais toucher `dist/`, `dist-t9/`, `dist-t4/`). Chaînes par `tr!` (fr/en). Commentaires et commits en français, chaque message de commit finit par `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
@@ -52,7 +52,6 @@ Les entrées. Fichier principal = premier fichier listé, les autres en compagno
 |---|---|---|---|---|---|
 | whisper_small_int8 | whisper_small_4bit | csukuangfj/sherpa-onnx-whisper-small @ 8f3c18b358db4d1f2fc1eae49d75cd20989e4309 | small-encoder.int8.onnx 112 442 483, small-decoder.int8.onnx 262 226 114, small-tokens.txt 816 730 | 375 485 327 | fr, en ; « 99 langues » |
 | whisper_large_v3_turbo_int8 | whisper_large_v3_turbo_4bit | csukuangfj/sherpa-onnx-whisper-turbo @ 2ca6ff69fc878651b770880507669577ac41c2ff | turbo-encoder.int8.onnx 674 716 297, turbo-decoder.int8.onnx 361 080 764, turbo-tokens.txt 816 730 | 1 036 613 791 | fr, en ; « 99 langues » |
-| canary_180m_flash_int8 | canary_180m_flash_int8 | csukuangfj/sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8 @ 9077164e0d3dd1d5353743e89ceaa1d3a770838c | encoder.int8.onnx 132 678 643, decoder.int8.onnx 74 437 848, tokens.txt 53 555 | 207 170 046 | fr, en ; « Anglais, espagnol, allemand, français » |
 | piper_fr_siwis_medium | = id | csukuangfj/vits-piper-fr_FR-siwis-medium @ 6b956227093bc8f9c05e5549508c4a510e97ef26 | fr_FR-siwis-medium.onnx 63 201 421, tokens.txt 921 | 63 202 342 | fr |
 | piper_fr_gilles_low | = id | csukuangfj/vits-piper-fr_FR-gilles-low @ 860981089a59d31d521c89c6625e588e4a54a72c | fr_FR-gilles-low.onnx 63 104 653, tokens.txt 763 | 63 105 416 | fr |
 | piper_en_gb_alba_medium | = id | csukuangfj/vits-piper-en_GB-alba-medium @ 7e469a54c7a4f5bd191cae788e197266e2c9c5ac | en_GB-alba-medium.onnx 63 201 430, tokens.txt 921 | 63 202 351 | en |
@@ -146,7 +145,12 @@ Ignorés (`#[ignore = "demande le modèle (DYSFLOW_MODELS) …"]`), pour `whispe
 - [ ] **Step 4 : lancer** — Mac sans feature et clippy → PASS ; `linux.me` avec `stt-sherpa` : `stt::` → PASS ; puis `DYSFLOW_MODELS=… target/…/dysflow_lib_tests stt::sherpa::whisper --ignored` → noter WER, durée et le résultat sur le silence pour la Task 8.
 - [ ] **Step 5 : commit** — `feat(dictee): Whisper small et turbo par sherpa-onnx, la langue passée au modèle`
 
-### Task 3 : Canary 180M flash par sherpa-onnx
+### Task 3 : Canary 180M flash par sherpa-onnx — **retirée**
+
+**Retirée (Ruling 9).** Écrite puis retirée (le code se retrouve dans `c295d9b`). Mesuré sur linux.me : sur fr.wav, WER 0 et 0,09 s de calcul par seconde d'audio ; mais sur 5 s de bruit blanc très faible (0,001), en `"fr"` comme en `"auto"`, Canary rend une phrase inventée, « À la fois, je pense que c'est vrai, » puis « je pense que c'est vrai, » répété 13 fois (≈ 1,4 s de calcul). Cause : sherpa-onnx 2.0.2 refuse qu'un audio « qui contient du signal » finisse sur son premier jeton (`<|endoftext|>`) et prend à sa place le meilleur jeton suivant (`SelectCanaryFirstToken`, issue #3919). Ce sont des mots : aucun filtre de crochets ou de ponctuation ne les retire. Pas livré : pour un public dys, une phrase inventée dans le texte est la pire faute, et Parakeet v3 (recommandé) couvre déjà en/es/de/fr en détectant la langue ; Canary n'ajoutait que de la vitesse. Condition de retour : une sherpa-onnx qui laisse Canary finir sur son premier jeton, ou qui expose ce choix, et l'essai du silence vert.
+
+Le texte d'origine suit, pour mémoire.
+
 
 **Files :**
 - Create : `src/stt/sherpa/canary.rs`
@@ -272,7 +276,7 @@ Sans elle, les nouvelles dictées s'affichent dans les réglages de l'app mais n
 **Files :**
 - Modify : `NOTICE` (la liste « Les autres, chacun depuis son dépôt, à la révision épinglée », et un paragraphe pour les voix Piper)
 
-- [ ] **Step 1 : écrire `NOTICE`.** Dictée : Whisper small (OpenAI, Apache-2.0, exporté par sherpa-onnx : dépôt et révision), Whisper large-v3-turbo (OpenAI, MIT), Canary 180M flash (NVIDIA Corporation, CC-BY-4.0 : attribution obligatoire). Voix : siwis (SIWIS French Speech Synthesis Database, Idiap, CC-BY 4.0), gilles (CC0), alba (CC BY 4.0), chacune avec dépôt et révision ; dire honnêtement que ces licences sont celles des jeux de données, la licence des poids Piper n'étant pas déclarée par les dépôts ; phonèmes par `dysflow-espeak` (GPL-3.0, programme séparé), jamais `piper-phonemize`. Rien n'est livré avec Dysflow.
+- [ ] **Step 1 : écrire `NOTICE`.** Dictée : Whisper small (OpenAI, Apache-2.0, exporté par sherpa-onnx : dépôt et révision), Whisper large-v3-turbo (OpenAI, MIT). Voix : siwis (SIWIS French Speech Synthesis Database, Idiap, CC-BY 4.0), gilles (CC0), alba (CC BY 4.0), chacune avec dépôt et révision ; dire honnêtement que ces licences sont celles des jeux de données, la licence des poids Piper n'étant pas déclarée par les dépôts ; phonèmes par `dysflow-espeak` (GPL-3.0, programme séparé), jamais `piper-phonemize`. Rien n'est livré avec Dysflow.
 - [ ] **Step 2 : vérifier le paquet** — `scripts/package.sh` copie déjà `NOTICE` (l. 173), la bibliothèque de sherpa-onnx et `dysflow-espeak` avec ses données : aucun changement attendu. Sur `linux.me` : `GLIBC_MAX=2.44 DYSFLOW_DESKTOP=1 OUT=dist-t5 ./scripts/package.sh` → réussit ; `grep -c "sherpa-onnx-whisper-small\|vits-piper" dist-t5/NOTICE` ≥ 4 ; `python3 scripts/third-party-rust.py` ne trouve aucune crate GPL (pas de `piper-phonemize` dans `cargo tree`).
 - [ ] **Step 3 : commit** — `docs(licences): Whisper, Canary et les voix Piper dans NOTICE`
 

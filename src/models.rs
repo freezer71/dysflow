@@ -49,9 +49,6 @@ pub enum Runtime {
     /// Dictée sur le processeur : Whisper (int8) par sherpa-onnx (feature
     /// `stt-sherpa`). Jamais dans l'app Mac, qui n'embarque pas ONNX Runtime.
     WhisperSherpa,
-    /// Dictée sur le processeur : Canary 180M Flash (int8) par sherpa-onnx
-    /// (feature `stt-sherpa`).
-    CanarySherpa,
     /// Voix sur le processeur : Piper (VITS) par le TTS hors ligne de
     /// sherpa-onnx (feature `stt-sherpa`). Les phonèmes viennent de
     /// `dysflow-espeak`, jamais de `piper-phonemize` (GPL).
@@ -228,8 +225,6 @@ const WHISPER_SMALL_INT8_REPO: &str = "csukuangfj/sherpa-onnx-whisper-small";
 const WHISPER_SMALL_INT8_REVISION: &str = "8f3c18b358db4d1f2fc1eae49d75cd20989e4309";
 const WHISPER_TURBO_INT8_REPO: &str = "csukuangfj/sherpa-onnx-whisper-turbo";
 const WHISPER_TURBO_INT8_REVISION: &str = "2ca6ff69fc878651b770880507669577ac41c2ff";
-const CANARY_180M_REPO: &str = "csukuangfj/sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8";
-const CANARY_180M_REVISION: &str = "9077164e0d3dd1d5353743e89ceaa1d3a770838c";
 const PIPER_SIWIS_REPO: &str = "csukuangfj/vits-piper-fr_FR-siwis-medium";
 const PIPER_SIWIS_REVISION: &str = "6b956227093bc8f9c05e5549508c4a510e97ef26";
 const PIPER_GILLES_REPO: &str = "csukuangfj/vits-piper-fr_FR-gilles-low";
@@ -686,29 +681,6 @@ pub const CATALOG: &[ModelPackage] = &[
         licenses: Tr::new("CC-BY-4.0", "CC-BY-4.0"),
     },
     ModelPackage {
-        id: "canary_180m_flash_int8",
-        family: "canary_180m_flash_int8",
-        display_name: Tr::new("Canary 180M Flash · int8", "Canary 180M Flash · int8"),
-        description: Tr::new("Recognition of English, Spanish, German and French, on the CPU.", "Reconnaît l'anglais, l'espagnol, l'allemand et le français, sur le processeur."),
-        precision: Tr::new("int8", "int8"),
-        languages: &["fr", "en"],
-        repo: CANARY_180M_REPO,
-        revision: CANARY_180M_REVISION,
-        file: "encoder.int8.onnx",
-        languages_label: Tr::new("English, Spanish, German, French", "Anglais, espagnol, allemand, français"),
-        bytes: 132678643,
-        recommended: false,
-        pace: Tr::new("Not measured yet.", "Pas encore mesuré."),
-        companions: &[
-            hf(CANARY_180M_REPO, CANARY_180M_REVISION, "decoder.int8.onnx", 74437848),
-            hf(CANARY_180M_REPO, CANARY_180M_REVISION, "tokens.txt", 53555),
-        ],
-        runtime: Runtime::CanarySherpa,
-        kind: Kind::Dictation,
-        voices_label: Tr::new("", ""),
-        licenses: Tr::new("CC-BY-4.0 weights (NVIDIA) · sherpa-onnx Apache-2.0 · ONNX Runtime MIT", "Poids CC-BY-4.0 (NVIDIA) · sherpa-onnx Apache-2.0 · ONNX Runtime MIT"),
-    },
-    ModelPackage {
         id: "voxtral_realtime_4bit",
         family: "voxtral_realtime_4bit",
         display_name: Tr::new("Voxtral Realtime", "Voxtral Realtime"),
@@ -898,7 +870,6 @@ impl Runtime {
             Runtime::KokoroOnnx
             | Runtime::ParakeetSherpa
             | Runtime::WhisperSherpa
-            | Runtime::CanarySherpa
             | Runtime::PiperSherpa => Accelerator::OrtCpu,
             Runtime::KokoroMlx
             | Runtime::ParakeetMlx
@@ -924,7 +895,7 @@ impl Runtime {
             Runtime::KokoroOnnx => cfg!(feature = "kokoro-onnx"),
             // L'app Swift n'embarque pas ONNX Runtime ; l'app GPUI le fait avec
             // la feature `dictation` (`app_mlx` est alors faux).
-            Runtime::ParakeetSherpa | Runtime::WhisperSherpa | Runtime::CanarySherpa | Runtime::PiperSherpa => {
+            Runtime::ParakeetSherpa | Runtime::WhisperSherpa | Runtime::PiperSherpa => {
                 !app_mlx && cfg!(feature = "stt-sherpa")
             }
             // Pas encore portés : seule l'app les calcule (Swift).
@@ -1963,7 +1934,6 @@ mod tests {
                 "parakeet_tdt_v3_int8",
                 "whisper_small_int8",
                 "whisper_large_v3_turbo_int8",
-                "canary_180m_flash_int8",
             ]
         );
     }
@@ -2073,7 +2043,6 @@ mod tests {
             Runtime::KokoroOnnx
                 | Runtime::ParakeetSherpa
                 | Runtime::WhisperSherpa
-                | Runtime::CanarySherpa
                 | Runtime::PiperSherpa
         )
     }
@@ -2082,12 +2051,11 @@ mod tests {
     fn is_sherpa(runtime: Runtime) -> bool {
         matches!(
             runtime,
-            Runtime::ParakeetSherpa | Runtime::WhisperSherpa | Runtime::CanarySherpa | Runtime::PiperSherpa
+            Runtime::ParakeetSherpa | Runtime::WhisperSherpa | Runtime::PiperSherpa
         )
     }
 
-    const CPU_DICTATION: [&str; 4] =
-        ["parakeet_tdt_v3_int8", "whisper_small_int8", "whisper_large_v3_turbo_int8", "canary_180m_flash_int8"];
+    const CPU_DICTATION: [&str; 3] = ["parakeet_tdt_v3_int8", "whisper_small_int8", "whisper_large_v3_turbo_int8"];
 
     /// Le terminal d'un Mac avec `stt-sherpa` : Kokoro des deux côtés, la
     /// dictée par sherpa-onnx tant que Parakeet MLX n'est pas porté.
@@ -2101,7 +2069,7 @@ mod tests {
 
     #[test]
     fn linux_and_windows_see_the_cpu_dictation_models() {
-        for runtime in [Runtime::ParakeetSherpa, Runtime::WhisperSherpa, Runtime::CanarySherpa, Runtime::PiperSherpa] {
+        for runtime in [Runtime::ParakeetSherpa, Runtime::WhisperSherpa, Runtime::PiperSherpa] {
             assert_eq!(runtime.accelerator(), crate::compute::Accelerator::OrtCpu, "{runtime:?}");
             assert_eq!(runtime.loadable(false), cfg!(feature = "stt-sherpa"), "{runtime:?}");
             assert!(!runtime.loadable(true), "{runtime:?} : l'app n'embarque pas ONNX Runtime");
@@ -2118,7 +2086,6 @@ mod tests {
         for (id, main, total) in [
             ("whisper_small_int8", "small-encoder.int8.onnx", 375_485_327),
             ("whisper_large_v3_turbo_int8", "turbo-encoder.int8.onnx", 1_036_613_791),
-            ("canary_180m_flash_int8", "encoder.int8.onnx", 207_170_046),
             ("piper_fr_siwis_medium", "fr_FR-siwis-medium.onnx", 63_202_342),
             ("piper_fr_gilles_low", "fr_FR-gilles-low.onnx", 63_105_416),
             ("piper_en_gb_alba_medium", "en_GB-alba-medium.onnx", 63_202_351),
@@ -2133,7 +2100,6 @@ mod tests {
             assert!(!p.recommended, "{id}");
             assert!(is_sherpa(p.runtime), "{id}");
         }
-        assert_eq!(package("canary_180m_flash_int8").runtime, Runtime::CanarySherpa);
         assert_eq!(package("whisper_small_int8").runtime, Runtime::WhisperSherpa);
         assert_eq!(package("piper_en_gb_alba_medium").runtime, Runtime::PiperSherpa);
     }
@@ -2179,12 +2145,12 @@ mod tests {
         let shown = available_for(&MAC, mac_terminal_with_sherpa);
         assert_eq!(dictation_ids(&shown), CPU_DICTATION);
         // Le port de Parakeet fait (supposé, v2 compris) : son MLX passe
-        // devant, l'int8 ne se montre plus ; Whisper et Canary, eux, n'ont
-        // pas de port : leurs int8 restent.
+        // devant, l'int8 ne se montre plus ; Whisper, lui, n'a pas de
+        // port : ses int8 restent.
         let ported = |r: Runtime| mac_terminal_with_sherpa(r) || r == Runtime::ParakeetMlx;
         assert_eq!(
             dictation_ids(&available_for(&MAC, ported)),
-            vec!["parakeet_tdt_v3", "whisper_small_int8", "whisper_large_v3_turbo_int8", "canary_180m_flash_int8", "parakeet_tdt_v2"]
+            vec!["parakeet_tdt_v3", "whisper_small_int8", "whisper_large_v3_turbo_int8", "parakeet_tdt_v2"]
         );
     }
 
@@ -2568,7 +2534,7 @@ mod tests {
     #[test]
     fn dictation_families_each_have_their_own_folder() {
         let dictation: Vec<&ModelPackage> = CATALOG.iter().filter(|p| p.kind == Kind::Dictation).collect();
-        assert_eq!(dictation.len(), 16);
+        assert_eq!(dictation.len(), 15);
         for p in &dictation {
             // Le dossier d'une famille porte le nom de son premier paquet :
             // un Mac déjà installé garde le sien.
@@ -2578,7 +2544,7 @@ mod tests {
         assert_eq!(
             shared,
             ["parakeet_tdt_v3_int8", "whisper_small_int8", "whisper_large_v3_turbo_int8"],
-            "seuls les int8 partagent le dossier de leur famille MLX ; Canary 180M a le sien"
+            "seuls les int8 partagent le dossier de leur famille MLX"
         );
     }
 
@@ -2613,7 +2579,7 @@ mod tests {
             assert!(p.companions.iter().all(|c| c.repo == p.repo && c.revision == p.revision), "{}", p.id);
             let expected = match p.runtime {
                 Runtime::PhononMlx => "phonon-2.bps.tar.zst",
-                Runtime::ParakeetSherpa | Runtime::CanarySherpa => "encoder.int8.onnx",
+                Runtime::ParakeetSherpa => "encoder.int8.onnx",
                 Runtime::WhisperSherpa if p.id == "whisper_small_int8" => "small-encoder.int8.onnx",
                 Runtime::WhisperSherpa => "turbo-encoder.int8.onnx",
                 _ => "model.safetensors",

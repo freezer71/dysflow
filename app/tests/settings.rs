@@ -986,7 +986,7 @@ fn dictation_elsewhere_lists_parakeet_int8_and_downloads_nothing(cx: &mut TestAp
     let ids: Vec<_> = rows.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(
         ids,
-        ["parakeet_tdt_v3_int8", "whisper_small_int8", "whisper_large_v3_turbo_int8", "canary_180m_flash_int8"],
+        ["parakeet_tdt_v3_int8", "whisper_small_int8", "whisper_large_v3_turbo_int8"],
         "pas de dictée du système"
     );
     let int8 = &rows[0];

@@ -900,7 +900,7 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["parakeet_tdt_v3_int8", "whisper_small_int8", "whisper_large_v3_turbo_int8", "canary_180m_flash_int8"]
+            ["parakeet_tdt_v3_int8", "whisper_small_int8", "whisper_large_v3_turbo_int8"]
         );
         let all = with_system_dictation(System::Other, reader_catalog(), describe);
         let speech: Vec<_> = all
@@ -915,7 +915,7 @@ mod tests {
         let ids: Vec<_> = rows.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["parakeet_tdt_v3_int8", "whisper_small_int8", "whisper_large_v3_turbo_int8", "canary_180m_flash_int8"]
+            ["parakeet_tdt_v3_int8", "whisper_small_int8", "whisper_large_v3_turbo_int8"]
         );
         assert!(rows.iter().all(|m| !m.system));
         // Utilisé seulement avec le moteur, et s'il est installé.
@@ -960,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn whisper_int8_has_the_scores_of_its_weights_and_canary_180m_none() {
+    fn whisper_int8_has_the_scores_of_its_weights() {
         for (int8, mlx) in [
             ("whisper_small_int8", "whisper_small_4bit"),
             ("whisper_large_v3_turbo_int8", "whisper_large_v3_turbo_4bit"),
@@ -968,7 +968,6 @@ mod tests {
             let (int8, mlx) = (Score::of(int8).unwrap(), Score::of(mlx).unwrap());
             assert_eq!((int8.accuracy(), int8.speed()), (mlx.accuracy(), mlx.speed()));
         }
-        assert!(Score::of("canary_180m_flash_int8").is_none());
     }
 
     #[test]
