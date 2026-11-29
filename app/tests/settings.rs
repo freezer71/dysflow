@@ -1019,6 +1019,67 @@ fn dictation_elsewhere_lists_parakeet_int8_and_downloads_nothing(cx: &mut TestAp
     assert!(sw.debug_bounds("settings-shortcut-dictation").is_some());
 }
 
+/// Sous Linux et Windows, avec le moteur : « Utiliser » sur une dictée
+/// installée l'écrit dans la config et la donne au moteur ; elle seule est
+/// alors utilisée. Sans le moteur, la table est figée : rien ne change.
+#[gpui::test]
+fn choosing_an_installed_dictation_model_saves_it_and_tells_the_engine(cx: &mut TestAppContext) {
+    use dysflow::reader::settings::voice_model;
+    use dysflow_app::dictation::engine::{DictationEngine, FakeEngine, ModelState, MODEL_ID};
+    use dysflow_app::settings::Catalog;
+    let _serial = serial();
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let engine = Arc::new(FakeEngine::new(ModelState::Installed));
+    let page = main.read_with(cx, |m, _| m.settings().clone());
+    let given: Arc<dyn DictationEngine> = engine.clone();
+    page.update(cx, |p, _| {
+        p.set_system(System::Other);
+        p.set_dictation_engine(given);
+        // Parakeet et Whisper small installés, sans disque.
+        p.set_catalog_source(|| Catalog {
+            models: dysflow::models::dictation_for(&[dysflow::compute::Accelerator::OrtCpu])
+                .into_iter()
+                .map(|p| {
+                    let mut m = voice_model(p, "", true);
+                    m.installed = p.id != "whisper_large_v3_turbo_int8";
+                    m
+                })
+                .collect(),
+            used: 0,
+            free: None,
+        });
+    });
+    let (page, mut sw) = open_settings(&main, cx);
+    page.update(cx, |p, cx| p.select(Section::Dictee, cx));
+    tall(&mut sw);
+    let used = |page: &Entity<SettingsPage>, sw: &mut VisualTestContext| -> Vec<String> {
+        page.read_with(sw, |p, _| p.table_rows(Table::Dictation))
+            .into_iter()
+            .filter(|m| m.active)
+            .map(|m| m.id)
+            .collect()
+    };
+    let engine_on = cfg!(feature = "dictation");
+    let parakeet_only: &[&str] = if engine_on { &[MODEL_ID] } else { &[] };
+    assert_eq!(used(&page, &mut sw), parakeet_only, "vide : Parakeet");
+
+    click_on(&mut sw, "settings-model-whisper_small_int8");
+    let saved = session.settings().unwrap().dictation_model;
+    if engine_on {
+        assert_eq!(saved, "whisper_small_int8", "écrit dans la config");
+        assert_eq!(engine.model_id(), "whisper_small_int8", "donné au moteur");
+        assert_eq!(used(&page, &mut sw), ["whisper_small_int8"]);
+        // Non installé : le clic télécharge, il ne choisit pas.
+        click_on(&mut sw, "settings-model-whisper_large_v3_turbo_int8");
+        assert_eq!(engine.model_id(), "whisper_small_int8");
+    } else {
+        assert_eq!(saved, "", "figée : rien n'est écrit");
+        assert_eq!(engine.model_id(), MODEL_ID);
+        assert!(used(&page, &mut sw).is_empty());
+    }
+}
+
 /// Sur le Mac, la dictée garde sa ligne « Dictée de macOS », utilisée.
 #[gpui::test]
 fn dictation_on_the_mac_keeps_macos_dictation(cx: &mut TestAppContext) {

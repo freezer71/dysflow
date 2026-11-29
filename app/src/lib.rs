@@ -317,6 +317,14 @@ pub fn run(launch: Launch) {
     // bon, sans changer sous les yeux. Le lecteur reçoit la même lecture.
     let theme = loaded.0.app.theme;
     let keep_voice_minutes = loaded.0.app.keep_voice_minutes;
+    // Le moteur de la dictée (Linux et Windows), sur le modèle de la config :
+    // la dictée le lit, la section Dictée le change (« Utiliser »).
+    let dictation_engine: Arc<dyn dictation::engine::DictationEngine> = {
+        use dictation::engine::DictationEngine as _;
+        let engine = dictation::engine::CoreEngine::new(keep_voice_minutes);
+        engine.set_model(dictation::engine::chosen_dictation(&loaded.0.app).id);
+        Arc::new(engine)
+    };
     // `AppCompute::default()` : Kokoro MLX en Rust avec la feature `mlx`
     // (Mac), Kokoro ONNX avec `onnx`, sinon la voix du système seule.
     let session = Arc::new(Session::new(ReaderHandle::spawn(move || {
@@ -364,6 +372,7 @@ pub fn run(launch: Launch) {
             drop(inputs);
             let (handle, status) = tray::start(tray::menu(false, false), events);
             let session = Arc::clone(&session);
+            let page_engine = Arc::clone(&dictation_engine);
             shell::wire(
                 Arc::clone(&session),
                 handle,
@@ -378,9 +387,11 @@ pub fn run(launch: Launch) {
                         m.watch_voice_setup(reply, cx);
                         // Les vraies sorties audio : ici seulement, les essais
                         // n'en énumèrent jamais.
-                        // Les vrais micros, pour la section Dictée.
+                        // Les vrais micros, et le vrai moteur, pour la section
+                        // Dictée.
                         m.settings().clone().update(cx, |page, _| {
-                            page.set_microphone_source(Arc::new(dictation::mic::SystemMicrophone))
+                            page.set_microphone_source(Arc::new(dictation::mic::SystemMicrophone));
+                            page.set_dictation_engine(Arc::clone(&page_engine));
                         });
                         m.bar().clone().update(cx, |bar, cx| {
                             bar.set_output_source(
@@ -400,7 +411,7 @@ pub fn run(launch: Launch) {
                 // ordre : un `--dicter` au lancement trouve la dictée prête.
                 if cfg!(any(target_os = "linux", windows)) {
                     shell.start_dictation(
-                        Arc::new(dictation::engine::CoreEngine::new(keep_voice_minutes)),
+                        Arc::clone(&dictation_engine),
                         Arc::new(dictation::mic::SystemMicrophone),
                         dictation::controller::for_this_system(),
                         cx,

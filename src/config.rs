@@ -52,6 +52,10 @@ pub struct AppConfig {
     /// chaque lancement le relie sans fenêtre (KDE ≥ 6.7.4 n'active que
     /// les raccourcis liés dans la session en cours).
     pub dictation_shortcut_bound: bool,
+    /// Le modèle de dictée de l'app de bureau (Linux et Windows), par
+    /// l'identifiant de son paquet ; vide (un fichier d'avant ce réglage) :
+    /// Parakeet v3 int8. L'app Mac ne le lit pas.
+    pub dictation_model: String,
     /// L'apparence de l'app GPUI ; l'app Mac suit le système et l'ignore.
     pub theme: Theme,
     /// La langue de l'interface : vide, celle du système ; sinon `fr` ou `en`.
@@ -70,6 +74,7 @@ impl Default for AppConfig {
             dictation_shortcut: "Ctrl+Alt+D".to_string(),
             dictation_shortcut_offered: false,
             dictation_shortcut_bound: false,
+            dictation_model: String::new(),
             theme: Theme::System,
             ui_language: String::new(),
         }
@@ -391,6 +396,19 @@ mod tests {
         let mut config = Config::default();
         config.app.input_device = "USB".into();
         config.app.dictation_stats = true;
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn an_old_config_without_a_dictation_model_reads_it_empty() {
+        // Un fichier écrit avant ce lot : vide, l'app GPUI dicte avec
+        // Parakeet v3 int8 (`chosen_dictation`).
+        let parsed: Config = toml::from_str("[app]\ninput_device = \"USB\"\n").unwrap();
+        assert_eq!(parsed.app.dictation_model, "");
+        assert_eq!(AppConfig::default().dictation_model, "");
+        let mut config = Config::default();
+        config.app.dictation_model = "whisper_small_int8".into();
         let text = toml::to_string_pretty(&config).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
     }

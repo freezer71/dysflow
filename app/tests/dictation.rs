@@ -21,7 +21,7 @@ use dysflow_app::dictation::controller::{
     clipboard_reachable, DictationController, PillPlatform, DELIVERY_LIMIT,
 };
 use dysflow_app::dictation::deliver::{Deliverer, Delivery, FakeDeliverer};
-use dysflow_app::dictation::engine::{FakeEngine, ModelState};
+use dysflow_app::dictation::engine::{DictationEngine, FakeEngine, ModelState};
 use dysflow_app::dictation::flow::Phase;
 use dysflow_app::dictation::mic::{Capture, MicError, MicErrorSink, MicSink, Microphone};
 use dysflow_app::dictation::pill::PillEvent;
@@ -656,6 +656,52 @@ fn a_missing_model_downloads_through_the_reader(cx: &mut TestAppContext) {
         assert_eq!(INSTALLS.load(Ordering::SeqCst), 0);
     }
     assert!(rig.session.snapshot().download.is_none());
+}
+
+static CHOSEN_INSTALLS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Le modèle choisi manque : c'est lui qui se télécharge, jamais Parakeet
+/// à sa place, et la dictée n'écoute pas avant lui.
+#[gpui::test]
+fn a_missing_chosen_model_downloads_that_model(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("download-chosen");
+    let config = scratch.0.join("config.toml");
+    let session = Arc::new(Session::new(ReaderHandle::spawn(move || {
+        let mut reader = silent_reader();
+        reader.set_persistent(true);
+        reader.set_config_path(Some(config));
+        reader.set_download_start(|package| {
+            CHOSEN_INSTALLS.lock().unwrap().push(package.id);
+            Ok(Download::fake(package, false))
+        });
+        reader
+    })));
+    let engine = speaking_engine();
+    engine.set_model("whisper_small_int8");
+    engine.set_state(ModelState::Missing);
+    let rig = rig_with(cx, session, engine, true);
+    rig.press(cx);
+    if cfg!(feature = "dictation") {
+        rig.settle(cx, "la demande au lecteur", |_, _| {
+            !CHOSEN_INSTALLS.lock().unwrap().is_empty()
+        });
+        assert_eq!(*CHOSEN_INSTALLS.lock().unwrap(), ["whisper_small_int8"]);
+        rig.settle(cx, "la progression suivie", |r, cx| {
+            matches!(r.phase(cx), Phase::Preparing { download: Some(_) })
+        });
+    } else {
+        // Sans la feature, le lecteur ne connaît pas Whisper : il refuse,
+        // et son refus nomme le modèle choisi.
+        rig.settle(cx, "le refus du lecteur", |r, cx| {
+            matches!(r.phase(cx), Phase::Failed(_))
+        });
+        let Phase::Failed(message) = rig.phase(cx) else {
+            unreachable!()
+        };
+        assert!(message.contains("whisper_small_int8"), "{message}");
+        assert!(CHOSEN_INSTALLS.lock().unwrap().is_empty());
+    }
+    assert_eq!(rig.mic.opened.load(Ordering::SeqCst), 0, "pas de micro");
 }
 
 static GONE_INSTALLS: AtomicUsize = AtomicUsize::new(0);

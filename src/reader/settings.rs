@@ -54,6 +54,8 @@ pub struct SettingsView {
     pub dictation_shortcut_offered: bool,
     /// Le portail a déjà accepté le raccourci une fois.
     pub dictation_shortcut_bound: bool,
+    /// Le modèle de dictée choisi ; vide : Parakeet v3 int8.
+    pub dictation_model: String,
     /// `[voice.per_language]` : la voix de chaque langue (Kokoro).
     pub voices_by_language: BTreeMap<String, String>,
     // [reading], pour l'app seule
@@ -94,6 +96,7 @@ impl SettingsView {
             dictation_shortcut: c.app.dictation_shortcut.clone(),
             dictation_shortcut_offered: c.app.dictation_shortcut_offered,
             dictation_shortcut_bound: c.app.dictation_shortcut_bound,
+            dictation_model: c.app.dictation_model.clone(),
             voices_by_language: c.voice.per_language.clone(),
             reading_font: c.reading.font.clone(),
             reading_size: c.reading.size,
@@ -131,6 +134,7 @@ pub struct SettingsPatch {
     pub dictation_shortcut: Option<String>,
     pub dictation_shortcut_offered: Option<bool>,
     pub dictation_shortcut_bound: Option<bool>,
+    pub dictation_model: Option<String>,
     /// La voix d'une langue : `("en", "am_fenrir")`.
     pub voice_for_language: Option<(String, String)>,
     /// Une voix pour toutes les langues du modèle (Kokoro).
@@ -172,6 +176,7 @@ impl SettingsPatch {
         set(&mut c.app.dictation_shortcut, &self.dictation_shortcut);
         set(&mut c.app.dictation_shortcut_offered, &self.dictation_shortcut_offered);
         set(&mut c.app.dictation_shortcut_bound, &self.dictation_shortcut_bound);
+        set(&mut c.app.dictation_model, &self.dictation_model);
         set(&mut c.reading.font, &self.reading_font);
         set(&mut c.reading.size, &self.reading_size);
         set(&mut c.app.theme, &self.theme);
@@ -1022,6 +1027,7 @@ mod tests {
             dictation_shortcut: None,
             dictation_shortcut_offered: None,
             dictation_shortcut_bound: None,
+            dictation_model: Some("whisper_small_int8".into()),
             voice_for_language: Some(("en".into(), "am_fenrir".into())),
             family_voice: None,
             reading_font: Some("atkinson".into()),
@@ -1054,6 +1060,7 @@ mod tests {
             dictation_shortcut: "Ctrl+Alt+D".into(),
             dictation_shortcut_offered: false,
             dictation_shortcut_bound: false,
+            dictation_model: "whisper_small_int8".into(),
             voices_by_language: BTreeMap::from([("en".to_string(), "am_fenrir".to_string())]),
             reading_font: "atkinson".into(),
             reading_size: 30.0,
@@ -1090,6 +1097,21 @@ mod tests {
             }),
             SettingsEffect::Display
         );
+    }
+
+    #[test]
+    fn the_dictation_model_patches_like_the_input_device() {
+        let mut r = reader();
+        assert_eq!(r.settings().dictation_model, "", "vide : Parakeet v3 int8");
+        let patch = SettingsPatch { dictation_model: Some("whisper_small_int8".into()), ..Default::default() };
+        let applied = r.apply_patch(&patch, Instant::now());
+        assert_eq!(applied.dictation_model, "whisper_small_int8");
+        assert_eq!(r.config().app.dictation_model, "whisper_small_int8");
+        // Un patch qui ne le nomme pas le laisse.
+        let other = SettingsPatch { input_device: Some("USB".into()), ..Default::default() };
+        assert_eq!(r.apply_patch(&other, Instant::now()).dictation_model, "whisper_small_int8");
+        // La dictée ne recharge pas la voix ni ne relit le texte.
+        assert_eq!(effect_of(|c| c.app.dictation_model = "whisper_small_int8".into()), SettingsEffect::Display);
     }
 
     #[test]

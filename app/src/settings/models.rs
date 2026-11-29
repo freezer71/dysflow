@@ -347,15 +347,19 @@ pub fn with_system_dictation(
 /// Les lignes de la dictée (`DictationRows.rows`). Sur le Mac, « Dictée de
 /// macOS » en tête (utilisée : l'app GPUI ne dicte qu'avec elle), puis les
 /// modèles de dictée. Ailleurs, aucune dictée du système : les modèles
-/// seuls ; avec le moteur (`dictation`), Parakeet installé est « utilisé »
-/// (le seul modèle de dictée ici), sans lui aucun ne l'est.
-pub fn dictation_rows(all: &[VoiceModel], system: System) -> Vec<VoiceModel> {
+/// seuls ; avec le moteur (`dictation`), le modèle `chosen` (l'identifiant
+/// que rend `chosen_dictation`) est « utilisé » s'il est installé, et lui
+/// seul ; sans le moteur, aucun ne l'est.
+pub fn dictation_rows(all: &[VoiceModel], system: System, chosen: &str) -> Vec<VoiceModel> {
     let models = all
         .iter()
         .filter(|m| m.kind == "dictation")
         .cloned()
         .map(|mut m| {
-            m.active = system == System::Other && cfg!(feature = "dictation") && m.installed;
+            m.active = system == System::Other
+                && cfg!(feature = "dictation")
+                && m.installed
+                && m.id == chosen;
             m
         });
     if system == System::Other {
@@ -395,6 +399,15 @@ pub fn dictation_frozen(system: System) -> bool {
     system == System::Other && !cfg!(feature = "dictation")
 }
 
+/// Une ligne de dictée se choisit (« Utiliser ») : hors Mac, avec le
+/// moteur, installée et pas encore utilisée.
+pub fn dictation_choosable(row: &VoiceModel, state: RowState, system: System) -> bool {
+    system == System::Other
+        && cfg!(feature = "dictation")
+        && !row.system
+        && state == RowState::Installed
+}
+
 /// La taille montrée : celle sur le disque, sinon celle à télécharger ; le
 /// système, « — ».
 pub fn shown_size(row: &VoiceModel) -> String {
@@ -413,7 +426,7 @@ impl SettingsPage {
         let all = self.catalog().models;
         match table {
             Table::Speech => all.into_iter().filter(|m| m.kind == "speech").collect(),
-            Table::Dictation => dictation_rows(&all, self.system()),
+            Table::Dictation => dictation_rows(&all, self.system(), self.chosen_dictation()),
         }
     }
 
@@ -507,8 +520,8 @@ impl SettingsPage {
         // Hors Mac, ce binaire ne charge pas encore la dictée (`stt-sherpa`)
         // : ni choix, ni téléchargement, ni suppression.
         let frozen = dictation && dictation_frozen(self.system());
-        // Ce qu'un clic sur la zone de choix fait. La dictée ne se choisit
-        // pas : un seul modèle ici, seul le téléchargement.
+        // Ce qu'un clic sur la zone de choix fait. La dictée se choisit hors
+        // Mac, avec le moteur (`dictation_choosable`).
         #[derive(Clone, Copy, PartialEq)]
         enum Click {
             Use,
@@ -518,6 +531,7 @@ impl SettingsPage {
         let click = match state {
             _ if frozen => Click::Nothing,
             RowState::System | RowState::Installed if !dictation => Click::Use,
+            _ if dictation && dictation_choosable(&row, state, self.system()) => Click::Use,
             RowState::Missing if !busy => Click::Download,
             RowState::Failed => Click::Download,
             _ => Click::Nothing,
@@ -601,7 +615,7 @@ impl SettingsPage {
                 )
                 .into(),
             ),
-            _ if dictation && state == RowState::Installed => {
+            _ if dictation && state == RowState::Installed && click != Click::Use => {
                 Some(super::not_yet_available().into())
             }
             _ => None,
@@ -626,6 +640,7 @@ impl SettingsPage {
                 this.cursor_pointer()
                     .active(|s| s.opacity(0.7))
                     .on_click(cx.listener(move |page, _, _, cx| match click {
+                        Click::Use if dictation => page.use_dictation(&id, cx),
                         Click::Use => page.use_model(&id, cx),
                         Click::Download => page.install(&id, cx),
                         Click::Nothing => {}
@@ -877,7 +892,7 @@ mod tests {
         assert!(system_dictation(System::Mac).is_empty());
         let all = with_system_dictation(System::Mac, reader_catalog(), describe);
         assert_eq!(all, reader_catalog());
-        let rows = dictation_rows(&all, System::Mac);
+        let rows = dictation_rows(&all, System::Mac, "parakeet_tdt_v3_int8");
         let ids: Vec<_> = rows.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, [SYSTEM_DICTATION, "parakeet_tdt_v3"]);
         assert!(
@@ -911,17 +926,16 @@ mod tests {
         assert_eq!(speech, ["system", "kokoro_82m_mlx"]);
         let mut used = all.clone();
         used.iter_mut().for_each(|m| m.active = true);
-        let rows = dictation_rows(&used, System::Other);
+        let rows = dictation_rows(&used, System::Other, "parakeet_tdt_v3_int8");
         let ids: Vec<_> = rows.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,
             ["parakeet_tdt_v3_int8", "whisper_small_int8", "whisper_large_v3_turbo_int8"]
         );
         assert!(rows.iter().all(|m| !m.system));
-        // Utilisé seulement avec le moteur, et s'il est installé.
-        assert!(rows
-            .iter()
-            .all(|m| m.active == (cfg!(feature = "dictation") && m.installed)));
+        // Utilisé seulement avec le moteur, s'il est installé et choisi.
+        assert!(rows.iter().all(|m| m.active
+            == (cfg!(feature = "dictation") && m.installed && m.id == "parakeet_tdt_v3_int8")));
     }
 
     /// Avec le moteur, Parakeet installé est « utilisé » ; non installé, non.
@@ -930,13 +944,52 @@ mod tests {
         let mut installed = row("parakeet_tdt_v3_int8", "dictation", false, true);
         installed.active = false;
         let missing = row("parakeet_tdt_v3_int8", "dictation", false, false);
-        let rows = dictation_rows(&[installed, missing], System::Other);
+        let rows = dictation_rows(&[installed, missing], System::Other, "parakeet_tdt_v3_int8");
         assert_eq!(rows[0].active, cfg!(feature = "dictation"));
         assert!(!rows[1].active);
         // Le Mac garde sa dictée du système, le modèle n'y est pas utilisé.
         let mut mac = row("parakeet_tdt_v3", "dictation", false, true);
         mac.active = false;
-        assert!(!dictation_rows(&[mac], System::Mac)[1].active);
+        assert!(!dictation_rows(&[mac], System::Mac, "parakeet_tdt_v3")[1].active);
+    }
+
+    #[test]
+    fn only_the_chosen_installed_model_is_in_use() {
+        let installed = |id: &str| {
+            let mut m = row(id, "dictation", false, false);
+            m.installed = true;
+            m
+        };
+        let all = [
+            installed("parakeet_tdt_v3_int8"),
+            installed("whisper_small_int8"),
+            row("whisper_large_v3_turbo_int8", "dictation", false, false),
+        ];
+        let used = |chosen: &str| -> Vec<bool> {
+            dictation_rows(&all, System::Other, chosen)
+                .iter()
+                .map(|m| m.active)
+                .collect()
+        };
+        let engine = cfg!(feature = "dictation");
+        assert_eq!(used("parakeet_tdt_v3_int8"), [engine, false, false]);
+        assert_eq!(used("whisper_small_int8"), [false, engine, false]);
+        // Choisi mais pas installé : aucun n'est utilisé, aucun autre ne
+        // dicte à sa place.
+        assert_eq!(used("whisper_large_v3_turbo_int8"), [false, false, false]);
+        // Seule une ligne installée et non utilisée se choisit, et seulement
+        // avec le moteur.
+        let rows = dictation_rows(&all, System::Other, "parakeet_tdt_v3_int8");
+        let choosable: Vec<bool> = rows
+            .iter()
+            .map(|m| dictation_choosable(m, row_state(m, None), System::Other))
+            .collect();
+        assert_eq!(choosable, [false, engine, false]);
+        // Sur le Mac, la dictée ne se choisit pas dans l'app GPUI.
+        let mac = dictation_rows(&all, System::Mac, "whisper_small_int8");
+        assert!(mac
+            .iter()
+            .all(|m| !dictation_choosable(m, row_state(m, None), System::Mac)));
     }
 
     /// La table de la dictée ne se fige que sans le moteur : avec la feature

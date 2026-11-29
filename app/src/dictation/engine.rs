@@ -1,16 +1,38 @@
 //! Le moteur de dictée de l'app, derrière un trait : le contrôleur et la
 //! pilule ne connaissent que `DictationEngine` et `Running`. `CoreEngine`
-//! est Parakeet v3 int8 du cœur (`dysflow::stt`), gardé chargé d'une dictée
-//! à l'autre ; `FakeEngine` est la doublure publique des tests (les essais
+//! est le modèle de dictée choisi (`[app] dictation_model`, Parakeet v3
+//! int8 par défaut) du cœur (`dysflow::stt`), gardé chargé d'une dictée à
+//! l'autre ; `FakeEngine` est la doublure publique des tests (les essais
 //! d'intégration des tâches suivantes).
 
+use dysflow::config::AppConfig;
+use dysflow::models::{Kind, ModelPackage};
 use dysflow::stt::dictation::Event;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
-/// Le paquet du catalogue que dicte l'app de bureau.
+/// Le paquet du catalogue que dicte l'app de bureau quand rien d'autre
+/// n'est choisi (le recommandé).
 pub const MODEL_ID: &str = "parakeet_tdt_v3_int8";
+
+/// Le modèle de dictée que la config choisit : `dictation_model` s'il est
+/// une dictée que ce système calcule (le processeur, `OrtCpu`), sinon
+/// Parakeet v3 int8 (une config d'avant le choix, un identifiant inconnu,
+/// une voix de lecture, une dictée MLX du Mac).
+pub fn chosen_dictation(config: &AppConfig) -> &'static ModelPackage {
+    dictation_package(&config.dictation_model)
+}
+
+/// La dictée d'identifiant `id`, comme `chosen_dictation`.
+pub fn dictation_package(id: &str) -> &'static ModelPackage {
+    let cpu = dysflow::models::dictation_for(&[dysflow::compute::Accelerator::OrtCpu]);
+    cpu.iter()
+        .find(|p| p.id == id && p.kind == Kind::Dictation)
+        .or_else(|| cpu.iter().find(|p| p.id == MODEL_ID))
+        .copied()
+        .expect("Parakeet v3 int8 est au catalogue du processeur")
+}
 
 /// L'état du modèle de dictée sur cette machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +57,13 @@ pub trait DictationEngine: Send + Sync {
     /// jamais libéré ; 0, aussitôt) : s'applique au modèle déjà gardé et à
     /// celui qu'on créera ensuite.
     fn set_keep_minutes(&self, minutes: i64);
+    /// Le modèle choisi (`chosen_dictation` : un inconnu revient à
+    /// Parakeet). La dictée en cours garde le sien ; la suivante prend
+    /// celui-ci.
+    fn set_model(&self, id: &str);
+    /// L'identifiant du modèle choisi : celui que `state` décrit et que la
+    /// prochaine dictée chargera.
+    fn model_id(&self) -> &'static str;
 }
 
 /// Une dictée en cours.
@@ -52,28 +81,52 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[cfg(feature = "dictation")]
 type Kept = dysflow::stt::holder::Holder<Arc<dyn dysflow::stt::recognizer::Recognizer>>;
 
-/// Parakeet v3 int8 par le cœur. Le reconnaisseur est créé au premier
+/// Le modèle choisi par le cœur. Le reconnaisseur est créé au premier
 /// `start` et gardé dans un `Holder` : les dictées suivantes ne rechargent
-/// pas le modèle avant le délai de `set_keep_minutes`. Sans la feature
-/// `dictation`, `state()` dit `Unsupported` et `start` refuse.
+/// pas le modèle avant le délai de `set_keep_minutes`. Un autre choix
+/// (`set_model`) lâche le gardé ; la dictée en cours tient encore le sien.
+/// Sans la feature `dictation`, `state()` dit `Unsupported` et `start`
+/// refuse.
 ///
 /// `ORT_DISABLE_TELEMETRY=1` est déjà posé au début de `run`
 /// (`app/src/lib.rs`), avant tout chargement d'ONNX Runtime.
 pub struct CoreEngine {
     keep_minutes: Mutex<i64>,
-    #[cfg(feature = "dictation")]
-    kept: Mutex<Option<Arc<Kept>>>,
+    /// Le modèle choisi. Son verrou n'est jamais tenu pendant un
+    /// chargement : `state` et `set_model` ne bloquent pas l'interface.
+    model: Mutex<&'static ModelPackage>,
+    /// Le modèle gardé, avec l'identifiant de son paquet.
+    kept: Mutex<Option<(&'static str, Arc<Kept>)>>,
 }
 
 impl CoreEngine {
+    /// Parakeet v3 int8 jusqu'au premier `set_model`.
     pub fn new(keep_minutes: i64) -> Self {
         Self {
             keep_minutes: Mutex::new(keep_minutes),
-            #[cfg(feature = "dictation")]
+            model: Mutex::new(dictation_package(MODEL_ID)),
             kept: Mutex::new(None),
+        }
+    }
+
+    /// Le modèle gardé de `id`, s'il l'est.
+    #[cfg_attr(not(feature = "dictation"), allow(dead_code))]
+    fn kept_for(&self, id: &str) -> Option<Arc<Kept>> {
+        lock(&self.kept)
+            .as_ref()
+            .filter(|(kept, _)| *kept == id)
+            .map(|(_, holder)| holder.clone())
+    }
+
+    /// Garde `holder` pour `id`, si `id` est toujours le choix : un
+    /// `set_model` arrivé pendant le chargement l'emporte.
+    #[cfg_attr(not(feature = "dictation"), allow(dead_code))]
+    fn keep(&self, id: &'static str, holder: Arc<Kept>) {
+        let mut kept = lock(&self.kept);
+        if lock(&self.model).id == id {
+            *kept = Some((id, holder));
         }
     }
 }
@@ -87,18 +140,14 @@ fn installed_directory(package: &dysflow::models::ModelPackage) -> Option<std::p
         .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
 }
 
-#[cfg(feature = "dictation")]
-fn package() -> Option<&'static dysflow::models::ModelPackage> {
-    dysflow::models::CATALOG.iter().find(|p| p.id == MODEL_ID)
-}
-
 impl DictationEngine for CoreEngine {
     fn state(&self) -> ModelState {
         #[cfg(feature = "dictation")]
         {
-            match package() {
-                Some(p) if dysflow::models::is_installed(p) => ModelState::Installed,
-                _ => ModelState::Missing,
+            if dysflow::models::is_installed(*lock(&self.model)) {
+                ModelState::Installed
+            } else {
+                ModelState::Missing
             }
         }
         #[cfg(not(feature = "dictation"))]
@@ -112,7 +161,9 @@ impl DictationEngine for CoreEngine {
         {
             use dysflow::stt::dictation::{Dictation, Engine};
             use dysflow::stt::holder::{idle_delay, Holder};
-            let package = package().ok_or_else(|| format!("{MODEL_ID}: unknown model"))?;
+            // Le modèle de cette dictée : un `set_model` qui suit ne la
+            // change plus (elle tient son `Holder`).
+            let package = *lock(&self.model);
             let dir = installed_directory(package).ok_or_else(|| {
                 dysflow::tr!(
                     "the dictation model isn't installed",
@@ -120,22 +171,19 @@ impl DictationEngine for CoreEngine {
                 )
                 .to_string()
             })?;
-            let holder = {
-                let mut kept = lock(&self.kept);
-                match kept.as_ref() {
-                    Some(holder) => holder.clone(),
-                    None => {
-                        let threads = std::thread::available_parallelism()
-                            .map_or(4, |n| n.get().min(8) as u32);
-                        let recognizer = dysflow::stt::recognizer_for(package, threads)
-                            .map_err(|e| e.to_string())?;
-                        let holder = Arc::new(Holder::new(
-                            recognizer,
-                            idle_delay(*lock(&self.keep_minutes)),
-                        ));
-                        *kept = Some(holder.clone());
-                        holder
-                    }
+            let holder = match self.kept_for(package.id) {
+                Some(holder) => holder,
+                None => {
+                    let threads =
+                        std::thread::available_parallelism().map_or(4, |n| n.get().min(8) as u32);
+                    let recognizer = dysflow::stt::recognizer_for(package, threads)
+                        .map_err(|e| e.to_string())?;
+                    let holder = Arc::new(Holder::new(
+                        recognizer,
+                        idle_delay(*lock(&self.keep_minutes)),
+                    ));
+                    self.keep(package.id, holder.clone());
+                    holder
                 }
             };
             let detector = dysflow::stt::detector_for(package).map_err(|e| e.to_string())?;
@@ -160,10 +208,27 @@ impl DictationEngine for CoreEngine {
 
     fn set_keep_minutes(&self, minutes: i64) {
         *lock(&self.keep_minutes) = minutes;
-        #[cfg(feature = "dictation")]
-        if let Some(holder) = lock(&self.kept).as_ref() {
+        if let Some((_, holder)) = lock(&self.kept).as_ref() {
             holder.set_release_after(dysflow::stt::holder::idle_delay(minutes));
         }
+    }
+
+    fn set_model(&self, id: &str) {
+        let package = dictation_package(id);
+        {
+            let mut model = lock(&self.model);
+            if model.id == package.id {
+                return;
+            }
+            *model = package;
+        }
+        // Lâché ici, le modèle se libère quand la dictée qui le tient finit.
+        let dropped = lock(&self.kept).take();
+        drop(dropped);
+    }
+
+    fn model_id(&self) -> &'static str {
+        lock(&self.model).id
     }
 }
 
@@ -190,6 +255,7 @@ pub struct FakeEngine {
     state: Mutex<ModelState>,
     script: Mutex<(Vec<Event>, String)>,
     keep_minutes: Mutex<Option<i64>>,
+    model: Mutex<&'static str>,
     pushed: Arc<AtomicUsize>,
     cancels: Arc<AtomicUsize>,
 }
@@ -200,6 +266,7 @@ impl FakeEngine {
             state: Mutex::new(state),
             script: Mutex::new((Vec::new(), String::new())),
             keep_minutes: Mutex::new(None),
+            model: Mutex::new(MODEL_ID),
             pushed: Arc::new(AtomicUsize::new(0)),
             cancels: Arc::new(AtomicUsize::new(0)),
         }
@@ -262,6 +329,14 @@ impl DictationEngine for FakeEngine {
     fn set_keep_minutes(&self, minutes: i64) {
         *lock(&self.keep_minutes) = Some(minutes);
     }
+
+    fn set_model(&self, id: &str) {
+        *lock(&self.model) = dictation_package(id).id;
+    }
+
+    fn model_id(&self) -> &'static str {
+        *lock(&self.model)
+    }
 }
 
 struct FakeRunning {
@@ -321,6 +396,118 @@ mod tests {
             assert_eq!(engine.state(), ModelState::Missing);
             assert!(engine.start(Box::new(|_| {})).is_err());
         }
+    }
+
+    #[test]
+    fn an_old_config_dictates_with_parakeet() {
+        // Un `config.toml` d'avant le choix : la clé manque.
+        let dir = std::env::temp_dir().join(format!("dysflow-app-modele-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[app]\ninput_device = \"USB\"\n").unwrap();
+        let config = dysflow::config::Config::read_from(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(config.app.dictation_model, "");
+        assert_eq!(chosen_dictation(&config.app).id, "parakeet_tdt_v3_int8");
+        assert_eq!(MODEL_ID, "parakeet_tdt_v3_int8");
+    }
+
+    #[test]
+    fn an_unknown_or_speech_choice_falls_back_to_parakeet() {
+        let chosen = |id: &str| {
+            let config = AppConfig {
+                dictation_model: id.into(),
+                ..AppConfig::default()
+            };
+            chosen_dictation(&config).id
+        };
+        // Inconnu, une voix de lecture, une dictée MLX du Mac : Parakeet.
+        for id in ["", "inconnu", "kokoro_82m_int8", "parakeet_tdt_v3"] {
+            assert_eq!(chosen(id), MODEL_ID, "{id}");
+        }
+        // Les dictées du processeur se choisissent.
+        for id in [
+            "whisper_small_int8",
+            "whisper_large_v3_turbo_int8",
+            MODEL_ID,
+        ] {
+            assert_eq!(chosen(id), id);
+        }
+    }
+
+    /// Un reconnaisseur factice : ne charge ni ne lit rien.
+    struct Mute;
+
+    impl dysflow::stt::recognizer::Recognizer for Mute {
+        fn load(&self, _: &std::path::Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn warm_up(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn transcribe(
+            &self,
+            _: &[f32],
+            _: &str,
+            _: &dysflow::tts::Cancel,
+        ) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+        fn release(&self) {}
+    }
+
+    fn mute() -> Arc<Kept> {
+        let recognizer: Arc<dyn dysflow::stt::recognizer::Recognizer> = Arc::new(Mute);
+        Arc::new(Kept::new(recognizer, None))
+    }
+
+    #[test]
+    fn a_new_choice_drops_the_kept_model() {
+        let engine = CoreEngine::new(10);
+        assert_eq!(engine.model_id(), MODEL_ID);
+        engine.keep(MODEL_ID, mute());
+        // Le même modèle : gardé, rien ne se recharge.
+        engine.set_model(MODEL_ID);
+        assert!(engine.kept_for(MODEL_ID).is_some());
+        // Un autre : le gardé est lâché, le choix suit.
+        engine.set_model("whisper_small_int8");
+        assert_eq!(engine.model_id(), "whisper_small_int8");
+        assert!(engine.kept_for(MODEL_ID).is_none());
+        assert!(engine.kept_for("whisper_small_int8").is_none());
+        // Un choix inconnu revient à Parakeet, comme la config.
+        engine.set_model("inconnu");
+        assert_eq!(engine.model_id(), MODEL_ID);
+    }
+
+    /// Le modèle change pendant une dictée : elle garde le sien (son
+    /// `Holder`, pris au démarrage), la suivante prend le nouveau.
+    #[test]
+    fn a_dictation_in_progress_keeps_its_model() {
+        let engine = CoreEngine::new(10);
+        engine.keep(MODEL_ID, mute());
+        let in_use = engine.kept_for(MODEL_ID).expect("pris au démarrage");
+        engine.set_model("whisper_large_v3_turbo_int8");
+        assert!(engine.kept_for(MODEL_ID).is_none(), "le moteur l'a lâché");
+        assert_eq!(Arc::strong_count(&in_use), 1, "la dictée le tient seule");
+        // Toujours utilisable par la dictée qui le tient.
+        use dysflow::stt::recognizer::Recognizer as _;
+        assert!(in_use
+            .prepare(std::path::Path::new("modele"), &|| {})
+            .is_ok());
+        assert!(in_use
+            .transcribe(&[0.0; 16], "auto", &dysflow::tts::Cancel::never())
+            .is_ok());
+        assert_eq!(engine.model_id(), "whisper_large_v3_turbo_int8");
+    }
+
+    #[test]
+    fn the_fake_engine_follows_the_choice() {
+        let fake = FakeEngine::new(ModelState::Installed);
+        assert_eq!(fake.model_id(), MODEL_ID);
+        fake.set_model("whisper_small_int8");
+        assert_eq!(fake.model_id(), "whisper_small_int8");
+        fake.set_model("kokoro_82m_int8");
+        assert_eq!(fake.model_id(), MODEL_ID);
     }
 
     #[test]

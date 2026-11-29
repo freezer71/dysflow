@@ -19,7 +19,7 @@ use gpui::{App, AppContext, ClipboardItem, Context, Entity, Subscription, Task, 
 
 use crate::dictation::audio::{Spectrum, BANDS};
 use crate::dictation::deliver::{Deliverer, Delivery};
-use crate::dictation::engine::{DictationEngine, ModelState, Running, MODEL_ID};
+use crate::dictation::engine::{DictationEngine, ModelState, Running};
 use crate::dictation::flow::{Effect, Flow, Input, Phase};
 use crate::dictation::mic::{Capture, MicErrorSink, MicSink, Microphone};
 use crate::dictation::pill::{model_label, PillEvent, PillStats, PillView};
@@ -110,10 +110,11 @@ impl Started {
     }
 }
 
-/// L'étape du téléchargement que dit l'instantané du lecteur (Ruling 14) :
-/// sa progression (jamais 1 tant qu'il court), son échec, ou sa fin, quand
-/// il a quitté l'instantané et que le modèle est installé. `None` : rien de
-/// neuf, attendre.
+/// L'étape du téléchargement du modèle `model` que dit l'instantané du
+/// lecteur (Ruling 14) : sa progression (jamais 1 tant qu'il court), son
+/// échec, ou sa fin, quand il a quitté l'instantané et que le modèle est
+/// installé. `None` : rien de neuf, attendre. Le téléchargement d'un autre
+/// paquet (une voix, une autre dictée) ne dit rien de lui.
 ///
 /// `absent` compte les sondes de suite où le téléchargement manque à
 /// l'instantané sans que le modèle soit installé ; à
@@ -122,8 +123,9 @@ pub fn download_step(
     download: Option<&DownloadView>,
     installed: bool,
     absent: &mut u32,
+    model: &str,
 ) -> Option<Input> {
-    let here = download.filter(|d| d.id == MODEL_ID);
+    let here = download.filter(|d| d.id == model);
     if here.is_some() || installed {
         *absent = 0;
     }
@@ -187,6 +189,9 @@ pub struct DictationController {
     unshown: bool,
     /// Les sondes de suite sans téléchargement ni modèle (`download_step`).
     download_absent: u32,
+    /// Le modèle dont le téléchargement est suivi : celui choisi quand il a
+    /// été demandé.
+    downloading: &'static str,
     messages: async_channel::Sender<Message>,
     _download: Option<Task<()>>,
     _receive: Task<()>,
@@ -246,6 +251,7 @@ impl DictationController {
             show_stats: false,
             unshown: false,
             download_absent: 0,
+            downloading: "",
             messages,
             _download: None,
             _receive: receive,
@@ -483,7 +489,7 @@ impl DictationController {
         let stats = PillStats {
             model: dysflow::models::CATALOG
                 .iter()
-                .find(|p| p.id == MODEL_ID)
+                .find(|p| p.id == self.engine.model_id())
                 .map(|p| model_label(p.display_name.get())),
             load_time: self.flow.load_time(),
             loading: self.flow.loading(),
@@ -521,7 +527,8 @@ impl DictationController {
         }
     }
 
-    /// Le modèle manque : la marche le télécharge. Sinon, hors du fil de
+    /// Le modèle choisi manque : la marche le télécharge (jamais un autre ne
+    /// dicte à sa place). Sinon, hors du fil de
     /// l'interface, les réglages (le micro choisi, les mesures), le moteur,
     /// puis le micro, dont le son va au moteur et au spectre.
     fn start_engine(&mut self, cx: &mut Context<Self>) {
@@ -654,18 +661,20 @@ impl DictationController {
         }
     }
 
-    /// Demande le modèle au lecteur, sauf si son téléchargement court déjà
-    /// (il est alors suivi, pas relancé), puis sonde sa progression.
+    /// Demande le modèle choisi au lecteur, sauf si son téléchargement court
+    /// déjà (il est alors suivi, pas relancé), puis sonde sa progression.
     fn download(&mut self, cx: &mut Context<Self>) {
+        let model = self.engine.model_id();
+        self.downloading = model;
         let following = self
             .session
             .snapshot()
             .download
-            .is_some_and(|d| d.id == MODEL_ID && d.failed.is_none());
+            .is_some_and(|d| d.id == model && d.failed.is_none());
         self.download_absent = 0;
         let reply = (!following).then(|| {
             self.session
-                .post(|reader| reader.install_voice(MODEL_ID).map_err(|e| e.to_string()))
+                .post(move |reader| reader.install_voice(model).map_err(|e| e.to_string()))
         });
         self._download = Some(cx.spawn(async move |this, cx| {
             if let Some(reply) = reply {
@@ -706,6 +715,7 @@ impl DictationController {
             snapshot.download.as_ref(),
             installed,
             &mut self.download_absent,
+            self.downloading,
         ) else {
             return true;
         };
@@ -752,6 +762,7 @@ fn close_window(handle: WindowHandle<PillView>, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dictation::engine::MODEL_ID;
     use dysflow::i18n::{with_ui_lang, UiLang};
 
     fn view(id: &str, received: u64, failed: Option<&str>) -> DownloadView {
@@ -768,12 +779,12 @@ mod tests {
         let absent = &mut 0;
         let d = view(MODEL_ID, 50, None);
         assert_eq!(
-            download_step(Some(&d), false, absent),
+            download_step(Some(&d), false, absent, MODEL_ID),
             Some(Input::Download(0.25))
         );
         let full = view(MODEL_ID, 200, None);
         assert_eq!(
-            download_step(Some(&full), true, absent),
+            download_step(Some(&full), true, absent, MODEL_ID),
             Some(Input::Download(0.99)),
             "100 % reçus, mais pas encore sorti de l'instantané"
         );
@@ -782,7 +793,7 @@ mod tests {
             ..view(MODEL_ID, 0, None)
         };
         assert_eq!(
-            download_step(Some(&unknown), false, absent),
+            download_step(Some(&unknown), false, absent, MODEL_ID),
             Some(Input::Download(0.0))
         );
         assert_eq!(*absent, 0);
@@ -792,19 +803,19 @@ mod tests {
     fn the_download_ends_only_once_gone_and_installed() {
         let absent = &mut 0;
         assert_eq!(
-            download_step(None, true, absent),
+            download_step(None, true, absent, MODEL_ID),
             Some(Input::Download(1.0))
         );
         assert_eq!(
-            download_step(None, false, absent),
+            download_step(None, false, absent, MODEL_ID),
             None,
             "pas encore publié"
         );
         // Un autre téléchargement (une voix) ne dit rien du modèle.
         let other = view("kokoro_82m_int8", 10, None);
-        assert_eq!(download_step(Some(&other), false, absent), None);
+        assert_eq!(download_step(Some(&other), false, absent, MODEL_ID), None);
         assert_eq!(
-            download_step(Some(&other), true, absent),
+            download_step(Some(&other), true, absent, MODEL_ID),
             Some(Input::Download(1.0))
         );
     }
@@ -816,10 +827,10 @@ mod tests {
         with_ui_lang(UiLang::Fr, || {
             let absent = &mut 0;
             for _ in 1..DOWNLOAD_GONE_PROBES {
-                assert_eq!(download_step(None, false, absent), None);
+                assert_eq!(download_step(None, false, absent, MODEL_ID), None);
             }
             assert_eq!(
-                download_step(None, false, absent),
+                download_step(None, false, absent, MODEL_ID),
                 Some(Input::DownloadFailed(
                     "le téléchargement s'est arrêté sans l'installer".into()
                 ))
@@ -831,27 +842,46 @@ mod tests {
         let absent = &mut 0;
         let d = view(MODEL_ID, 50, None);
         for _ in 1..DOWNLOAD_GONE_PROBES {
-            download_step(None, false, absent);
+            download_step(None, false, absent, MODEL_ID);
         }
-        download_step(Some(&d), false, absent);
+        download_step(Some(&d), false, absent, MODEL_ID);
         assert_eq!(*absent, 0);
-        assert_eq!(download_step(None, false, absent), None);
+        assert_eq!(download_step(None, false, absent, MODEL_ID), None);
         // Une autre voix ne compte pas comme le modèle.
         let other = view("kokoro_82m_int8", 10, None);
         for _ in 1..DOWNLOAD_GONE_PROBES {
-            download_step(Some(&other), false, absent);
+            download_step(Some(&other), false, absent, MODEL_ID);
         }
         assert!(matches!(
-            download_step(Some(&other), false, absent),
+            download_step(Some(&other), false, absent, MODEL_ID),
             Some(Input::DownloadFailed(_))
         ));
+    }
+
+    /// Le téléchargement suivi est celui du modèle choisi : celui d'un autre
+    /// modèle de dictée ne dit rien de lui.
+    #[test]
+    fn the_download_follows_the_chosen_model() {
+        let absent = &mut 0;
+        let whisper = view("whisper_small_int8", 50, None);
+        assert_eq!(
+            download_step(Some(&whisper), false, absent, "whisper_small_int8"),
+            Some(Input::Download(0.25))
+        );
+        let parakeet = view(MODEL_ID, 50, None);
+        assert_eq!(
+            download_step(Some(&parakeet), false, absent, "whisper_small_int8"),
+            None,
+            "Parakeet n'est pas le modèle choisi"
+        );
+        assert_eq!(*absent, 1);
     }
 
     #[test]
     fn a_failed_download_is_said() {
         let failed = view(MODEL_ID, 0, Some("réseau coupé"));
         assert_eq!(
-            download_step(Some(&failed), false, &mut 0),
+            download_step(Some(&failed), false, &mut 0, MODEL_ID),
             Some(Input::DownloadFailed("réseau coupé".into()))
         );
     }

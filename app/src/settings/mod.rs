@@ -297,6 +297,9 @@ pub struct SettingsPage {
     microphone: Option<Arc<dyn Microphone>>,
     /// Les micros branchés, lus à l'ouverture de la section Dictée.
     microphones: Vec<String>,
+    /// Le moteur de la dictée, qui apprend le modèle choisi (`None` : jamais
+    /// donné ; `run` donne le vrai, les essais une doublure).
+    dictation_engine: Option<Arc<dyn crate::dictation::engine::DictationEngine>>,
     /// L'autorisation du micro que Windows donne à l'app.
     consent: Consent,
     /// Le raccourci de la dictée (`None` : jamais donné ; `run` donne le
@@ -403,6 +406,7 @@ impl SettingsPage {
             login_writing: false,
             microphone: None,
             microphones: Vec::new(),
+            dictation_engine: None,
             consent: Consent::Unknown,
             shortcut: None,
             shortcut_focus: cx.focus_handle().tab_stop(true),
@@ -690,6 +694,43 @@ impl SettingsPage {
     /// touchent jamais au vrai système.
     pub fn set_microphone_source(&mut self, source: Arc<dyn Microphone>) {
         self.microphone = Some(source);
+    }
+
+    /// Le moteur de la dictée : « Utiliser » sur un modèle de dictée le lui
+    /// donne (`use_dictation`).
+    pub fn set_dictation_engine(
+        &mut self,
+        engine: Arc<dyn crate::dictation::engine::DictationEngine>,
+    ) {
+        self.dictation_engine = Some(engine);
+    }
+
+    /// L'identifiant du modèle de dictée choisi, tel que les réglages le
+    /// disent (vide ou inconnu : Parakeet v3 int8).
+    pub fn chosen_dictation(&self) -> &'static str {
+        crate::dictation::engine::dictation_package(
+            self.values().map_or("", |v| v.dictation_model.as_str()),
+        )
+        .id
+    }
+
+    /// « Utiliser » sur un modèle de dictée installé : écrit dans la config
+    /// (`update_settings`, comme les autres réglages), puis donné au moteur,
+    /// hors du fil de l'interface. La dictée en cours garde le sien ; la
+    /// suivante prend celui-ci.
+    pub fn use_dictation(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.save(
+            SettingsPatch {
+                dictation_model: Some(id.to_string()),
+                ..Default::default()
+            },
+            cx,
+        );
+        if let Some(engine) = self.dictation_engine.clone() {
+            let id = id.to_string();
+            cx.background_spawn(async move { engine.set_model(&id) })
+                .detach();
+        }
     }
 
     /// Les micros branchés, tels que la section les a lus.
@@ -1594,6 +1635,9 @@ fn preview_patch(values: &mut SettingsView, patch: &SettingsPatch) {
     }
     if let Some(bound) = patch.dictation_shortcut_bound {
         values.dictation_shortcut_bound = bound;
+    }
+    if let Some(model) = &patch.dictation_model {
+        values.dictation_model = model.clone();
     }
     if let Some((language, voice)) = &patch.voice_for_language {
         values
