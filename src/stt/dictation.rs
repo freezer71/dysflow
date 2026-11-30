@@ -13,10 +13,10 @@
 //!   Le coût d'une relecture est borné par la longueur d'un énoncé, pas par
 //!   celle de la dictée. Sur une machine lente, les énoncés clos passent
 //!   avant toute relecture provisoire : le texte arrive phrase par phrase.
-//!   Un modèle qui ne relit pas (`Recognizer::rereads` faux, Whisper) n'a
-//!   aucune relecture provisoire : le texte arrive à la fin de chaque
-//!   énoncé. Un énoncé jeté (trop court, ou refusé par la découpe) efface
-//!   le texte provisoire qu'il avait montré.
+//!   Un modèle qui ne relit pas (`Recognizer::rereads` faux, Whisper
+//!   turbo) n'a aucune relecture provisoire : le texte arrive à la fin de
+//!   chaque énoncé. Un énoncé jeté (trop court, ou refusé par la découpe)
+//!   efface le texte provisoire qu'il avait montré.
 //! - `Engine::Streaming` : tout ce qui est arrivé part au flux, par pas de
 //!   80 ms ; chaque échantillon n'est lu qu'une fois.
 
@@ -926,7 +926,7 @@ mod tests {
         broken: bool,
         memory: Option<u64>,
         /// Un modèle trop lent pour relire l'énoncé en cours (`rereads`
-        /// faux, Whisper).
+        /// faux, Whisper turbo).
         final_only: bool,
         releases: Arc<AtomicUsize>,
         log: Log,
