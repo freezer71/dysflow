@@ -191,7 +191,7 @@ impl DictationEngine for CoreEngine {
                 Engine::Segmented(holder, detector),
                 &dir,
                 "auto",
-                move |event| sink(event),
+                sink,
             );
             Ok(Box::new(CoreRunning(dictation)))
         }

@@ -188,6 +188,9 @@ mod tests {
         assert!(!is_hyprland(vars(&[("HYPRLAND_INSTANCE_SIGNATURE", "")])));
     }
 
+    // Chemins Unix dans les essais : sous Windows, « /x/cfg » n'est pas absolu,
+    // et ce code XDG ne sert que sous Linux.
+    #[cfg(unix)]
     #[test]
     fn the_config_dir_follows_xdg_config_home() {
         let home = Some(PathBuf::from("/home/u"));
@@ -206,6 +209,9 @@ mod tests {
         assert_eq!(config_dir(vars(&[]), None), None);
     }
 
+    // Chemins Unix dans les essais : sous Windows, « /x/cfg » n'est pas absolu,
+    // et ce code XDG ne sert que sous Linux.
+    #[cfg(unix)]
     #[test]
     fn a_lua_config_says_lua_otherwise_classic() {
         let hypr = vars(&[("HYPRLAND_INSTANCE_SIGNATURE", "abc_1")]);

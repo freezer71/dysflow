@@ -192,6 +192,9 @@ mod tests {
         assert!(app_entry(Path::new("/a\nb")).is_err());
     }
 
+    // Chemins Unix dans les essais : sous Windows, « /x/cfg » n'est pas absolu,
+    // et ce code XDG ne sert que sous Linux.
+    #[cfg(unix)]
     #[test]
     fn the_dir_follows_xdg_data_home() {
         let env = |v: Option<&'static str>| {
