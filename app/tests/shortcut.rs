@@ -4,21 +4,28 @@
 //! prise, aucun bus, aucune fenêtre.
 
 use std::cell::RefCell;
+#[cfg(not(windows))]
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(not(windows))]
 use dysflow::audio::Player;
+#[cfg(not(windows))]
 use dysflow::config::Config;
 use dysflow::i18n::{set_ui_lang, with_ui_lang, UiLang};
 use dysflow::reader::build::silent_reader;
 use dysflow::reader::handle::ReaderHandle;
 use dysflow::reader::settings::{SettingsPatch, SettingsView};
+#[cfg(not(windows))]
 use dysflow::reader::Reader;
+#[cfg(not(windows))]
 use dysflow::tts::silent::SilentEngine;
+#[cfg(not(windows))]
 use dysflow::tts::TtsEngine;
 use dysflow_app::dictation::{DictationRequest, DictationRequests};
+#[cfg(not(windows))]
 use dysflow_app::hotkey::hyprland::HyprSyntax;
 use dysflow_app::hotkey::portal::FakePortal;
 use dysflow_app::hotkey::service::{
@@ -471,8 +478,10 @@ fn a_combo_still_taken_after_the_retries_is_reported(cx: &mut TestAppContext) {
 }
 
 /// Un dossier temporaire propre au test, retiré à la fin.
+#[cfg(not(windows))]
 struct Scratch(PathBuf);
 
+#[cfg(not(windows))]
 impl Scratch {
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
@@ -485,6 +494,7 @@ impl Scratch {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);

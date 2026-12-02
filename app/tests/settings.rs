@@ -27,6 +27,7 @@ use dysflow_app::autostart::{login_support, LoginItem, LoginSupport};
 use dysflow_app::desktop::{self, Prefs};
 use dysflow_app::dictation::DictationRequests;
 use dysflow_app::fonts;
+#[cfg(not(windows))]
 use dysflow_app::hotkey::hyprland::HyprSyntax;
 use dysflow_app::hotkey::portal::FakePortal;
 use dysflow_app::hotkey::service::ShortcutService;
