@@ -562,9 +562,10 @@ pub const CATALOG: &[ModelPackage] = &[
         languages_label: Tr::new("99 languages", "99 langues"),
         bytes: 112442483,
         recommended: false,
-        // Ruling 13, essai `cost_per_call_by_audio_length` : 0,44 s pour 1 s
-        // d'audio, 0,69 s pour 3 s, 1,63 s pour 12 s.
-        pace: Tr::new("A short sentence (3 s) is written in 0.7 s, a long one (12 s) in 1.6 s, on an i7-10700K CPU, 4 threads.", "Une phrase courte (3 s) s'écrit en 0,7 s, une longue (12 s) en 1,6 s, sur le processeur d'un i7-10700K, 4 fils."),
+        // fr.wav (4,97 s) lu sans faute en 0,26 s par seconde d'audio. Pas de
+        // chiffre pour 12 s : la mesure sur un audio répété n'a écrit qu'une
+        // phrase sur deux et demie, elle ne vaut pas pour une vraie dictée.
+        pace: Tr::new("Text appears at each pause: a 5 s sentence is written in 1.3 s on an i7-10700K CPU, 4 threads.", "Le texte arrive à chaque pause : une phrase de 5 s s'écrit en 1,3 s sur le processeur d'un i7-10700K, 4 fils."),
         companions: &[
             hf(WHISPER_SMALL_INT8_REPO, WHISPER_SMALL_INT8_REVISION, "small-decoder.int8.onnx", 262226114),
             hf(WHISPER_SMALL_INT8_REPO, WHISPER_SMALL_INT8_REVISION, "small-tokens.txt", 816730),
@@ -622,10 +623,10 @@ pub const CATALOG: &[ModelPackage] = &[
         languages_label: Tr::new("99 languages", "99 langues"),
         bytes: 674716297,
         recommended: false,
-        // Ruling 13, essai `cost_per_call_by_audio_length` : 0,69 s pour 1 s
-        // d'audio (plus de 0,5 s : aucune relecture en route), 1,60 s pour
-        // 3 s, 2,43 s pour 12 s.
-        pace: Tr::new("Text appears at each pause: a short sentence (3 s) is written in 1.6 s, a long one (12 s) in 2.4 s, on an i7-10700K CPU, 4 threads.", "Le texte arrive à chaque pause : une phrase courte (3 s) s'écrit en 1,6 s, une longue (12 s) en 2,4 s, sur le processeur d'un i7-10700K, 4 fils."),
+        // fr.wav (4,97 s) lu sans faute en 0,28 s par seconde d'audio. Pas de
+        // chiffre pour 3 s (turbo y a bouclé jusqu'au plafond) ni pour 12 s
+        // (l'audio répété n'a été écrit qu'une fois).
+        pace: Tr::new("Text appears at each pause: a 5 s sentence is written in 1.4 s on an i7-10700K CPU, 4 threads.", "Le texte arrive à chaque pause : une phrase de 5 s s'écrit en 1,4 s sur le processeur d'un i7-10700K, 4 fils."),
         companions: &[
             hf(WHISPER_TURBO_INT8_REPO, WHISPER_TURBO_INT8_REVISION, "turbo-decoder.int8.onnx", 361080764),
             hf(WHISPER_TURBO_INT8_REPO, WHISPER_TURBO_INT8_REVISION, "turbo-tokens.txt", 816730),

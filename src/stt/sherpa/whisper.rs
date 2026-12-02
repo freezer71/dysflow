@@ -198,13 +198,14 @@ impl Recognizer for WhisperSherpa {
         *self.recognizer.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Whisper lit toujours une fenêtre de 30 s : même un audio court coûte
-    /// cher. Un appel sur 1 s d'audio au-delà de 0,5 s, pas de relecture de
-    /// l'énoncé en cours (Ruling 13) : le texte arrive à chaque pause.
-    /// Mesuré sur un i7-10700K, 4 fils (`cost_per_call_by_audio_length`) :
-    /// small 0,44 s, relit ; turbo 0,69 s, ne relit pas.
+    /// Aucun Whisper ne relit l'énoncé en cours : le texte arrive à chaque
+    /// pause. Mesuré sur un i7-10700K, 4 fils (`cost_per_call_by_audio_length`),
+    /// un appel sur 1 s d'audio coûte 0,44 s (small) et 0,69 s (turbo) : small
+    /// passe sous le seuil de 0,5 s du Ruling 13 de 12 % seulement, ce qu'un
+    /// portable plus lent ne tiendrait pas. Les relectures d'un audio coupé
+    /// inventent aussi des fins de phrase.
     fn rereads(&self) -> bool {
-        self.files != Self::TURBO
+        false
     }
 }
 
@@ -281,8 +282,8 @@ mod tests {
     }
 
     #[test]
-    fn turbo_never_rereads_the_open_utterance_small_does() {
-        assert!(WhisperSherpa::new(WhisperSherpa::SMALL, 4).rereads());
+    fn no_whisper_rereads_the_open_utterance() {
+        assert!(!WhisperSherpa::new(WhisperSherpa::SMALL, 4).rereads());
         assert!(!WhisperSherpa::new(WhisperSherpa::TURBO, 4).rereads());
     }
 
