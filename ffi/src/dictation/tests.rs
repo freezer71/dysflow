@@ -97,6 +97,25 @@ struct Notes {
     finished: Mutex<Option<mpsc::Sender<Result<String, String>>>>,
 }
 
+impl Notes {
+    /// La session, que `start` range juste après `begin` : une première
+    /// annonce (« prête ») peut arriver avant, sur le fil d'envoi. On
+    /// l'attend 5 s au plus, sinon l'essai perdrait son geste (vu sous Linux
+    /// sur la CI : le canal de `finished` lâché sans réponse).
+    fn session_soon(&self) -> Option<&Arc<DictationSession>> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(session) = self.session.get() {
+                return Some(session);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 impl DictationListener for Notes {
     fn on_update(&self, update: DictationUpdate) {
         let thread = std::thread::current().name().unwrap_or("").to_string();
@@ -108,14 +127,14 @@ impl DictationListener for Notes {
             under_gpu_lock: dysflow::compute::gpu::held_by_this_thread(),
         });
         if cancel {
-            if let Some(session) = self.session.get() {
+            if let Some(session) = self.session_soon() {
                 session.cancel();
                 // Le cœur aussi se rappelle d'ici sans blocage.
                 core_dictation_set_keep_voice_minutes(10);
             }
         }
         if finish {
-            if let (Some(session), Some(answer)) = (self.session.get(), lock(&self.finished).take())
+            if let (Some(session), Some(answer)) = (self.session_soon(), lock(&self.finished).take())
             {
                 let _ = answer.send(session.finish().map_err(|e| e.to_string()));
             }
