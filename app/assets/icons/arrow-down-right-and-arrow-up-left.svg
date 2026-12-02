@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Passer en mini (arrow.down.right.and.arrow.up.left) : deux flèches tournées vers le centre, dans la cible de 32 pt (unités : demi-points). -->
+  <g fill="none" stroke="black" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M18.3 18.8 L29.4 29.2"/>
+    <path d="M30.3 19 V29.8 H19.5"/>
+    <path d="M36.2 35.4 L47.3 46.6"/>
+    <path d="M46.5 34.5 H35.4 V45.5"/>
+  </g>
+</svg>

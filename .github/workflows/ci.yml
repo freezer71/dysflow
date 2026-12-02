@@ -1,12 +1,15 @@
 # Intégration continue : tests et lint Rust sur les plateformes visées
 # (Linux x86_64 et ARM64, macOS Apple Silicon, Windows x86_64), paquet du
-# terminal sous Linux et Windows, MSRV, licences, scripts, et tests de l'app
-# macOS.
+# terminal et app de bureau (dysflow-app, GPUI) sous Linux et Windows, MSRV,
+# licences, scripts, et tests de l'app macOS.
 name: CI
 
 on:
   push:
     branches: [main]
+    # Les publications : le bout en bout et la mise à jour tournent aussi
+    # sur l'étiquette (R49).
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -19,6 +22,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Aucun ONNX Runtime lancé par un job (essais, paquet, binaires du
+  # paquet) n'écrit ni n'envoie sa télémétrie (onnx::NO_TELEMETRY).
+  ORT_DISABLE_TELEMETRY: "1"
 
 jobs:
   rust:
@@ -34,18 +40,72 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Bout en bout et mise à jour à lancer ? (chemins touchés)
+        # R49 : la mise à jour et le bout en bout (≈ 778 Mo de modèles par
+        # système) tournent sur main, les étiquettes v* et à la demande ;
+        # sur une PR, seulement si elle touche le paquet, la dictée, la voix
+        # Kokoro, Cargo.lock, les épingles ou ce fichier. Par git diff, sans
+        # action de plus : la PR contre sa base (un seul commit récupéré).
+        id: lourd
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            echo "oui=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          oui=false
+          while IFS= read -r fichier; do
+            case "$fichier" in
+            install.sh | Cargo.lock | .github/workflows/ci.yml | \
+              scripts/package.sh | scripts/install.sh | scripts/paquet-commun.sh | \
+              scripts/sherpa-onnx.sh | scripts/build-espeak.sh | scripts/dysflow-espeak.c | \
+              scripts/elf-version-ref.py | scripts/windows-imports.py | \
+              scripts/glibc-max.py | app/* | \
+              scripts/paquet-bout-en-bout.sh | scripts/test-mise-a-jour.sh | \
+              scripts/modeles-epingles.sh | scripts/modeles-epingles.txt | \
+              src/stt/* | src/tts/kokoro/*)
+              echo "Touché : $fichier"
+              oui=true ;;
+            esac
+          done <<EOF
+          $(git diff --name-only "$BASE" HEAD)
+          EOF
+          echo "oui=$oui" >> "$GITHUB_OUTPUT"
       - name: Dépendances système (Linux)
         if: runner.os == 'Linux'
         # ALSA pour rodio/cpal ; cmake et clang pour Tesseract (feature ocr)
-        # et espeak-ng (build-espeak.sh).
+        # et espeak-ng (build-espeak.sh) ; et ce que lient les crates de GPUI
+        # (dysflow-app, dans l'espace de travail : essais, Clippy et paquet),
+        # lu dans les sources de gpui-pre-linux 0.3.14 :
+        # - libxkbcommon-dev, libxkbcommon-x11-dev : xkbcommon 0.8 lie
+        #   libxkbcommon et libxkbcommon-x11 (#[link]), claviers Wayland et X11 ;
+        # - libxcb1-dev : x11rb (feature xcb_ffi) lie libxcb ;
+        # - libfontconfig-dev : yeslogic-fontconfig-sys (font-kit) la cherche par
+        #   pkg-config ;
+        # - libfreetype-dev : freetype-sys la prend par pkg-config, sinon
+        #   compile ses propres sources en C++ (long) ;
+        # - Wayland (wayland-backend, feature dlopen), Vulkan (ash) et EGL
+        #   (khronos-egl, feature dynamic) se chargent à l'exécution : aucun
+        #   paquet de développement, et les essais (plateforme de test de GPUI)
+        #   n'ouvrent ni fenêtre ni GPU ; ni xvfb, ni mesa-vulkan.
+        # libxcb-xkb-dev, libxcb-xinput-dev… viennent en dépendances de ces
+        # paquets -dev. Ni libssl ni libzstd : absents du graphe d'app/.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config cmake clang
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config cmake clang \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev libfreetype-dev
       - name: Chaîne Rust stable
+        # dysflow-app demande Rust 1.100 (rust-version d'app/Cargo.toml, GPUI) :
+        # la stable, que cette étape met à jour, le satisfait ; un runner qui
+        # aurait une stable plus ancienne ferait échouer cargo en le disant.
         run: |
           rustup update stable --no-self-update
           rustup default stable
           rustup component add clippy
+          rustc --version
       - name: Metal Toolchain et cible explicite (MLX de mlx-rs)
         # Sur Mac, Tests et Clippy activent la feature mlx de ffi/ (hors de
         # l'app livrée jusqu'au lot 3) : MLX compilé par CMake, dont les
@@ -55,36 +115,193 @@ jobs:
         # partagent un seul build de MLX. Sans elle, cargo partage ces
         # dépendances avec le code en test mais pas en clippy (qui ne les
         # compile qu'en métadonnées), et MLX se recompile (~8 min).
+        # DYSFLOW_MLX_CACHE : la clé du cache de target/ (voir la garde de
+        # scripts/mlx-sources.sh). Elle suit ce que la garde vérifie (ses deux
+        # scripts, et le macOS de l'hôte, cible des noyaux) et Xcode, dont
+        # mlx-sys suit les en-têtes : sinon, un cache qu'elle refuse serait
+        # repris tel quel à chaque exécution, et MLX recompilé chaque fois.
         if: runner.os == 'macOS'
         run: |
           if ! xcrun -sdk macosx metal -v >/dev/null 2>&1; then
             xcodebuild -downloadComponent MetalToolchain
           fi
           echo "CARGO_BUILD_TARGET=aarch64-apple-darwin" >> "$GITHUB_ENV"
+          echo "DYSFLOW_MLX_CACHE=mlx-$({ cat scripts/mlx-sources.sh scripts/mlx-sources.cmake; sw_vers -productVersion | cut -d. -f1,2; xcodebuild -version; } | shasum -a 256 | cut -c1-12)" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
-          # mlx-sys écrit ses noyaux Metal dans ~/.mlx/lib (chemin inscrit
-          # dans le binaire) : sans eux, un target/ restauré donnerait un MLX
-          # qui ne trouve pas sa mlx.metallib.
-          cache-directories: ${{ runner.os == 'macOS' && '~/.mlx' || '' }}
+          # Vide hors de Mac : clé inchangée sous Linux et Windows.
+          key: ${{ env.DYSFLOW_MLX_CACHE }}
+      - name: Sources épinglées de MLX, en cache (Mac)
+        # Après rust-cache : son post, qui vide target/mlx-sources, passe
+        # après celui-ci, qui sauve.
+        if: runner.os == 'macOS'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/mlx-sources
+          key: mlx-sources-${{ hashFiles('scripts/mlx-sources.sh') }}
+      - name: Sources épinglées de MLX (Mac)
+        # rust-cache vide target/mlx-metallib avant de sauver, mais chaque
+        # build de mlx-sys garde ses noyaux (out/build/lib). La copie la plus
+        # récente est celle d'avant la sauvegarde. La garde vérifie ensuite
+        # chaque build et ces noyaux : sans preuve, tout est retiré et refait.
+        # Ni Linux ni Windows ne compilent MLX.
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p target/mlx-metallib
+          # build/mlx-sys-HASH jusqu'à cargo 1.99, build/mlx-sys/HASH depuis 1.100.
+          for copie in target/aarch64-apple-darwin/*/build/mlx-sys-*/out/build/lib/mlx.metallib target/aarch64-apple-darwin/*/build/mlx-sys/*/out/build/lib/mlx.metallib; do
+            if [ "$copie" -nt target/mlx-metallib/mlx.metallib ]; then cp -p "$copie" target/mlx-metallib/; fi
+          done
+          . scripts/mlx-sources.sh
+          echo "CMAKE_TOOLCHAIN_FILE_aarch64_apple_darwin=$CMAKE_TOOLCHAIN_FILE_aarch64_apple_darwin" >> "$GITHUB_ENV"
+          echo "MLX_RS_METAL_PATH=$MLX_RS_METAL_PATH" >> "$GITHUB_ENV"
+          echo "DYSFLOW_MLX_METALLIB=$DYSFLOW_MLX_METALLIB" >> "$GITHUB_ENV"
+      - name: Clé des archives épinglées (ONNX Runtime, sherpa-onnx)
+        # Les seules lignes de version et d'empreinte des deux archives : un
+        # autre changement de ces scripts ne vide pas le cache.
+        id: archives
+        shell: bash
+        run: |
+          cle=$(grep -hE '^ *(ORT_VERSION|ORT_SHA256|SHERPA_VERSION|SHERPA_SHA256)=' \
+            scripts/paquet-commun.sh scripts/sherpa-onnx.sh | tr -d '\r ' | git hash-object --stdin)
+          echo "cle=$cle" >> "$GITHUB_OUTPUT"
+      - name: Archives d'ONNX Runtime et de sherpa-onnx (cache)
+        # Le paquet NuGet d'ONNX Runtime (≈ 160 Mo) et la bibliothèque C de
+        # sherpa-onnx (≈ 9 Mo), que ort_fetch et sherpa_fetch vérifient par
+        # leur SHA-256 et ne retéléchargent pas quand ils sont justes. Après
+        # rust-cache : son post, qui vide target/, passe après celui-ci.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/ort/*.nupkg
+            target/sherpa-onnx/*.tar.bz2
+          key: archives-${{ runner.os }}-${{ runner.arch }}-${{ steps.archives.outputs.cle }}
+      - name: Clés des caches de modèles (lignes épinglées)
+        # Chaque cache sous l'empreinte des seules lignes de
+        # scripts/modeles-epingles.txt qu'il garde : une épingle de Parakeet
+        # qui change ne vide pas le cache de la porte, ni l'inverse.
+        id: cles
+        shell: bash
+        run: |
+          echo "porte=$(tr -d '\r' < scripts/modeles-epingles.txt | grep -E '^(silero_vad\.onnx |kokoro/)' | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
+          echo "parakeet=$(tr -d '\r' < scripts/modeles-epingles.txt | grep -E '^parakeet_tdt_v3/' | git hash-object --stdin)" >> "$GITHUB_OUTPUT"
+      - name: Modèles de la porte (cache)
+        # R51 : Silero VAD et Kokoro int8 (≈ 93 Mo ; avec les 29 voix sous
+        # Linux x86_64 et Windows, ≈ 108 Mo), restaurés partout, puisque la
+        # porte tourne partout. Kokoro n'est gardé qu'ici : le bout en bout le
+        # lit dans ce cache. runner.arch dans la clé : Linux x86_64 et ARM64
+        # n'ont pas le même contenu.
+        id: modeles-porte
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/modeles/silero_vad.onnx
+            ${{ runner.temp }}/modeles/kokoro
+          key: modeles-porte-${{ runner.os }}-${{ runner.arch }}-${{ steps.cles.outputs.porte }}
+      - name: Dossier des modèles des essais (MODELS)
+        # Lu par la porte (ort-gate.sh) et par package.sh, qui y prend
+        # silero_vad.onnx au lieu de le retélécharger.
+        shell: bash
+        run: echo "MODELS=$(cd "$RUNNER_TEMP" && pwd)/modeles" >> "$GITHUB_ENV"
+      - name: Voix de Kokoro, cache de la porte absent (Linux x86_64, Windows)
+        # Un cache de la porte refait l'est avec les voix là où le bout en
+        # bout tourne, même sur une PR qui ne le lance pas : sinon, sauvé
+        # sans elles, il serait repris tel quel et les voix retéléchargées à
+        # chaque bout en bout.
+        if: steps.modeles-porte.outputs.cache-hit != 'true' && (runner.os == 'Windows' || matrix.os == 'ubuntu-24.04')
+        shell: bash
+        run: ./scripts/modeles-epingles.sh "$MODELS" silero_vad.onnx kokoro/
       - name: Tests
-        # Sur Mac, avec MLX en Rust (compute::mlx_smoke) ; sans effet ailleurs.
+        # Sur Mac, avec MLX en Rust (compute::mlx) ; sans effet ailleurs.
+        # --workspace comprend dysflow-app : ses essais passent par la
+        # plateforme de test de GPUI (TestAppContext), sans GPU ni serveur
+        # graphique, sur les quatre systèmes.
         run: cargo test --workspace --locked ${{ runner.os == 'macOS' && '--features dysflow-ffi/mlx' || '' }}
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked ${{ runner.os == 'macOS' && '--features dysflow-ffi/mlx' || '' }} -- -D warnings
       - name: Clippy (Kokoro au terminal)
         run: cargo clippy -p dysflow --all-targets --features kokoro-onnx --locked -- -D warnings
+      - name: Tests et Clippy de la dictée de l'app (Linux)
+        # La feature dictation lie sherpa-onnx (Parakeet), par les --config
+        # de scripts/sherpa-onnx.sh : sans eux, le script de build de
+        # sherpa-onnx-sys téléchargerait sa propre archive, avec un autre
+        # ONNX Runtime. Les binaires des essais (target/debug/build/…/out/)
+        # ne sont pas à côté de la bibliothèque : leur RUNPATH $ORIGIN
+        # (app/build.rs) n'y mène pas, d'où LD_LIBRARY_PATH pour cargo test
+        # seulement ; le binaire livré, lui, est lancé sans (pas « L'app
+        # livrée démarre sans LD_LIBRARY_PATH »). Le contrôleur de la
+        # dictée passe par ses doublures (FakeEngine, micro factice) : ni
+        # modèle ni micro.
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          PYTHON=python3
+          . scripts/paquet-commun.sh
+          . scripts/sherpa-onnx.sh
+          sherpa_fetch
+          LD_LIBRARY_PATH="$SHERPA_LIB_DIR" cargo test -p dysflow-app --features dictation --locked \
+            --config "$SHERPA_CONFIG_SEARCH" --config "$SHERPA_CONFIG_LIB"
+          cargo clippy -p dysflow-app --features dictation --all-targets --locked \
+            --config "$SHERPA_CONFIG_SEARCH" --config "$SHERPA_CONFIG_LIB" -- -D warnings
+      - name: MSRV de MLX en Rust (Mac)
+        # La feature mlx (mlx-rs, mlx-sys) doit tenir dans les MSRV : 1.88 pour
+        # le cœur, 1.91 pour le moteur de l'app (ffi/). Un échec donne la
+        # version qu'elle demande : la MSRV ne se relève pas dans ce job.
+        if: runner.os == 'macOS'
+        run: |
+          rustup toolchain install 1.88 1.91 --profile minimal --no-self-update
+          cargo +1.88 check -p dysflow --features mlx --locked ||
+            { echo "::error::mlx demande plus que Rust 1.88 (MSRV du cœur) : voir la version requise ci-dessus" >&2; exit 1; }
+          cargo +1.91 check -p dysflow-ffi --features mlx --locked ||
+            { echo "::error::mlx demande plus que Rust 1.91 (MSRV de ffi/) : voir la version requise ci-dessus" >&2; exit 1; }
       - name: Tests d'ONNX Runtime (Windows)
         # Le chargement d'ONNX Runtime par chemin absolu (lot W) : les essais
         # qui demandent la vraie bibliothèque et le modèle sont ignorés.
         if: runner.os == 'Windows'
         run: cargo test -p dysflow --features kokoro-onnx --lib tts::kokoro::onnx --locked
-      - name: Paquet et installation du terminal (ocr, kokoro-onnx)
+      - name: Paquet et installation, terminal et app (ocr, kokoro-onnx, stt-sherpa)
         if: runner.os == 'Linux'
         # install.sh lance package.sh (build --features ocr,kokoro-onnx,
-        # ONNX Runtime vérifié, dysflow-espeak), installe sous PREFIX, puis
-        # vérifie depuis / que le binaire démarre et que Kokoro se charge.
-        run: PREFIX="$RUNNER_TEMP/prefix" ./scripts/install.sh
+        # stt-sherpa, ONNX Runtime vérifié, dysflow-espeak, bibliothèque C de
+        # sherpa-onnx et Silero VAD), installe sous PREFIX, puis vérifie
+        # depuis / que le binaire démarre (bibliothèque C chargée) et que
+        # Kokoro se charge. DYSFLOW_DESKTOP=1 : avec l'app de bureau, comme le
+        # paquet publié (bin/dysflow-app, licences OFL des polices).
+        run: DYSFLOW_DESKTOP=1 PREFIX="$RUNNER_TEMP/prefix" ./scripts/install.sh
+      - name: L'app livrée démarre sans LD_LIBRARY_PATH (Linux)
+        # dysflow-app lié à sherpa-onnx (feature dictation) : son RUNPATH
+        # $ORIGIN (app/build.rs) trouve libsherpa-onnx-c-api.so à côté de
+        # lui. Vérifié sur le binaire installé, depuis / et dans un
+        # environnement vide : ldd sur le vrai fichier (lancé par
+        # `ld.so --list`, ldd prend $ORIGIN dans le chemin donné, sans suivre
+        # le lien : vu faux sous Ubuntu 24.04), aucune bibliothèque
+        # introuvable ; puis --dicter-annuler par le lien
+        # $PREFIX/bin/dysflow-app (exécuté, $ORIGIN y est le vrai dossier, lu
+        # dans /proc/self/exe), qui passe le chargeur dynamique et sort
+        # (code 0) avant GPUI, sans fenêtre ni icône quand aucune instance
+        # ne tourne.
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          app="$RUNNER_TEMP/prefix/bin/dysflow-app"
+          readelf -d "$(readlink -f "$app")" | tee /dev/stderr | grep -E '\((RUNPATH|RPATH)\).*\$ORIGIN'
+          manque=$(cd / && env -i PATH=/usr/bin:/bin ldd "$(readlink -f "$app")" | grep 'not found' || true)
+          if [ -n "$manque" ]; then
+            echo "::error::dysflow-app ne trouve pas ses bibliothèques : $manque" >&2
+            exit 1
+          fi
+          ( cd / && env -i HOME="$HOME" PATH=/usr/bin:/bin "$app" --dicter-annuler )
+      - name: Mise à jour depuis la dernière publication (Linux x86_64)
+        # install.sh de la racine installe la dernière version publiée sur
+        # GitHub, puis met à jour vers le paquet de dist/ (servi en local,
+        # comme GitHub le sert) : --version et --check-kokoro passent, et le
+        # dossier installé est bien le nouveau paquet (dictée comprise).
+        # x86_64 seulement : la logique ne dépend pas de l'architecture, et
+        # chaque passage télécharge la publication (~ la taille du paquet) ;
+        # sur main, les étiquettes v*, à la demande, ou une PR qui touche le
+        # paquet (R49).
+        if: matrix.os == 'ubuntu-24.04' && steps.lourd.outputs.oui == 'true'
+        run: ./scripts/test-mise-a-jour.sh dist
       - name: MinGW-w64 (dysflow-espeak, Windows)
         # espeak-ng 1.52.0 ne se compile pas avec MSVC : build-espeak.sh le
         # construit avec gcc d'MSYS2 (UCRT64). Rien n'est ajouté au PATH :
@@ -112,33 +329,73 @@ jobs:
         shell: bash
         run: |
           command -v unzip
-          ./scripts/package.sh
+          # Avec l'app de bureau (dysflow-app.exe), qu'exige windows-imports.py.
+          DYSFLOW_DESKTOP=1 ./scripts/package.sh
           tmp=$(cygpath -u "$RUNNER_TEMP")
           for name in "Élodie Martin" "Łukasz Gaweł"; do
             dest="$tmp/$name/dysflow"
             rm -rf "$dest"
             mkdir -p "$dest" && unzip -q dist/dysflow-windows-x86_64.zip -d "$dest"
             echo "Depuis $dest :"
+            # --version : dysflow.exe démarre, donc sherpa-onnx-c-api.dll et
+            # onnxruntime.dll se chargent depuis le dossier du paquet.
             for option in --version --check-kokoro; do
               ( cd / && env -u DYSFLOW_ORT_LIB -u DYSFLOW_ESPEAK -u DYSFLOW_ESPEAK_DATA \
                   PATH="/c/Windows/System32:/c/Windows" "$dest/dysflow.exe" "$option" )
             done
+            # dysflow-app.exe (dictée : sherpa-onnx-c-api.dll) démarre aussi :
+            # --dicter-annuler passe le chargeur et sort (code 0) avant GPUI,
+            # sans fenêtre ni icône quand aucune instance ne tourne.
+            ( cd / && env -u DYSFLOW_ORT_LIB -u DYSFLOW_ESPEAK -u DYSFLOW_ESPEAK_DATA \
+                PATH="/c/Windows/System32:/c/Windows" "$dest/dysflow-app.exe" --dicter-annuler )
           done
       - name: Imports des binaires (Windows)
-        # Chaque DLL qu'importent dysflow.exe, onnxruntime.dll, le runtime
-        # Visual C++ joint et dysflow-espeak.exe est dans le paquet ou dans
-        # Windows ; dysflow-espeak.exe n'importe que KERNEL32, ADVAPI32 et le
-        # CRT de Windows (rien de MinGW).
+        # Chaque DLL qu'importent dysflow.exe, onnxruntime.dll,
+        # sherpa-onnx-c-api.dll, le runtime Visual C++ joint et
+        # dysflow-espeak.exe (exigé) est à côté de son binaire ou dans la
+        # liste blanche des DLL de Windows, sous-dossiers compris ;
+        # dysflow-espeak.exe n'importe que KERNEL32, ADVAPI32 et le CRT de
+        # Windows (rien de MinGW).
         if: runner.os == 'Windows'
         shell: bash
         run: python -I scripts/windows-imports.py check dist
-      - name: Modèles de la porte ONNX Runtime (cache)
-        # Silero VAD, Kokoro int8 et sa configuration : empreintes épinglées
-        # dans scripts/ort-gate.sh, qui ne retélécharge pas un fichier juste.
-        uses: actions/cache@v4
+      - name: Phonétisation réelle et coût des lots de 2 Kio (Windows)
+        # Le vrai dysflow-espeak.exe du paquet, par les tubes de Windows et
+        # le fil d'écriture : chaque entrée reçoit ses phonèmes, une entrée
+        # trop longue l'arrête, et le temps d'une requête de 39 Ko en lots de
+        # 2 Kio puis de 8 Kio est affiché (the_cost_of_small_batches).
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          DYSFLOW_ESPEAK="$PWD/dist/dysflow-espeak.exe" DYSFLOW_ESPEAK_DATA="$PWD/dist" \
+            cargo test --workspace --locked --lib tts::kokoro::phonemes::tests::the_ -- --ignored --nocapture --test-threads=1
+      - name: Modèles de Parakeet (cache, bout en bout seulement)
+        # R51 : Parakeet v3 int8 et son échantillon français (≈ 671 Mo),
+        # restaurés seulement quand le bout en bout tourne. Un cache absent
+        # est rempli par le bout en bout lui-même (modeles-epingles.sh).
+        if: (runner.os == 'Windows' || matrix.os == 'ubuntu-24.04') && steps.lourd.outputs.oui == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: target/ort-gate-models
-          key: ort-gate-models-${{ hashFiles('scripts/ort-gate.sh') }}
+          path: ${{ runner.temp }}/modeles/parakeet_tdt_v3
+          key: modeles-parakeet-${{ runner.os }}-${{ runner.arch }}-${{ steps.cles.outputs.parakeet }}
+      - name: Bout en bout depuis le paquet (Linux x86_64, Windows)
+        # Depuis le paquet (sous Windows, l'archive décompressée sous
+        # « Łukasz Gaweł ») : dysflow -o écrit le texte de référence avec
+        # Kokoro, puis --transcribe dicte l'échantillon français de référence
+        # et ce WAV (Parakeet v3 int8, Silero VAD du paquet), WER bornés.
+        # Les modèles des deux caches (Kokoro et Silero : celui de la porte ;
+        # Parakeet : le sien) : liés sous Linux, copiés sous Windows (le
+        # profil du runner). Sur main, les étiquettes v*, à la
+        # demande, ou une PR qui touche le paquet (R49).
+        if: (runner.os == 'Windows' || matrix.os == 'ubuntu-24.04') && steps.lourd.outputs.oui == 'true'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            paquet="$(cygpath -u "$RUNNER_TEMP")/Łukasz Gaweł/dysflow"
+          else
+            paquet=dist
+          fi
+          ./scripts/paquet-bout-en-bout.sh "$paquet" "$MODELS"
       - name: Une seule copie d'ONNX Runtime (Kokoro et sherpa-onnx, lot 1)
         # La porte du lot 1 : examples/ort_single_copy.rs (Clippy compris),
         # compilé avec la bibliothèque C de sherpa-onnx de
@@ -146,6 +403,7 @@ jobs:
         # paquet (target/ort-gate/), à côté de l'ONNX Runtime 1.31 du paquet
         # NuGet. Kokoro int8 parle, Silero VAD y trouve un segment, les deux
         # côtés ont ONNX Runtime 1.31.0, et une seule copie en est chargée.
+        # Ses modèles (Silero, Kokoro) : le cache des essais (MODELS).
         shell: bash
         run: ./scripts/ort-gate.sh
       - name: Porte ONNX Runtime jointe
@@ -176,16 +434,58 @@ jobs:
       - name: Dépendances système
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config cmake clang
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config cmake clang \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev libfreetype-dev
       - name: Chaînes Rust du MSRV
         # 1.88 : rust-version de dysflow (Cargo.toml). 1.91 : le moteur de
-        # l'app (ffi/, cargo-platform 0.3.3 par uniffi).
-        run: rustup toolchain install 1.88 1.91 --profile minimal --no-self-update
+        # l'app (ffi/, cargo-platform 0.3.3 par uniffi). 1.100 : l'app de
+        # bureau (app/, GPUI), qui a son propre plancher.
+        run: rustup toolchain install 1.88 1.91 1.100 --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
+      - name: Clé des archives épinglées (ONNX Runtime, sherpa-onnx)
+        id: archives
+        run: |
+          cle=$(grep -hE '^ *(ORT_VERSION|ORT_SHA256|SHERPA_VERSION|SHERPA_SHA256)=' \
+            scripts/paquet-commun.sh scripts/sherpa-onnx.sh | tr -d '\r ' | git hash-object --stdin)
+          echo "cle=$cle" >> "$GITHUB_OUTPUT"
+      - name: Archives d'ONNX Runtime et de sherpa-onnx (cache)
+        # Le même cache que le job Rust sous Linux x86_64 : sherpa_fetch
+        # ne retélécharge ni le paquet NuGet (≈ 160 Mo) ni sherpa-onnx.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/ort/*.nupkg
+            target/sherpa-onnx/*.tar.bz2
+          key: archives-${{ runner.os }}-${{ runner.arch }}-${{ steps.archives.outputs.cle }}
       - name: dysflow en 1.88, toutes features
-        run: cargo +1.88 check -p dysflow --all-features --all-targets --locked
+        # stt-sherpa avec les --config de scripts/sherpa-onnx.sh, comme le
+        # paquet et la porte : sans eux, le script de build de
+        # sherpa-onnx-sys téléchargerait sa propre archive, avec ONNX Runtime
+        # 1.28.2.
+        run: |
+          PYTHON=python3
+          . scripts/paquet-commun.sh
+          . scripts/sherpa-onnx.sh
+          sherpa_fetch
+          cargo +1.88 check -p dysflow --all-features --all-targets --locked \
+            --config "$SHERPA_CONFIG_SEARCH" --config "$SHERPA_CONFIG_LIB"
       - name: Espace de travail en 1.91
-        run: cargo +1.91 check --workspace --all-targets --locked
+        # Sans dysflow-app : il demande 1.100 (GPUI) ; la MSRV du cœur (1.88)
+        # et celle de ffi/ (1.91) ne changent pas.
+        run: cargo +1.91 check --workspace --exclude dysflow-app --all-targets --locked
+      - name: App de bureau en 1.100
+        # Son rust-version est une promesse : la CI la tient. Un échec donne
+        # la version qu'une dépendance demande ; elle ne se relève pas ici
+        # sans décision.
+        # Avec dictation : sherpa-onnx lié, par les --config de
+        # scripts/sherpa-onnx.sh (sherpa_fetch a rangé l'archive plus haut).
+        run: |
+          PYTHON=python3
+          . scripts/paquet-commun.sh
+          . scripts/sherpa-onnx.sh
+          sherpa_fetch
+          cargo +1.100 check -p dysflow-app --all-targets --features onnx,ocr,dictation --locked \
+            --config "$SHERPA_CONFIG_SEARCH" --config "$SHERPA_CONFIG_LIB"
 
   lint:
     name: Licences et scripts
@@ -196,6 +496,14 @@ jobs:
         run: python3 -I scripts/third-party-rust.py --check
       - name: shellcheck
         run: shellcheck install.sh scripts/*.sh
+      - name: Imports Windows (binaires fabriqués)
+        # La liste blanche de scripts/windows-imports.py, sur des PE32+
+        # fabriqués : sous-dossiers, dysflow-espeak.exe exigé, DLL inconnue.
+        run: python3 -I scripts/test_windows_imports.py
+      - name: Plancher de glibc (ELF fabriqués)
+        # scripts/glibc-max.py, que package.sh lance sur dysflow et
+        # dysflow-app sous Linux : refuse un binaire qui demande plus que 2.39.
+        run: python3 -I scripts/test_glibc_max.py
       - name: langue de install.sh
         run: sh scripts/test-install-lang.sh
 
@@ -217,16 +525,24 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
       - name: Metal Toolchain (noyaux MLX)
+        # DYSFLOW_MLX_CACHE : comme dans le job Rust, sans le macOS de l'hôte
+        # (les noyaux visent macOS 14).
         run: |
           if ! xcrun -sdk macosx metal -v >/dev/null 2>&1; then
             xcodebuild -downloadComponent MetalToolchain
           fi
+          echo "DYSFLOW_MLX_CACHE=mlx-$({ cat scripts/mlx-sources.sh scripts/mlx-sources.cmake; xcodebuild -version; } | shasum -a 256 | cut -c1-12)" >> "$GITHUB_ENV"
       # Garde target/, donc MLX compilé par mlx-sys (CMake, ~4 min) : il ne se
-      # recompile pas d'une exécution à l'autre tant que Cargo.lock ne bouge pas.
-      # ~/.mlx : ses noyaux Metal, que le build ne réécrit pas s'il est en cache.
+      # recompile pas d'une exécution à l'autre tant que la clé ne change pas.
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-directories: ~/.mlx
+          key: ${{ env.DYSFLOW_MLX_CACHE }}
+      - name: Sources épinglées de MLX, en cache
+        # Après rust-cache, pour la même raison que dans le job Rust.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/mlx-sources
+          key: mlx-sources-${{ hashFiles('scripts/mlx-sources.sh') }}
       - name: dysflow-espeak
         run: ./scripts/build-espeak.sh
       - name: Moteur et liaison Swift
@@ -235,18 +551,20 @@ jobs:
         # livrée n'a pas avant le lot 3 (scripts/build-macos.sh la refuse).
         # MLXCoexistenceTests vérifie ainsi la décision « Lot 0 » ; sans
         # DYSFLOW_MLX_RUST, ce test serait sauté : la CI le refuse.
+        # Les noyaux du build en cache : comme dans le job Rust.
         run: |
+          mkdir -p target/mlx-metallib/macos-14.0
+          # build/mlx-sys-HASH jusqu'à cargo 1.99, build/mlx-sys/HASH depuis 1.100.
+          for copie in target/app/build/mlx-sys-*/out/build/lib/mlx.metallib target/app/build/mlx-sys/*/out/build/lib/mlx.metallib; do
+            if [ "$copie" -nt target/mlx-metallib/macos-14.0/mlx.metallib ]; then cp -p "$copie" target/mlx-metallib/macos-14.0/; fi
+          done
           FEATURES=ocr,mlx ./scripts/build-ffi.sh
           grep -qx 'DYSFLOW_FFI_CONDITIONS = DYSFLOW_MLX_RUST' macos/Generated/Link.xcconfig
       - name: Tests de l'app
         # Les tests d'interface (DysflowUITests) pilotent l'app à l'écran et
-        # demandent l'accès Accessibilité : hors CI.
-        working-directory: macos
-        run: |
-          xcodegen generate
-          xcodebuild -project Dysflow.xcodeproj -scheme Dysflow \
-            -destination 'platform=macOS,arch=arm64' -derivedDataPath build/derived \
-            test -only-testing:DysflowTests
+        # demandent l'accès Accessibilité : hors CI. Le script ne lance que
+        # DysflowTests, en headless, comme en local.
+        run: ./scripts/test-macos.sh
       - name: Textes sans français (catalogue)
         # Bloquant : après la compilation des tests (le script lit les
         # .stringsdata de build/derived), même si les tests ont échoué, du

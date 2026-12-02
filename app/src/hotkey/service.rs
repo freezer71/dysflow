@@ -1,0 +1,751 @@
+//! Le service du raccourci de la dictée : il choisit le moyen (le portail
+//! du bureau, la prise directe, sinon la commande `--dicter`), pose de
+//! lui-même la combinaison des réglages, et bascule la dictée à chaque
+//! appui. Échap n'est pris que pendant une dictée, puis rendu aux autres
+//! apps. Le réglage (`set_combo`, `suspend`, `resume`, `choose`) passe par
+//! lui.
+//!
+//! Rien ici ne bloque l'interface : les réglages se lisent, les prises se
+//! font et les écritures s'attendent sur l'exécuteur d'arrière-plan
+//! (Ruling 4). Aucun réveil à vide : chaque tâche attend un appui, un
+//! évènement du portail ou une réponse.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dysflow::reader::settings::{SettingsPatch, SettingsView};
+use gpui::{AppContext as _, AsyncApp, Context, Entity, Subscription, Task, WeakEntity};
+
+use super::hyprland::{hyprland_line, HyprSyntax};
+use super::portal::{PortalCommand, PortalEvent, ShortcutPortal};
+use super::{taken_text, Grab, GrabError, Grabber, Hotkey};
+use crate::dictation::{DictationRequest, DictationRequests};
+use crate::session::Session;
+
+/// La combinaison par défaut, et celle d'un réglage illisible.
+pub const DEFAULT_COMBO: &str = "Ctrl+Alt+D";
+
+/// Les reprises d'une combinaison tout juste lâchée (Ruling 6) : le fil de
+/// la prise précédente la relâche après le signal de son `Drop`.
+const RETRIES: usize = 3;
+const RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Ce qui tient le raccourci.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Means {
+    /// Le portail `GlobalShortcuts` du bureau (Wayland, et X11 qui l'offre).
+    Portal,
+    /// La prise directe : Windows, X11.
+    Grab,
+    /// Rien : la commande `dysflow-app --dicter`, à lier dans le bureau.
+    Command,
+}
+
+/// Le moyen du raccourci. Windows : la prise directe ; Linux : le portail
+/// s'il est là, sinon X11 (`DISPLAY` posé et `WAYLAND_DISPLAY` absent, voir
+/// `x11_session`), sinon la commande.
+pub fn choose_means(os_windows: bool, portal: bool, x11: bool) -> Means {
+    if os_windows {
+        Means::Grab
+    } else if portal {
+        Means::Portal
+    } else if x11 {
+        Means::Grab
+    } else {
+        Means::Command
+    }
+}
+
+/// Une session X11 : `DISPLAY` posé et `WAYLAND_DISPLAY` absent (sous
+/// XWayland, une prise X11 ne verrait que les apps X11).
+pub fn x11_session() -> bool {
+    std::env::var_os("DISPLAY").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_none()
+}
+
+/// Ce que la ligne du raccourci montre.
+#[derive(Clone, PartialEq, Debug)]
+pub enum ShortcutState {
+    /// Le lancement : réglages et portail pas encore lus.
+    Starting,
+    /// Le bureau garde le raccourci ; `trigger` est ce qu'il en dit,
+    /// `None` si rien n'est lié.
+    Portal { trigger: Option<String> },
+    /// La prise directe de `combo` ; `error` dit pourquoi la dernière prise
+    /// a échoué (`combo` reste alors celle d'avant, ou n'est pas tenue).
+    Grab {
+        combo: Hotkey,
+        error: Option<ShortcutError>,
+    },
+    /// Ni portail ni prise : la commande.
+    Command,
+}
+
+/// Pourquoi la dernière prise a échoué : son genre, traduit à chaque
+/// rendu (`message`), dans la langue de l'interface du moment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShortcutError {
+    /// Une autre app tient déjà la combinaison.
+    Taken,
+    /// Toute autre panne ; son détail est allé sur la sortie d'erreur.
+    Failed,
+    /// La nouvelle combinaison refusée, l'ancienne n'a pas pu être reprise :
+    /// rien n'est tenu ; la prochaine reprise la réessaie.
+    Lost,
+}
+
+impl ShortcutError {
+    /// Le texte de la ligne, qui dit quoi faire.
+    pub fn message(self) -> &'static str {
+        match self {
+            ShortcutError::Taken => taken_text(),
+            ShortcutError::Failed => dysflow::tr!(
+                "The shortcut couldn't be set: choose another one",
+                "Le raccourci n'a pas pu être pris : choisissez-en un autre"
+            ),
+            ShortcutError::Lost => dysflow::tr!(
+                "The previous shortcut could not be taken back: choose another one",
+                "L'ancien raccourci n'a pas pu être repris : choisissez-en un autre"
+            ),
+        }
+    }
+}
+
+/// Une demande au portail qui attend sa réponse.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pending {
+    Choose,
+    Rebind,
+}
+
+/// Une opération sur la prise de la combinaison ; chacune attend la
+/// précédente.
+#[derive(Clone, Copy)]
+enum Op {
+    /// Le lancement : la combinaison des réglages.
+    Take,
+    /// Le réglage enregistre `Hotkey`.
+    Set(Hotkey),
+    /// L'enregistreur s'ouvre.
+    Suspend,
+    /// L'enregistreur se ferme sans rien enregistrer.
+    Resume,
+}
+
+/// Le service du raccourci (une entité GPUI), à côté de
+/// `DictationRequests`.
+pub struct ShortcutService {
+    requests: Entity<DictationRequests>,
+    session: Arc<Session>,
+    /// La prise directe : Windows, X11 joignable ; `None` sous Wayland.
+    grabber: Option<Arc<dyn Grabber>>,
+    portal: Arc<dyn ShortcutPortal>,
+    state: ShortcutState,
+    /// La combinaison des réglages (ou celle par défaut).
+    combo: Hotkey,
+    /// Le bureau est Hyprland : la syntaxe de sa config (`portal.hyprland`).
+    hyprland: Option<HyprSyntax>,
+    /// La fenêtre du portail a déjà été proposée une fois (la première
+    /// proposition, jamais refaite d'elle-même).
+    offered: bool,
+    /// Le portail a déjà accepté le raccourci une fois : chaque session le
+    /// relie sans fenêtre (`PortalCommand::Rebind`).
+    bound: bool,
+    /// La prise de `combo`.
+    held: Option<Box<dyn Grab>>,
+    /// L'enregistreur est ouvert : `combo` est lâchée.
+    suspended: bool,
+    /// `combo` a été tenue puis lâchée sans revenir : une reprise refusée
+    /// dit `Lost` ; jamais tenue (prise au lancement), elle dit `Taken`.
+    wanted_back: bool,
+    /// La prise d'Échap, pendant une dictée seulement.
+    escape: Option<Box<dyn Grab>>,
+    /// Une prise d'Échap en cours.
+    escape_pending: bool,
+    /// Le canal des appuis de toutes les prises.
+    pressed: async_channel::Sender<Hotkey>,
+    /// Les demandes au portail ; `None` hors du portail ou une fois parti.
+    commands: Option<async_channel::Sender<PortalCommand>>,
+    /// La demande au portail en attente de sa réponse (Ruling 9 : une à
+    /// la fois).
+    pending: Option<Pending>,
+    /// Un clic sur « Choisir le raccourci… » pendant un `Rebind` : la
+    /// fenêtre suit sa réponse.
+    choose_next: bool,
+    /// La dernière opération sur la prise.
+    work: Option<Task<()>>,
+    _tasks: Vec<Task<()>>,
+    _observed: Subscription,
+}
+
+impl ShortcutService {
+    /// Le service, qui se lance aussitôt : les réglages et `available` du
+    /// portail sont lus en arrière-plan, puis le moyen choisi. `grabber`
+    /// vaut `None` sous Wayland ; sous X11 avec le portail, il sert à Échap.
+    pub fn new(
+        requests: Entity<DictationRequests>,
+        session: Arc<Session>,
+        grabber: Option<Arc<dyn Grabber>>,
+        portal: Arc<dyn ShortcutPortal>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (pressed, presses) = async_channel::unbounded::<Hotkey>();
+        let listen = cx.spawn(async move |this, cx| {
+            while let Ok(combo) = presses.recv().await {
+                let request = if combo == Hotkey::escape() {
+                    DictationRequest::Cancel
+                } else {
+                    DictationRequest::Toggle
+                };
+                if this
+                    .update(cx, |this, cx| this.request(request, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let start = {
+            let session = Arc::clone(&session);
+            let available = portal.available();
+            let hyprland = portal.hyprland();
+            cx.spawn(async move |this, cx| {
+                let settings = cx.background_spawn(async move { session.settings() });
+                let available = cx.background_spawn(available);
+                let hyprland = cx.background_spawn(hyprland);
+                let (settings, available) = (settings.await, available.await);
+                let hyprland = hyprland.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.hyprland = hyprland;
+                    this.started(settings, available, cx)
+                });
+            })
+        };
+        let observed = cx.observe(&requests, |this, _, cx| this.sync_escape(cx));
+        Self {
+            requests,
+            session,
+            grabber,
+            portal,
+            state: ShortcutState::Starting,
+            combo: default_combo(),
+            hyprland: None,
+            offered: false,
+            bound: false,
+            held: None,
+            suspended: false,
+            wanted_back: false,
+            escape: None,
+            escape_pending: false,
+            pressed,
+            commands: None,
+            pending: None,
+            choose_next: false,
+            work: None,
+            _tasks: vec![listen, start],
+            _observed: observed,
+        }
+    }
+
+    pub fn state(&self) -> &ShortcutState {
+        &self.state
+    }
+
+    /// Sous Hyprland, avec le portail : la ligne à ajouter à sa config pour
+    /// la combinaison des réglages. `None` ailleurs.
+    pub fn hyprland_line(&self) -> Option<String> {
+        let syntax = self.hyprland?;
+        matches!(self.state, ShortcutState::Portal { .. })
+            .then(|| hyprland_line(&self.combo, syntax == HyprSyntax::Lua))
+    }
+
+    /// Le bouton de la ligne, avec le portail : la fenêtre du bureau, une à
+    /// la fois.
+    pub fn choose(&mut self, _cx: &mut Context<Self>) {
+        if matches!(self.state, ShortcutState::Portal { .. }) {
+            self.send_choose();
+        }
+    }
+
+    /// La prise directe de `combo` : la nouvelle d'abord, l'ancienne lâchée
+    /// seulement si elle a réussi, puis `dictation_shortcut` enregistré.
+    /// Refusée, l'ancienne reste et `error` le dit.
+    pub fn set_combo(&mut self, combo: Hotkey, cx: &mut Context<Self>) {
+        self.schedule(Op::Set(combo), cx);
+    }
+
+    /// L'enregistreur des réglages s'ouvre : la prise est lâchée, l'appui
+    /// va au champ et non au système.
+    pub fn suspend(&mut self, cx: &mut Context<Self>) {
+        self.schedule(Op::Suspend, cx);
+    }
+
+    /// L'enregistreur se ferme sans rien enregistrer : la prise revient.
+    pub fn resume(&mut self, cx: &mut Context<Self>) {
+        self.schedule(Op::Resume, cx);
+    }
+
+    fn request(&mut self, request: DictationRequest, cx: &mut Context<Self>) {
+        self.requests.update(cx, |r, cx| {
+            r.request(request, cx);
+        });
+    }
+
+    fn started(&mut self, settings: Option<SettingsView>, available: bool, cx: &mut Context<Self>) {
+        let (combo, offered, bound) = match settings {
+            Some(s) => (
+                Hotkey::parse(&s.dictation_shortcut).unwrap_or_else(|_| default_combo()),
+                s.dictation_shortcut_offered,
+                s.dictation_shortcut_bound,
+            ),
+            // Le lecteur n'a pas répondu : aucune fenêtre du bureau sans
+            // savoir si elle a déjà été proposée ; le lien suivra alors ce
+            // que le bureau liste.
+            None => (default_combo(), true, false),
+        };
+        self.combo = combo;
+        self.offered = offered;
+        self.bound = bound;
+        let means = match choose_means(cfg!(windows), available, self.grabber.is_some()) {
+            Means::Grab if self.grabber.is_none() => Means::Command,
+            means => means,
+        };
+        match means {
+            Means::Grab => self.schedule(Op::Take, cx),
+            Means::Portal => {
+                self.state = ShortcutState::Portal { trigger: None };
+                self.start_portal(cx);
+            }
+            Means::Command => self.state = ShortcutState::Command,
+        }
+        self.sync_escape(cx);
+        cx.notify();
+    }
+
+    fn start_portal(&mut self, cx: &mut Context<Self>) {
+        let (events, received) = async_channel::unbounded();
+        let (commands, asked) = async_channel::unbounded();
+        self.commands = Some(commands);
+        let run = cx.background_spawn(self.portal.run(events, asked));
+        let listen = cx.spawn(async move |this, cx| {
+            while let Ok(event) = received.recv().await {
+                if this
+                    .update(cx, |this, cx| this.portal_event(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self._tasks.extend([run, listen]);
+    }
+
+    fn portal_event(&mut self, event: PortalEvent, cx: &mut Context<Self>) {
+        match event {
+            PortalEvent::Ready { trigger } => {
+                if trigger.is_some() || self.bound {
+                    // Déjà accepté une fois (listé par le bureau, ou dit
+                    // par la config quand le bureau ne liste que la
+                    // session) : relié sans fenêtre, sinon KDE ≥ 6.7.4 le
+                    // garde inactif dans cette session.
+                    self.send(PortalCommand::Rebind {
+                        preferred: self.combo,
+                    });
+                } else if !self.offered {
+                    // Rien de lié, et jamais proposé : la fenêtre du
+                    // bureau, une fois dans la vie de la config.
+                    self.offered = true;
+                    self.send_choose();
+                    self.save(
+                        SettingsPatch {
+                            dictation_shortcut_offered: Some(true),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                }
+                self.note_bound(&trigger, cx);
+                self.state = ShortcutState::Portal { trigger };
+            }
+            PortalEvent::Bound { trigger } => {
+                let answered = self.pending.take();
+                if answered == Some(Pending::Rebind) && trigger.is_none() {
+                    // Le bureau avait oublié le raccourci, et sa fenêtre
+                    // est refusée : plus de lien à chaque lancement, sinon
+                    // elle reviendrait toujours. `offered` reste : rien ne
+                    // se rouvre de soi-même, le bouton de la ligne reste.
+                    self.forget_bound(cx);
+                } else {
+                    self.note_bound(&trigger, cx);
+                }
+                self.state = ShortcutState::Portal { trigger };
+                if std::mem::take(&mut self.choose_next) {
+                    self.send_choose();
+                }
+            }
+            PortalEvent::Pressed => self.request(DictationRequest::Toggle, cx),
+            PortalEvent::Failed(reason) => {
+                eprintln!(
+                    "{}",
+                    dysflow::tr!(
+                        en = "dysflow: the desktop shortcut stopped ({})",
+                        fr = "dysflow : le raccourci du bureau s'est arrêté ({})",
+                        reason
+                    )
+                );
+                self.commands = None;
+                self.pending = None;
+                self.choose_next = false;
+                if self.grabber.is_some() {
+                    // Une session X11 : la prise directe prend le relais.
+                    self.state = ShortcutState::Grab {
+                        combo: self.combo,
+                        error: None,
+                    };
+                    self.schedule(Op::Take, cx);
+                } else {
+                    self.state = ShortcutState::Command;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn send_choose(&mut self) {
+        self.send(PortalCommand::Choose {
+            preferred: self.combo,
+        });
+    }
+
+    /// Une demande au portail, une à la fois (Ruling 9) : un lien
+    /// silencieux peut, lui aussi, ouvrir une fenêtre (KDE < 6.4, ou un
+    /// raccourci oublié par le bureau). Un `Choose` pendant un `Rebind`
+    /// suit sa réponse ; pendant une fenêtre ouverte, il ne fait rien.
+    fn send(&mut self, command: PortalCommand) {
+        let kind = match command {
+            PortalCommand::Choose { .. } => Pending::Choose,
+            PortalCommand::Rebind { .. } => Pending::Rebind,
+        };
+        if let Some(pending) = self.pending {
+            if pending == Pending::Rebind && kind == Pending::Choose {
+                self.choose_next = true;
+            }
+            return;
+        }
+        if let Some(commands) = &self.commands {
+            if commands.try_send(command).is_ok() {
+                self.pending = Some(kind);
+            }
+        }
+    }
+
+    /// Le raccourci n'est plus accepté : `dictation_shortcut_bound` repasse
+    /// à faux.
+    fn forget_bound(&mut self, cx: &mut Context<Self>) {
+        if !self.bound {
+            return;
+        }
+        self.bound = false;
+        self.save(
+            SettingsPatch {
+                dictation_shortcut_bound: Some(false),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    /// Un raccourci lié par le bureau, vu pour la première fois :
+    /// `dictation_shortcut_bound` enregistré, pour le relier à chaque
+    /// lancement.
+    fn note_bound(&mut self, trigger: &Option<String>, cx: &mut Context<Self>) {
+        if trigger.is_none() || self.bound {
+            return;
+        }
+        self.bound = true;
+        self.save(
+            SettingsPatch {
+                dictation_shortcut_bound: Some(true),
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    /// Enregistre `patch` sans attendre ; un refus d'écrire va sur la
+    /// sortie d'erreur.
+    fn save(&self, patch: SettingsPatch, cx: &mut Context<Self>) {
+        let reply = self.session.post(move |reader| {
+            reader
+                .update_settings(&patch, Instant::now())
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}"))
+        });
+        cx.background_spawn(async move {
+            if let Some(Err(e)) = reply.wait_unbounded() {
+                eprintln!(
+                    "{}",
+                    dysflow::tr!(
+                        en = "dysflow: the dictation shortcut wasn't saved ({})",
+                        fr = "dysflow : le raccourci de la dictée n'a pas été enregistré ({})",
+                        e
+                    )
+                );
+            }
+        })
+        .detach();
+    }
+
+    /// Échap pris pendant une dictée, lâché sinon. Une prise refusée ne dit
+    /// rien : la croix de la pilule et `--dicter-annuler` restent.
+    fn sync_escape(&mut self, cx: &mut Context<Self>) {
+        let Some(grabber) = self.grabber.clone() else {
+            return;
+        };
+        if !self.requests.read(cx).active() {
+            self.escape = None;
+            return;
+        }
+        if self.escape.is_some() || self.escape_pending {
+            return;
+        }
+        self.escape_pending = true;
+        let pressed = self.pressed.clone();
+        cx.spawn(async move |this, cx| {
+            // Échap vient souvent d'être lâché (une dictée juste finie).
+            let grabbed = grab(grabber, Hotkey::escape(), pressed, true, cx).await;
+            let _ = this.update(cx, |this, cx| {
+                this.escape_pending = false;
+                // La dictée a pu finir entre-temps : la prise part alors.
+                if let Ok(grab) = grabbed {
+                    if this.requests.read(cx).active() {
+                        this.escape = Some(grab);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn schedule(&mut self, op: Op, cx: &mut Context<Self>) {
+        let previous = self.work.take();
+        self.work = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            perform(this, op, cx).await;
+        }));
+    }
+}
+
+fn default_combo() -> Hotkey {
+    Hotkey::parse(DEFAULT_COMBO).expect("la combinaison par défaut se lit")
+}
+
+/// Le genre d'une prise refusée, pour la ligne. Le détail d'une panne va
+/// sur la sortie d'erreur.
+fn error_kind(error: &GrabError) -> ShortcutError {
+    match error {
+        GrabError::Taken => ShortcutError::Taken,
+        GrabError::Failed(_) => {
+            eprintln!("dysflow: {}", error.message());
+            ShortcutError::Failed
+        }
+    }
+}
+
+/// Une prise, faite en arrière-plan (elle attend le fil du système). Avec
+/// `retry`, un `Taken` est repris `RETRIES` fois à `RETRY_DELAY` d'écart
+/// (Ruling 6), puis rendu.
+async fn grab(
+    grabber: Arc<dyn Grabber>,
+    combo: Hotkey,
+    pressed: async_channel::Sender<Hotkey>,
+    retry: bool,
+    cx: &mut AsyncApp,
+) -> Result<Box<dyn Grab>, GrabError> {
+    let mut retries = if retry { RETRIES } else { 0 };
+    loop {
+        let (grabber, pressed) = (Arc::clone(&grabber), pressed.clone());
+        let result = cx
+            .background_spawn(async move { grabber.grab(combo, pressed) })
+            .await;
+        match result {
+            Err(GrabError::Taken) if retries > 0 => {
+                retries -= 1;
+                cx.background_executor().timer(RETRY_DELAY).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Ce qu'une opération demande : la prise de `combo` (reprise si tout juste
+/// lâchée), et si l'enregistreur était ouvert.
+struct Wanted {
+    grabber: Arc<dyn Grabber>,
+    pressed: async_channel::Sender<Hotkey>,
+    combo: Hotkey,
+    retry: bool,
+    suspended: bool,
+}
+
+async fn perform(this: WeakEntity<ShortcutService>, op: Op, cx: &mut AsyncApp) {
+    // Ce qu'il faut prendre, d'après l'état au moment de l'opération (les
+    // précédentes sont finies).
+    let wanted = this.update(cx, |s, cx| {
+        let grabber = s.grabber.clone()?;
+        let pressed = s.pressed.clone();
+        match op {
+            Op::Take => Some(Wanted {
+                grabber,
+                pressed,
+                combo: s.combo,
+                retry: false,
+                suspended: false,
+            }),
+            _ if !matches!(s.state, ShortcutState::Grab { .. }) => None,
+            Op::Suspend => {
+                if s.held.take().is_some() {
+                    s.wanted_back = true;
+                }
+                s.suspended = true;
+                None
+            }
+            // Rien à reprendre : l'enregistreur n'a rien lâché, et la
+            // combinaison est tenue (sinon, ancienne perdue : réessayée).
+            Op::Resume if !s.suspended && s.held.is_some() => None,
+            Op::Resume => Some(Wanted {
+                grabber,
+                pressed,
+                combo: s.combo,
+                retry: true,
+                suspended: true,
+            }),
+            // La même, déjà tenue : rien à reprendre.
+            Op::Set(combo) if combo == s.combo && s.held.is_some() && !s.suspended => {
+                s.state = ShortcutState::Grab { combo, error: None };
+                cx.notify();
+                None
+            }
+            Op::Set(combo) => Some(Wanted {
+                grabber,
+                pressed,
+                // La même, lâchée par l'enregistreur : reprise.
+                retry: combo == s.combo,
+                combo,
+                suspended: s.suspended,
+            }),
+        }
+    });
+    let Ok(Some(wanted)) = wanted else {
+        return;
+    };
+    let Wanted {
+        grabber,
+        pressed,
+        combo,
+        retry,
+        suspended,
+    } = wanted;
+    let result = grab(Arc::clone(&grabber), combo, pressed.clone(), retry, cx).await;
+    let setting = matches!(op, Op::Set(_));
+    let back = this.update(cx, |s, cx| {
+        let old = s.combo;
+        let back = match result {
+            Ok(grab) => {
+                // L'ancienne part ici, après la nouvelle.
+                s.held = Some(grab);
+                s.wanted_back = false;
+                s.suspended = false;
+                s.combo = combo;
+                s.state = ShortcutState::Grab { combo, error: None };
+                if setting {
+                    s.save(
+                        SettingsPatch {
+                            dictation_shortcut: Some(combo.to_string()),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                }
+                false
+            }
+            Err(error) => {
+                let kind = error_kind(&error);
+                s.state = ShortcutState::Grab {
+                    combo: old,
+                    // Une reprise refusée d'une combinaison tenue avant :
+                    // la ligne ne la montre plus comme tenue.
+                    error: Some(if matches!(op, Op::Resume) && s.wanted_back {
+                        ShortcutError::Lost
+                    } else {
+                        kind
+                    }),
+                };
+                // Refusée pendant l'enregistreur : l'ancienne revient.
+                setting && suspended && combo != old
+            }
+        };
+        cx.notify();
+        back.then_some(old)
+    });
+    let Ok(Some(old)) = back else {
+        return;
+    };
+    let result = grab(grabber, old, pressed, true, cx).await;
+    let _ = this.update(cx, |s, cx| {
+        s.suspended = false;
+        match result {
+            Ok(grab) => {
+                s.held = Some(grab);
+                s.wanted_back = false;
+            }
+            // Rien n'est tenu : la ligne le dit (`Lost` si l'ancienne était
+            // tenue avant l'enregistreur), et la prochaine reprise
+            // (`resume`) la réessaie.
+            Err(error) => {
+                let kind = error_kind(&error);
+                s.state = ShortcutState::Grab {
+                    combo: old,
+                    error: Some(if s.wanted_back {
+                        ShortcutError::Lost
+                    } else {
+                        kind
+                    }),
+                };
+            }
+        }
+        cx.notify();
+    });
+}
+
+/// La prise directe de ce système : Windows ; X11 joignable dans une
+/// session X11 ; `None` sous Wayland.
+#[cfg(windows)]
+pub fn system_grabber() -> Option<Arc<dyn Grabber>> {
+    Some(Arc::new(super::windows::SystemGrabber))
+}
+
+/// La prise directe de ce système : Windows ; X11 joignable dans une
+/// session X11 ; `None` sous Wayland.
+#[cfg(target_os = "linux")]
+pub fn system_grabber() -> Option<Arc<dyn Grabber>> {
+    if !x11_session() {
+        return None;
+    }
+    super::x11::SystemGrabber::connect().map(|g| Arc::new(g) as Arc<dyn Grabber>)
+}
+
+/// Le portail des raccourcis de ce système : `Ashpd` sous Linux, aucun
+/// sous Windows.
+#[cfg(target_os = "linux")]
+pub fn system_portal() -> Arc<dyn ShortcutPortal> {
+    Arc::new(super::portal::Ashpd)
+}
+
+/// Le portail des raccourcis de ce système : `Ashpd` sous Linux, aucun
+/// sous Windows.
+#[cfg(windows)]
+pub fn system_portal() -> Arc<dyn ShortcutPortal> {
+    Arc::new(super::portal::NoPortal)
+}

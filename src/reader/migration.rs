@@ -113,7 +113,9 @@ impl Reader {
             let _ = self.save_config();
         }
         let config = self.current_config().clone();
-        let available = models::available_with(self.mlx);
+        // Tout ce qui se charge ici, pas seulement le catalogue : un Kokoro
+        // int8 installé sur un Mac qui calcule aussi MLX est adopté (D7).
+        let available = models::loadable_with(self.mlx);
         let former = former_voice(&config);
         match plan(&config, &available, models::is_installed) {
             Step::Nothing => None,
@@ -209,8 +211,8 @@ impl Reader {
         if self.offer.is_some() {
             return self.accept_offer(now);
         }
-        let available = models::available_with(self.mlx);
-        match models::default_voice_to_install(&available, models::is_installed) {
+        let loadable = models::loadable_with(self.mlx);
+        match models::default_voice_to_install(&loadable, models::is_installed) {
             Some(package) => self.install_voice(package.id),
             None => Ok(()),
         }
@@ -710,6 +712,27 @@ mod tests {
             Ok(Download::fake(package, false))
         };
         r
+    }
+
+    static INJECTED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Les essais de l'app (feature `test-paths`) posent le lancement des
+    /// téléchargements par `set_download_start` : c'est lui, jamais le
+    /// réseau, que l'installation automatique appelle.
+    #[test]
+    fn the_download_start_can_be_injected() {
+        let _guard = models_lock();
+        let mlx = by_id("kokoro_82m_mlx");
+        let _ = models::remove(mlx);
+        let mut r = reader(Config::default());
+        r.set_mlx_compute(true);
+        r.set_download_start(|package| {
+            INJECTED.fetch_add(1, Ordering::SeqCst);
+            Ok(Download::fake(package, false))
+        });
+        r.ensure_default_voice(Instant::now()).unwrap();
+        assert_eq!(INJECTED.load(Ordering::SeqCst), 1);
+        assert_eq!(r.download().map(|d| d.id), Some(mlx.id.to_string()));
     }
 
     #[test]

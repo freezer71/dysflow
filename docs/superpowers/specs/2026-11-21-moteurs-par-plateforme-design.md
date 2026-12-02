@@ -273,6 +273,15 @@ Après le lot 7, `macos/Vendor/KokoroMLX` est vide et supprimé.
 - **Mémoire de Kokoro sur les phrases longues** : pic MLX ~1,44 Go sur
   162 jetons, en Rust comme en Swift (la spec Kokoro annonce 0,68 Go, mesuré
   sur des phrases plus courtes). Touche l'app actuelle.
+- **Canary 180M flash int8 par sherpa-onnx : retiré du lot « modèles du
+  processeur »** (plan `2026-11-29-modeles-processeur.md`, Task 3). Sur 5 s de
+  bruit blanc très faible (0,001), en français, il invente une phrase (« je
+  pense que c'est vrai, » ×13). Cause : sherpa-onnx 2.0.2 force un premier jeton
+  autre que la fin du texte quand l'audio contient du signal
+  (`SelectCanaryFirstToken`, issue #3919). Une phrase inventée est la pire faute
+  pour un public dys, et Parakeet v3 couvre déjà les quatre langues. Il revient
+  quand une sherpa-onnx laisse Canary finir sur son premier jeton, ou expose ce
+  choix (code dans `c295d9b`).
 
 ## Laissé au constructeur
 
@@ -309,6 +318,79 @@ Code jetable, hors dépôt.
 
 Whisper small int8 en segments, 4 fils : 0,5–1,2 s par segment, 2,3 %
 d'erreur de mots.
+
+## Canary : les 21 échecs du cache sur le M5 (2026-11-23)
+
+`CanaryDecoderCacheTests` échoue sur le M5 (macOS 27.2) et passe en CI.
+Le cache n'est pas en cause : MLX calcule en TF32 sur ce GPU.
+
+- **Cause** : avec MLX 0.32.2 (celui de mlx-swift 0.32.3, au même commit
+  que celui de `mlx-sys`), un GPU de génération 17 ou plus (le M5 : `applegpu_g17g`), sous
+  macOS 26.2 ou plus, fait ses produits matriciels Float32 de plus d'une
+  ligne sur les accélérateurs neuronaux (NAX), en TF32 (mantisse de 10
+  bits). C'est le défaut (`MLX_ENABLE_TF32=1`). Une seule ligne (M = 1)
+  reste en vrai Float32. Le test compare donc deux précisions : la suite
+  entière, en TF32, et le pas de un jeton, en Float32. L'écart atteint
+  8,8e-4 à 2,2e-3 pour un seuil de 1e-4 (21 assertions d'écart sur 22 ;
+  argmax toujours identique). L'invite passe : les deux côtés y font un
+  produit de 5 lignes.
+- **Preuve** :
+  - avec `MLX_ENABLE_TF32=0`, les deux tests passent ; l'écart tombe à
+    4,8e-7 ;
+  - sur le processeur, l'écart est de 2,7e-7 et 4,8e-7 ;
+  - sur le GPU en TF32, c'est la suite entière qui s'éloigne du Float32 du
+    processeur (2,4e-3), pas le pas à pas (3,6e-4, hérité de l'invite) ;
+  - un seul produit [5, 32]·[32, 50] sur le GPU : 1,1e-2 d'écart sur la
+    ligne 0 en TF32, 0 sans ; la même ligne seule (M = 1) : 2,9e-6.
+- **La CI** n'a pas de NAX : `macos-26-arm64` (image 20261117.0516,
+  macOS 26.7.2), puce M1 virtualisée d'après GitHub (le journal ne la
+  nomme pas), même mlx-swift 0.32.3. Avec le même défaut TF32 et un macOS
+  assez récent, seule la génération du GPU coupe le NAX.
+- **Le texte ne change pas** : Canary 1b-v2 q8, cache contre suite
+  entière, mêmes jetons et même texte sur les trois audios (français,
+  anglais, 12 s), en TF32 comme sans. Marge minimale entre les deux
+  premiers jetons : 0,38.
+- **Un écart résiduel, expliqué : le décodeur livré calcule en bf16, et le
+  GPU n'arrondit pas aux mêmes endroits selon M = 1 ou M > 1.**
+  Entre cache et suite entière, les logits (~60) s'écartent encore de
+  0,011 à 0,041 sans TF32 (0,024 à 0,048 avec), soit 1,7e-4 à 8e-4 relatif.
+  - Ce n'est pas le TF32 : l'écart reste quand il est coupé.
+  - C'est le bf16 : les poids sont en 8 bits (groupes de 64), mais leurs
+    échelles, les biais et les normes sont en bf16. Les activations du
+    décodeur sont donc en bf16 ; seuls les logits sortent en Float32.
+    Sur le GPU, le pas de un jeton et la suite entière passent par des
+    noyaux différents (produit quantifié d'une ligne ou de plusieurs,
+    attention d'un vecteur ou complète), qui n'arrondissent pas au bf16
+    aux mêmes endroits. L'arrondi du bf16 (2^-9 ≈ 2e-3 relatif) suffit à
+    cet écart.
+  - Preuve : le même décodeur, ses paramètres bf16 passés en Float32 (les
+    poids 8 bits inchangés), sur le GPU sans TF32 : écart de 4,2e-5 à
+    6,1e-5, soit 7e-7 à 1e-6 relatif, avec les mêmes jetons et le même texte.
+    Le cache suit donc la suite entière au Float32 près, dans la vraie
+    configuration.
+  - Sur le processeur, le décodeur bf16 tel que livré, sur les 3 premiers
+    pas de chaque audio (suite imposée, sortie de l'encodeur prise du GPU) :
+    écart de 7,6e-6 à 1,1e-5, soit 1,5e-7 à 2,3e-7 relatif ; passé en
+    Float32, de 6,7e-6 à 1,1e-5. Le processeur n'est mesuré que sur ces
+    3 pas : il lui a fallu 31 min, et plus de 30 min sans finir le premier
+    audio en entier.
+  - Ce n'est donc pas un défaut du cache : c'est l'ordre et la précision
+    des noyaux du GPU en bf16.
+- **Avant cette tâche**, `CanaryDecoderCacheTests` échouait sur le M5
+  (21 échecs) ; il tourne désormais sur le processeur, seuil inchangé
+  (1e-4), et passe sur le M5 (écart ≤ 4,8e-7).
+- **Pour le portage (lot 6)** : la copie Rust de MLX a le même défaut TF32.
+  - Un test qui compare en Float32 deux formes de calcul (M = 1 contre
+    M > 1) doit tourner sur le processeur, ou fixer le TF32, sinon il
+    échoue sur un M5 et passe en CI.
+  - Comparer cache et suite entière sur le vrai modèle en bf16, tel que
+    livré : tolérer 1e-3 relatif au maximum des logits (mesuré jusqu'à
+    8e-4), et exiger les mêmes jetons et le même texte.
+  - Pour un seuil serré (~1e-5 relatif), passer d'abord les paramètres bf16
+    du décodeur en Float32, sans TF32 ou sur le processeur : l'écart mesuré
+    y est de 1e-6 relatif.
+  - La parité Rust contre Swift relève du même bf16 : comparer des jetons et
+    du texte, pas des logits au Float32 près.
 
 ## Décisions
 

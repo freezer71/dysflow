@@ -37,13 +37,74 @@ pub struct AppConfig {
     /// macOS. Choisie, le son n'en sort jamais : retirée, la lecture se met
     /// en pause au lieu de passer aux haut-parleurs.
     pub output_device: String,
+    /// Le micro de la dictée (app de bureau, Linux et Windows), par son nom ;
+    /// vide : celui du système. Débranché, la dictée prend celui du système.
+    pub input_device: String,
+    /// La pilule de la dictée montre le délai et la mémoire du modèle.
+    pub dictation_stats: bool,
+    /// Le raccourci global de la dictée (app de bureau, Linux et Windows),
+    /// écrit `Ctrl+Alt+D`.
+    pub dictation_shortcut: String,
+    /// Le portail du bureau (Linux) a déjà proposé sa fenêtre de raccourci :
+    /// refusée ou fermée, elle ne revient pas à chaque lancement.
+    pub dictation_shortcut_offered: bool,
+    /// Le portail du bureau (Linux) a déjà accepté le raccourci une fois :
+    /// chaque lancement le relie sans fenêtre (KDE ≥ 6.7.4 n'active que
+    /// les raccourcis liés dans la session en cours).
+    pub dictation_shortcut_bound: bool,
+    /// Le modèle de dictée de l'app de bureau (Linux et Windows), par
+    /// l'identifiant de son paquet ; vide (un fichier d'avant ce réglage) :
+    /// Parakeet v3 int8. L'app Mac ne le lit pas.
+    pub dictation_model: String,
+    /// L'apparence de l'app GPUI ; l'app Mac suit le système et l'ignore.
+    pub theme: Theme,
+    /// La langue de l'interface : vide, celle du système ; sinon `fr` ou `en`.
+    pub ui_language: String,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self { keep_voice_minutes: 10, voice_migration: 0, single_voice: false, output_device: String::new() }
+        Self {
+            keep_voice_minutes: 10,
+            voice_migration: 0,
+            single_voice: false,
+            output_device: String::new(),
+            input_device: String::new(),
+            dictation_stats: false,
+            dictation_shortcut: "Ctrl+Alt+D".to_string(),
+            dictation_shortcut_offered: false,
+            dictation_shortcut_bound: false,
+            dictation_model: String::new(),
+            theme: Theme::System,
+            ui_language: String::new(),
+        }
     }
 }
+
+/// L'apparence de l'interface. Une valeur inconnue (écrite à la main, version
+/// plus récente) se lit comme `System`, sans erreur.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl<'de> Deserialize<'de> for Theme {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Ok(match text.trim().to_ascii_lowercase().as_str() {
+            "light" => Theme::Light,
+            "dark" => Theme::Dark,
+            _ => Theme::System,
+        })
+    }
+}
+
+/// Les langues d'interface connues (la valeur de `[app] ui_language`).
+pub const UI_LANGUAGES: [&str; 2] = ["fr", "en"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -278,6 +339,9 @@ impl Config {
             .iter()
             .find(|known| known.eq_ignore_ascii_case(&font))
             .map_or_else(|| defaults.reading.font.clone(), |known| known.to_string());
+        // Une langue d'interface inconnue suit le système.
+        let ui = self.app.ui_language.trim().to_ascii_lowercase();
+        self.app.ui_language = if UI_LANGUAGES.contains(&ui.as_str()) { ui } else { String::new() };
         self.reading.size = finite(self.reading.size, defaults.reading.size)
             .clamp(READING_SIZE_MIN, READING_SIZE_MAX);
         self
@@ -321,6 +385,47 @@ mod tests {
         let text = toml::to_string_pretty(&config).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(config, parsed);
+    }
+
+    #[test]
+    fn an_old_config_without_input_device_reads_with_the_system_microphone() {
+        let parsed: Config = toml::from_str("[app]\noutput_device = \"Casque\"\n").unwrap();
+        assert_eq!(parsed.app.output_device, "Casque");
+        assert_eq!(parsed.app.input_device, "", "vide : le micro du système");
+        assert!(!parsed.app.dictation_stats, "le délai et la mémoire, masqués");
+        let mut config = Config::default();
+        config.app.input_device = "USB".into();
+        config.app.dictation_stats = true;
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn an_old_config_without_a_dictation_model_reads_it_empty() {
+        // Un fichier écrit avant ce lot : vide, l'app GPUI dicte avec
+        // Parakeet v3 int8 (`chosen_dictation`).
+        let parsed: Config = toml::from_str("[app]\ninput_device = \"USB\"\n").unwrap();
+        assert_eq!(parsed.app.dictation_model, "");
+        assert_eq!(AppConfig::default().dictation_model, "");
+        let mut config = Config::default();
+        config.app.dictation_model = "whisper_small_int8".into();
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn an_old_config_without_a_dictation_shortcut_reads_with_ctrl_alt_d() {
+        // Un fichier écrit avant ce lot, sans les deux clés.
+        let parsed: Config = toml::from_str("[app]\noutput_device = \"Casque\"\ninput_device = \"USB\"\n").unwrap();
+        assert_eq!(parsed.app.dictation_shortcut, "Ctrl+Alt+D");
+        assert!(!parsed.app.dictation_shortcut_offered);
+        assert!(!parsed.app.dictation_shortcut_bound);
+        let mut config = Config::default();
+        config.app.dictation_shortcut = "Ctrl+Shift+Space".into();
+        config.app.dictation_shortcut_offered = true;
+        config.app.dictation_shortcut_bound = true;
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
     }
 
     #[test]
@@ -581,5 +686,33 @@ mod tests {
         assert_eq!(read("literata", "99.0").reading.size, 40.0);
         assert_eq!(read("literata", "nan").reading.size, 22.0, "NaN redevient le défaut");
         assert_eq!(read("atkinson", "18.0").reading.size, 18.0, "une valeur sage ne bouge pas");
+    }
+
+    #[test]
+    fn theme_round_trips_through_toml() {
+        let parsed: Config = toml::from_str("[app]\ntheme = \"dark\"\n").unwrap();
+        assert_eq!(parsed.app.theme, Theme::Dark);
+        let saved = toml::to_string(&parsed).unwrap();
+        assert!(saved.contains("theme = \"dark\""), "{saved}");
+        let again: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(again.app.theme, Theme::Dark);
+        assert_eq!(Config::default().app.theme, Theme::System);
+    }
+
+    #[test]
+    fn unknown_theme_falls_back_to_system() {
+        let parsed = toml::from_str::<Config>("[app]\ntheme = \"violet\"\n").expect("pas d'erreur de lecture");
+        assert_eq!(parsed.normalised().app.theme, Theme::System);
+    }
+
+    #[test]
+    fn unknown_ui_language_falls_back_to_system() {
+        let read = |lang: &str| {
+            toml::from_str::<Config>(&format!("[app]\nui_language = \"{lang}\"\n")).unwrap().normalised().app.ui_language
+        };
+        assert_eq!(read("de"), "");
+        assert_eq!(read("fr"), "fr");
+        assert_eq!(read(" EN "), "en");
+        assert_eq!(Config::default().app.ui_language, "");
     }
 }

@@ -15,8 +15,10 @@ use crate::config::Config;
 use crate::doc::DocumentBuilder;
 use crate::tts::{Synthesizer, TtsEngine};
 
+pub mod build;
 pub mod command;
 pub mod data;
+pub mod editable;
 pub mod handle;
 pub mod language;
 pub mod library;
@@ -34,6 +36,9 @@ pub type PlayerFactory = Box<dyn Fn(&str) -> Player>;
 struct Text {
     markdown: String,
     source: String,
+    /// La source telle qu'elle a été donnée, sans empreinte : le texte
+    /// modifié se rouvre sous elle (`editable::editable_source`).
+    origin: String,
     /// Un fichier : sa position se retient d'une ouverture à l'autre.
     identity: bool,
 }
@@ -105,6 +110,24 @@ struct OutputWatch {
 /// environ 2 ms (mesuré sur M5, 14 oct. 2026).
 const OUTPUT_WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
+/// La sonde des sorties d'un lecteur neuf : la vraie, qui énumère les cartes
+/// son (sous Linux, ALSA ouvre chaque PCM, capture comprise).
+#[cfg(not(any(test, feature = "test-paths")))]
+const OUTPUT_PRESENT: fn(&str) -> bool = crate::audio::player::output_present;
+/// Dans les essais des crates qui lient le moteur (feature `test-paths`,
+/// jamais dans un build livré) : aucune sortie n'est jamais branchée.
+#[cfg(all(feature = "test-paths", not(test)))]
+const OUTPUT_PRESENT: fn(&str) -> bool = |_| false;
+/// Sous `cargo test` du moteur, un essai qui l'atteint sans doublure
+/// (`set_output_presence`) échoue au lieu d'ouvrir les cartes son.
+#[cfg(test)]
+const OUTPUT_PRESENT: fn(&str) -> bool = no_real_probe_under_test;
+
+#[cfg(test)]
+fn no_real_probe_under_test(name: &str) -> bool {
+    panic!("un essai a voulu énumérer les vraies sorties audio (« {name} ») : set_output_presence")
+}
+
 impl Reader {
     pub fn new(config: Config, voices: VoiceFactory, players: PlayerFactory, now: Instant) -> Self {
         Self {
@@ -135,7 +158,7 @@ impl Reader {
             start_download: crate::models::Download::start,
             free_space: crate::models::free_space,
             output_watch: None,
-            output_present: crate::audio::player::output_present,
+            output_present: OUTPUT_PRESENT,
         }
     }
 
@@ -188,6 +211,17 @@ impl Reader {
         if let Some(err) = missing {
             app.notify(&crate::tr!(en = "audio output unavailable: {err}", fr = "sortie audio indisponible : {err}"));
         }
+    }
+
+    /// Remplace le lancement des téléchargements de voix : les essais (du
+    /// moteur, ou de l'app par la feature `test-paths`) n'atteignent jamais
+    /// le réseau. Jamais dans un build livré.
+    #[cfg(any(test, feature = "test-paths"))]
+    pub fn set_download_start(
+        &mut self,
+        start: fn(&'static crate::models::ModelPackage) -> anyhow::Result<crate::models::Download>,
+    ) {
+        self.start_download = start;
     }
 
     /// L'app fournit le calcul MLX : le paquet Kokoro MLX est proposé.
@@ -259,9 +293,10 @@ impl Reader {
         Ok(())
     }
 
-    /// Un paquet du catalogue que ce lecteur sait charger.
+    /// Un paquet du catalogue que ce lecteur sait charger, montré ou non
+    /// (un Kokoro int8 installé sur un Mac qui calcule MLX).
     pub fn package(&self, id: &str) -> anyhow::Result<&'static crate::models::ModelPackage> {
-        crate::models::available_with(self.mlx)
+        crate::models::loadable_with(self.mlx)
             .into_iter()
             .find(|p| p.id == id)
             .ok_or_else(|| anyhow::anyhow!(crate::tr!(en = "unknown voice: {id}", fr = "voix inconnue : {id}")))
@@ -322,11 +357,12 @@ impl Reader {
     /// texte : deux sélections ne partagent pas leur position, et le même texte,
     /// recapturé, retrouve la sienne.
     pub fn open_text(&mut self, markdown: &str, source: &str, now: Instant) {
+        let origin = source.to_string();
         let source = format!(
             "{source}:{:016x}",
             crate::source::cache::stable_hash(markdown.as_bytes())
         );
-        self.open(Text { markdown: markdown.to_string(), source, identity: false }, now);
+        self.open(Text { markdown: markdown.to_string(), source, origin, identity: false }, now);
         self.revision += 1;
     }
 
@@ -348,7 +384,7 @@ impl Reader {
                 let _ = self.save_choices();
             }
         }
-        self.open(Text { markdown, source, identity: true }, now);
+        self.open(Text { markdown, origin: source.clone(), source, identity: true }, now);
         if let Some(app) = self.session.as_mut() {
             if let Some(name) = path.file_name() {
                 app.adopt_former_identity(&name.to_string_lossy());

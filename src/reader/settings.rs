@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::config::Effect;
-use crate::config::Config;
+use crate::config::{Config, Theme};
 use crate::doc::{BlockKind, Document};
 use crate::models::{self, Progress};
 
@@ -44,6 +44,18 @@ pub struct SettingsView {
     pub keep_voice_minutes: i64,
     /// La sortie audio choisie ; vide : celle du système.
     pub output_device: String,
+    /// Le micro de la dictée ; vide : celui du système.
+    pub input_device: String,
+    /// La pilule de la dictée montre le délai et la mémoire.
+    pub dictation_stats: bool,
+    /// Le raccourci global de la dictée.
+    pub dictation_shortcut: String,
+    /// Le portail a déjà proposé sa fenêtre de raccourci.
+    pub dictation_shortcut_offered: bool,
+    /// Le portail a déjà accepté le raccourci une fois.
+    pub dictation_shortcut_bound: bool,
+    /// Le modèle de dictée choisi ; vide : Parakeet v3 int8.
+    pub dictation_model: String,
     /// `[voice.per_language]` : la voix de chaque langue (Kokoro).
     pub voices_by_language: BTreeMap<String, String>,
     // [reading], pour l'app seule
@@ -51,6 +63,10 @@ pub struct SettingsView {
     pub reading_font: String,
     /// La taille du texte, en points (14 à 40).
     pub reading_size: f32,
+    // [app], pour l'app GPUI
+    pub theme: Theme,
+    /// Vide : la langue du système.
+    pub ui_language: String,
 }
 
 impl SettingsView {
@@ -75,9 +91,17 @@ impl SettingsView {
             reading_ruler: c.reading.reading_ruler,
             keep_voice_minutes: c.app.keep_voice_minutes,
             output_device: c.app.output_device.clone(),
+            input_device: c.app.input_device.clone(),
+            dictation_stats: c.app.dictation_stats,
+            dictation_shortcut: c.app.dictation_shortcut.clone(),
+            dictation_shortcut_offered: c.app.dictation_shortcut_offered,
+            dictation_shortcut_bound: c.app.dictation_shortcut_bound,
+            dictation_model: c.app.dictation_model.clone(),
             voices_by_language: c.voice.per_language.clone(),
             reading_font: c.reading.font.clone(),
             reading_size: c.reading.size,
+            theme: c.app.theme,
+            ui_language: c.app.ui_language.clone(),
         }
     }
 }
@@ -105,12 +129,20 @@ pub struct SettingsPatch {
     pub reading_ruler: Option<bool>,
     pub keep_voice_minutes: Option<i64>,
     pub output_device: Option<String>,
+    pub input_device: Option<String>,
+    pub dictation_stats: Option<bool>,
+    pub dictation_shortcut: Option<String>,
+    pub dictation_shortcut_offered: Option<bool>,
+    pub dictation_shortcut_bound: Option<bool>,
+    pub dictation_model: Option<String>,
     /// La voix d'une langue : `("en", "am_fenrir")`.
     pub voice_for_language: Option<(String, String)>,
     /// Une voix pour toutes les langues du modèle (Kokoro).
     pub family_voice: Option<String>,
     pub reading_font: Option<String>,
     pub reading_size: Option<f32>,
+    pub theme: Option<Theme>,
+    pub ui_language: Option<String>,
 }
 
 fn set<T: Clone>(slot: &mut T, value: &Option<T>) {
@@ -139,8 +171,16 @@ impl SettingsPatch {
         set(&mut c.reading.reading_ruler, &self.reading_ruler);
         set(&mut c.app.keep_voice_minutes, &self.keep_voice_minutes);
         set(&mut c.app.output_device, &self.output_device);
+        set(&mut c.app.input_device, &self.input_device);
+        set(&mut c.app.dictation_stats, &self.dictation_stats);
+        set(&mut c.app.dictation_shortcut, &self.dictation_shortcut);
+        set(&mut c.app.dictation_shortcut_offered, &self.dictation_shortcut_offered);
+        set(&mut c.app.dictation_shortcut_bound, &self.dictation_shortcut_bound);
+        set(&mut c.app.dictation_model, &self.dictation_model);
         set(&mut c.reading.font, &self.reading_font);
         set(&mut c.reading.size, &self.reading_size);
+        set(&mut c.app.theme, &self.theme);
+        set(&mut c.app.ui_language, &self.ui_language);
         if let Some((language, voice)) = &self.voice_for_language {
             c.voice.per_language.insert(language.clone(), voice.clone());
         }
@@ -262,27 +302,65 @@ pub struct ModelCapabilities {
     pub honoured: Vec<String>,
 }
 
-/// La ligne de la voix de macOS : toujours là, jamais téléchargée.
+/// Les textes de la ligne de la voix du système : sur Mac, la voix de macOS
+/// (`say`), que l'app Swift montre telle quelle ; ailleurs, espeak-ng
+/// (`tts::system`), qui lit s'il est installé.
+#[cfg(target_os = "macos")]
+fn system_voice_texts() -> (&'static str, &'static str, &'static str) {
+    (
+        crate::tr!("macOS voice", "Voix de macOS"),
+        crate::tr!(
+            "The voices installed on this Mac (System Settings › Accessibility › Spoken Content).",
+            "Les voix installées sur ce Mac (Réglages Système › Accessibilité › Contenu énoncé)."
+        ),
+        "Apple",
+    )
+}
+
+/// Windows : `SystemEngine` cherche `espeak-ng` dans le PATH ; rien ne
+/// l'installe (ce n'est pas `dysflow-espeak.exe`, joint pour Kokoro).
+#[cfg(windows)]
+fn system_voice_texts() -> (&'static str, &'static str, &'static str) {
+    (
+        crate::tr!("System voice", "Voix du système"),
+        crate::tr!(
+            "espeak-ng, if it is installed and in the PATH: a robotic voice, without download.",
+            "espeak-ng, s'il est installé et dans le PATH : une voix robotique, sans téléchargement."
+        ),
+        "GPL-3.0 (espeak-ng)",
+    )
+}
+
+#[cfg(all(not(target_os = "macos"), not(windows)))]
+fn system_voice_texts() -> (&'static str, &'static str, &'static str) {
+    (
+        crate::tr!("System voice", "Voix du système"),
+        crate::tr!(
+            "The system's speech synthesis (espeak-ng), when it is installed: a robotic voice, without download.",
+            "La synthèse vocale du système (espeak-ng), quand elle est installée : une voix robotique, sans téléchargement."
+        ),
+        "GPL-3.0 (espeak-ng)",
+    )
+}
+
+/// La ligne de la voix du système : toujours là, jamais téléchargée.
 fn system_voice_row(active: bool) -> VoiceModel {
+    let (name, summary, licenses) = system_voice_texts();
     VoiceModel {
         id: "system".into(),
-        name: crate::tr!("macOS voice", "Voix de macOS").into(),
+        name: name.into(),
         bytes: 0,
         installed: true,
         active,
         recommended: false,
-        summary: crate::tr!(
-            "The voices installed on this Mac (System Settings › Accessibility › Spoken Content).",
-            "Les voix installées sur ce Mac (Réglages Système › Accessibilité › Contenu énoncé)."
-        )
-        .into(),
+        summary: summary.into(),
         family: "system".into(),
         precision: String::new(),
         languages_label: crate::tr!("Depends on the installed voices", "Selon les voix installées").into(),
         languages: vec!["fr".into(), "en".into()],
         pace: crate::tr!("Instant", "Immédiate").into(),
         voices_label: String::new(),
-        licenses: "Apple".into(),
+        licenses: licenses.into(),
         kind: "speech".into(),
         disk_bytes: 0,
         system: true,
@@ -694,6 +772,49 @@ impl Place {
 
 #[cfg(test)]
 mod tests {
+    /// La ligne de la voix du système dit ce qu'elle est : sur Mac, la voix
+    /// de macOS, textes inchangés (l'app Swift les montre) ; ailleurs,
+    /// espeak-ng, jamais « ce Mac » ni « Réglages Système ».
+    #[test]
+    fn the_system_voice_row_names_the_platform_voice() {
+        use crate::i18n::{with_ui_lang, UiLang};
+        for lang in [UiLang::Fr, UiLang::En] {
+            let row = with_ui_lang(lang, || system_voice_row(true));
+            let all = format!("{} {} {}", row.name, row.summary, row.licenses);
+            #[cfg(target_os = "macos")]
+            {
+                assert!(row.name.contains("macOS"), "{all}");
+                assert_eq!(row.licenses, "Apple");
+                assert!(row.summary.contains("Mac"), "{all}");
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                for mac in ["macOS", "Mac", "Apple", "Réglages Système", "System Settings"] {
+                    assert!(!all.contains(mac), "{mac} : {all}");
+                }
+                assert!(row.summary.contains("espeak-ng"), "{all}");
+            }
+            // Windows : la vérité, espeak-ng trouvé dans le PATH ; ni
+            // « composant » ni « paquets » du système.
+            #[cfg(windows)]
+            {
+                assert!(row.summary.contains("PATH"), "{all}");
+                assert!(!all.contains("paquets") && !all.contains("packages"), "{all}");
+            }
+            assert!(row.system && row.installed && row.active);
+        }
+        assert_eq!(with_ui_lang(UiLang::Fr, || system_voice_row(false)).name, {
+            #[cfg(target_os = "macos")]
+            {
+                "Voix de macOS"
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                "Voix du système"
+            }
+        });
+    }
+
     #[test]
     fn switching_to_kokoro_gives_both_languages_one_voice() {
         let mut r = reader_on("");
@@ -802,8 +923,10 @@ mod tests {
     #[test]
     fn the_mlx_package_is_offered_only_once_the_app_provides_the_compute() {
         let mut r = reader();
-        assert!(!r.voices().iter().any(|v| v.id == "kokoro_82m_mlx"));
-        assert!(r.package("kokoro_82m_mlx").is_err());
+        // Sans l'app, seulement si le binaire calcule MLX (feature `mlx`).
+        let rust_mlx = cfg!(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"));
+        assert_eq!(r.voices().iter().any(|v| v.id == "kokoro_82m_mlx"), rust_mlx);
+        assert_eq!(r.package("kokoro_82m_mlx").is_ok(), rust_mlx);
         r.set_mlx_compute(true);
         let mlx = r.voices().into_iter().find(|v| v.id == "kokoro_82m_mlx").expect("proposé");
         assert!(mlx.recommended);
@@ -899,10 +1022,18 @@ mod tests {
             reading_ruler: Some(false),
             keep_voice_minutes: Some(30),
             output_device: Some("Casque".into()),
+            input_device: Some("Micro USB".into()),
+            dictation_stats: Some(true),
+            dictation_shortcut: None,
+            dictation_shortcut_offered: None,
+            dictation_shortcut_bound: None,
+            dictation_model: Some("whisper_small_int8".into()),
             voice_for_language: Some(("en".into(), "am_fenrir".into())),
             family_voice: None,
             reading_font: Some("atkinson".into()),
             reading_size: Some(30.0),
+            theme: None,
+            ui_language: None,
         };
         let expected = SettingsView {
             voice: "F2".into(),
@@ -924,12 +1055,119 @@ mod tests {
             reading_ruler: false,
             keep_voice_minutes: 30,
             output_device: "Casque".into(),
+            input_device: "Micro USB".into(),
+            dictation_stats: true,
+            dictation_shortcut: "Ctrl+Alt+D".into(),
+            dictation_shortcut_offered: false,
+            dictation_shortcut_bound: false,
+            dictation_model: "whisper_small_int8".into(),
             voices_by_language: BTreeMap::from([("en".to_string(), "am_fenrir".to_string())]),
             reading_font: "atkinson".into(),
             reading_size: 30.0,
+            theme: Theme::System,
+            ui_language: String::new(),
         };
         assert_eq!(r.apply_patch(&patch, Instant::now()), expected);
         assert_eq!(r.settings(), expected);
+    }
+
+    #[test]
+    fn the_microphone_and_stats_patch_like_the_output_device() {
+        let mut r = reader();
+        assert_eq!((r.settings().input_device.as_str(), r.settings().dictation_stats), ("", false));
+        let patch = SettingsPatch {
+            input_device: Some("Micro USB".into()),
+            dictation_stats: Some(true),
+            ..Default::default()
+        };
+        let applied = r.apply_patch(&patch, Instant::now());
+        assert_eq!(applied.input_device, "Micro USB");
+        assert!(applied.dictation_stats);
+        assert_eq!(r.config().app.input_device, "Micro USB");
+        assert!(r.config().app.dictation_stats);
+        // Un patch qui ne les nomme pas les laisse.
+        let other = SettingsPatch { output_device: Some("Casque".into()), ..Default::default() };
+        let kept = r.apply_patch(&other, Instant::now());
+        assert_eq!((kept.input_device.as_str(), kept.dictation_stats), ("Micro USB", true));
+        // Ni l'un ni l'autre ne recharge la voix ni ne relit le texte.
+        assert_eq!(
+            effect_of(|c| {
+                c.app.input_device = "Micro USB".into();
+                c.app.dictation_stats = true;
+            }),
+            SettingsEffect::Display
+        );
+    }
+
+    #[test]
+    fn the_dictation_model_patches_like_the_input_device() {
+        let mut r = reader();
+        assert_eq!(r.settings().dictation_model, "", "vide : Parakeet v3 int8");
+        let patch = SettingsPatch { dictation_model: Some("whisper_small_int8".into()), ..Default::default() };
+        let applied = r.apply_patch(&patch, Instant::now());
+        assert_eq!(applied.dictation_model, "whisper_small_int8");
+        assert_eq!(r.config().app.dictation_model, "whisper_small_int8");
+        // Un patch qui ne le nomme pas le laisse.
+        let other = SettingsPatch { input_device: Some("USB".into()), ..Default::default() };
+        assert_eq!(r.apply_patch(&other, Instant::now()).dictation_model, "whisper_small_int8");
+        // La dictée ne recharge pas la voix ni ne relit le texte.
+        assert_eq!(effect_of(|c| c.app.dictation_model = "whisper_small_int8".into()), SettingsEffect::Display);
+    }
+
+    #[test]
+    fn the_dictation_shortcut_patches_like_the_input_device() {
+        let mut r = reader();
+        let v = r.settings();
+        assert_eq!((v.dictation_shortcut.as_str(), v.dictation_shortcut_offered), ("Ctrl+Alt+D", false));
+        let patch = SettingsPatch {
+            dictation_shortcut: Some("Ctrl+Shift+Space".into()),
+            dictation_shortcut_offered: Some(true),
+            ..Default::default()
+        };
+        let applied = r.apply_patch(&patch, Instant::now());
+        assert_eq!(applied.dictation_shortcut, "Ctrl+Shift+Space");
+        assert!(applied.dictation_shortcut_offered);
+        assert_eq!(r.config().app.dictation_shortcut, "Ctrl+Shift+Space");
+        assert!(r.config().app.dictation_shortcut_offered);
+        // Un patch qui ne les nomme pas les laisse.
+        let other = SettingsPatch { output_device: Some("Casque".into()), ..Default::default() };
+        let kept = r.apply_patch(&other, Instant::now());
+        assert_eq!((kept.dictation_shortcut.as_str(), kept.dictation_shortcut_offered), ("Ctrl+Shift+Space", true));
+        // Ni l'un ni l'autre ne recharge la voix ni ne relit le texte.
+        assert_eq!(
+            effect_of(|c| {
+                c.app.dictation_shortcut = "Ctrl+Shift+Space".into();
+                c.app.dictation_shortcut_offered = true;
+            }),
+            SettingsEffect::Display
+        );
+    }
+
+    #[test]
+    fn the_bound_flag_patches_alone() {
+        let mut r = reader();
+        assert!(!r.settings().dictation_shortcut_bound);
+        let patch = SettingsPatch {
+            dictation_shortcut_bound: Some(true),
+            ..Default::default()
+        };
+        let applied = r.apply_patch(&patch, Instant::now());
+        assert!(applied.dictation_shortcut_bound);
+        assert!(r.config().app.dictation_shortcut_bound);
+        // Les deux autres champs du raccourci ne bougent pas.
+        assert_eq!(
+            (applied.dictation_shortcut.as_str(), applied.dictation_shortcut_offered),
+            ("Ctrl+Alt+D", false)
+        );
+        let other = SettingsPatch {
+            dictation_shortcut_offered: Some(true),
+            ..Default::default()
+        };
+        assert!(r.apply_patch(&other, Instant::now()).dictation_shortcut_bound);
+        assert_eq!(
+            effect_of(|c| c.app.dictation_shortcut_bound = true),
+            SettingsEffect::Display
+        );
     }
 
     #[test]
@@ -1350,5 +1588,23 @@ mod tests {
         assert_eq!(applied.reading_size, 18.0);
         assert_eq!(written.reading.font, "openDyslexic");
         assert_eq!(written.reading.size, 18.0);
+    }
+
+    #[test]
+    fn patch_writes_theme_and_ui_language() {
+        let mut r = reader();
+        let applied = r.apply_patch(
+            &SettingsPatch {
+                theme: Some(Theme::Dark),
+                ui_language: Some("en".into()),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        assert_eq!(applied.theme, Theme::Dark);
+        assert_eq!(applied.ui_language, "en");
+        assert_eq!(r.settings(), applied);
+        let unknown = r.apply_patch(&SettingsPatch { ui_language: Some("de".into()), ..Default::default() }, Instant::now());
+        assert_eq!(unknown.ui_language, "");
     }
 }

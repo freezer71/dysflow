@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 42 64" width="42" height="64">
+  <!-- Modifier (pencil) : un crayon fin en biais, sa pointe en bas à gauche. Boîte de 21 × 32 pt (unités : demi-points), l'intitulé suit. -->
+  <g transform="translate(-2 0)">
+  <path d="M6.2 40.2 L20.5 26" stroke="black" stroke-width="3.2"/>
+  <path d="M5.07 39.07 L7.33 41.33 L4.2 42.8 Z" stroke="black" stroke-width="0.6" stroke-linejoin="round"/>
+  <path d="M22 24.1 L23.3 22.8" stroke="black" stroke-width="3" stroke-linecap="round"/>
+  </g>
+</svg>

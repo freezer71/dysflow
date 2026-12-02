@@ -42,6 +42,17 @@ pub enum Runtime {
     KokoroOnnx,
     /// Dictée, dans l'app seulement : calcul MLX côté Swift.
     ParakeetMlx,
+    /// Dictée au terminal : Parakeet par sherpa-onnx et ONNX Runtime
+    /// (feature `stt-sherpa`). Jamais dans l'app, qui n'embarque pas ONNX
+    /// Runtime.
+    ParakeetSherpa,
+    /// Dictée sur le processeur : Whisper (int8) par sherpa-onnx (feature
+    /// `stt-sherpa`). Jamais dans l'app Mac, qui n'embarque pas ONNX Runtime.
+    WhisperSherpa,
+    /// Voix sur le processeur : Piper (VITS) par le TTS hors ligne de
+    /// sherpa-onnx (feature `stt-sherpa`). Les phonèmes viennent de
+    /// `dysflow-espeak`, jamais de `piper-phonemize` (GPL).
+    PiperSherpa,
     /// Dictée, dans l'app seulement : Parakeet en MLX côté Swift, poids de
     /// Phonon (archive `.tar.zst` que l'app lit telle quelle).
     PhononMlx,
@@ -210,6 +221,15 @@ const fn hf(repo: &'static str, revision: &'static str, file: &'static str, byte
     Companion { repo, revision, file, dest: file, bytes }
 }
 
+const WHISPER_SMALL_INT8_REPO: &str = "csukuangfj/sherpa-onnx-whisper-small";
+const WHISPER_SMALL_INT8_REVISION: &str = "8f3c18b358db4d1f2fc1eae49d75cd20989e4309";
+const WHISPER_TURBO_INT8_REPO: &str = "csukuangfj/sherpa-onnx-whisper-turbo";
+const WHISPER_TURBO_INT8_REVISION: &str = "2ca6ff69fc878651b770880507669577ac41c2ff";
+const PIPER_SIWIS_REPO: &str = "csukuangfj/vits-piper-fr_FR-siwis-medium";
+const PIPER_SIWIS_REVISION: &str = "6b956227093bc8f9c05e5549508c4a510e97ef26";
+const PIPER_ALBA_REPO: &str = "csukuangfj/vits-piper-en_GB-alba-medium";
+const PIPER_ALBA_REVISION: &str = "7e469a54c7a4f5bd191cae788e197266e2c9c5ac";
+
 const QWEN3_06B_REPO: &str = "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit";
 const QWEN3_06B_REVISION: &str = "50f45ef0047cde7e84c2ef04326acb8ada2436a7";
 const MAGPIE_REPO: &str = "aufklarer/Magpie-TTS-Multilingual-357M-MLX-8bit";
@@ -244,6 +264,10 @@ const MAGPIE_FILES: &[Companion] = &[
 
 const PARAKEET_V3_REPO: &str = "animaslabs/parakeet-tdt-0.6b-v3-mlx-8bit";
 const PARAKEET_V3_REVISION: &str = "18498133db8b4c8753bf98b3c5b6639b2a791be3";
+/// Parakeet v3 en int8 pour sherpa-onnx : encodeur, décodeur et joint TDT
+/// exportés du `.nemo` par sherpa-onnx, et leur vocabulaire.
+const PARAKEET_V3_INT8_REPO: &str = "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8";
+const PARAKEET_V3_INT8_REVISION: &str = "ed5d745623472f97cfc2e6c2916ee248798fc5a8";
 const PARAKEET_V2_REPO: &str = "mlx-community/parakeet-tdt-0.6b-v2";
 const PARAKEET_V2_REVISION: &str = "8ae155301e23d820d82aa60d24817c900e69e487";
 const NEMOTRON_REPO: &str = "mlx-community/nemotron-3.5-asr-streaming-0.6b-8bit";
@@ -336,6 +360,46 @@ pub const CATALOG: &[ModelPackage] = &[
         licenses: Tr::new("Weights and voices Apache-2.0 · ONNX Runtime MIT · espeak-ng GPL-3.0 (separate program)", "Poids et voix Apache-2.0 · ONNX Runtime MIT · espeak-ng GPL-3.0 (programme séparé)"),
     },
     ModelPackage {
+        id: "piper_fr_siwis_medium",
+        family: "piper_fr_siwis_medium",
+        display_name: Tr::new("Piper · siwis", "Piper · siwis"),
+        description: Tr::new("French voice, computed by the CPU. Word tracking is approximate.", "Voix française, calculée par le processeur. Suivi des mots approché."),
+        precision: Tr::new("fp32", "fp32"),
+        languages: &["fr"],
+        repo: PIPER_SIWIS_REPO,
+        revision: PIPER_SIWIS_REVISION,
+        file: "fr_FR-siwis-medium.onnx",
+        languages_label: Tr::new("French", "Français"),
+        bytes: 63201421,
+        recommended: false,
+        pace: Tr::new("About 25 times faster than speech on an i7-10700K CPU, 4 threads.", "Environ vingt-cinq fois plus vite que la parole sur le processeur d'un i7-10700K, 4 fils."),
+        companions: &[hf(PIPER_SIWIS_REPO, PIPER_SIWIS_REVISION, "tokens.txt", 921)],
+        runtime: Runtime::PiperSherpa,
+        kind: Kind::Speech,
+        voices_label: Tr::new("1 French voice: siwis (female)", "1 voix française : siwis (femme)"),
+        licenses: Tr::new("Trained on SIWIS (CC-BY-4.0, Idiap) · Piper · sherpa-onnx Apache-2.0 · espeak-ng GPL-3.0 (separate program)", "Entraînée sur SIWIS (CC-BY-4.0, Idiap) · Piper · sherpa-onnx Apache-2.0 · espeak-ng GPL-3.0 (programme séparé)"),
+    },
+    ModelPackage {
+        id: "piper_en_gb_alba_medium",
+        family: "piper_en_gb_alba_medium",
+        display_name: Tr::new("Piper · alba", "Piper · alba"),
+        description: Tr::new("English voice, computed by the CPU. Word tracking is approximate.", "Voix anglaise, calculée par le processeur. Suivi des mots approché."),
+        precision: Tr::new("fp32", "fp32"),
+        languages: &["en"],
+        repo: PIPER_ALBA_REPO,
+        revision: PIPER_ALBA_REVISION,
+        file: "en_GB-alba-medium.onnx",
+        languages_label: Tr::new("English", "Anglais"),
+        bytes: 63201430,
+        recommended: false,
+        pace: Tr::new("About 30 times faster than speech on an i7-10700K CPU, 4 threads.", "Environ trente fois plus vite que la parole sur le processeur d'un i7-10700K, 4 fils."),
+        companions: &[hf(PIPER_ALBA_REPO, PIPER_ALBA_REVISION, "tokens.txt", 921)],
+        runtime: Runtime::PiperSherpa,
+        kind: Kind::Speech,
+        voices_label: Tr::new("1 English voice: alba (female)", "1 voix anglaise : alba (femme)"),
+        licenses: Tr::new("Trained on a CSTR dataset (CC BY 4.0) · Piper · sherpa-onnx Apache-2.0 · espeak-ng GPL-3.0 (separate program)", "Entraînée sur un jeu du CSTR (CC BY 4.0) · Piper · sherpa-onnx Apache-2.0 · espeak-ng GPL-3.0 (programme séparé)"),
+    },
+    ModelPackage {
         id: "parakeet_tdt_v3",
         family: "parakeet_tdt_v3",
         display_name: Tr::new("Parakeet v3", "Parakeet v3"),
@@ -365,6 +429,34 @@ pub const CATALOG: &[ModelPackage] = &[
         kind: Kind::Dictation,
         voices_label: Tr::new("", ""),
         licenses: Tr::new("CC-BY-4.0 (weights and code)", "CC-BY-4.0 (poids et code)"),
+    },
+    // Le même modèle pour le terminal (ONNX Runtime), dans le dossier de la
+    // famille : ses fichiers ne portent pas les noms de ceux du MLX.
+    ModelPackage {
+        id: "parakeet_tdt_v3_int8",
+        family: "parakeet_tdt_v3",
+        display_name: Tr::new("Parakeet v3 · int8", "Parakeet v3 · int8"),
+        description: Tr::new("Fast, accurate recognition of twenty-five European languages, on the CPU.", "Reconnaît vite et bien vingt-cinq langues européennes, sur le processeur."),
+        precision: Tr::new("int8", "int8"),
+        languages: &["fr", "en"],
+        repo: PARAKEET_V3_INT8_REPO,
+        revision: PARAKEET_V3_INT8_REVISION,
+        file: "encoder.int8.onnx",
+        languages_label: Tr::new("25 European languages", "25 langues européennes"),
+        bytes: 652_282_294,
+        recommended: true,
+        // Spike du 21 nov. 2026 : 42,6 s lues d'un bloc en 5,4 à 5,9 s ;
+        // découpées aux silences, 7 à 10 fois plus vite que la parole.
+        pace: Tr::new("Seven to ten times faster than speech on an M5 CPU, 4 threads.", "Sept à dix fois plus vite que la parole sur le processeur d'un M5, 4 fils."),
+        companions: &[
+            hf(PARAKEET_V3_INT8_REPO, PARAKEET_V3_INT8_REVISION, "decoder.int8.onnx", 11_845_274),
+            hf(PARAKEET_V3_INT8_REPO, PARAKEET_V3_INT8_REVISION, "joiner.int8.onnx", 6_355_277),
+            hf(PARAKEET_V3_INT8_REPO, PARAKEET_V3_INT8_REVISION, "tokens.txt", 93_939),
+        ],
+        runtime: Runtime::ParakeetSherpa,
+        kind: Kind::Dictation,
+        voices_label: Tr::new("", ""),
+        licenses: Tr::new("CC-BY-4.0 weights (NVIDIA) · sherpa-onnx Apache-2.0 · ONNX Runtime MIT", "Poids CC-BY-4.0 (NVIDIA) · sherpa-onnx Apache-2.0 · ONNX Runtime MIT"),
     },
     ModelPackage {
         id: "phonon_2",
@@ -458,6 +550,32 @@ pub const CATALOG: &[ModelPackage] = &[
         licenses: Tr::new("Apache-2.0", "Apache-2.0"),
     },
     ModelPackage {
+        id: "whisper_small_int8",
+        family: "whisper_small_4bit",
+        display_name: Tr::new("Whisper small · int8", "Whisper small · int8"),
+        description: Tr::new("A good trade-off between size and accuracy, in ninety-nine languages, on the CPU. It writes in the dictation language; on “auto”, in the interface language.", "Un bon compromis entre taille et justesse, en quatre-vingt-dix-neuf langues, sur le processeur ; il écrit dans la langue de la dictée, et en « auto » dans celle de l'interface."),
+        precision: Tr::new("int8", "int8"),
+        languages: &["fr", "en"],
+        repo: WHISPER_SMALL_INT8_REPO,
+        revision: WHISPER_SMALL_INT8_REVISION,
+        file: "small-encoder.int8.onnx",
+        languages_label: Tr::new("99 languages", "99 langues"),
+        bytes: 112442483,
+        recommended: false,
+        // fr.wav (4,97 s) lu sans faute en 0,26 s par seconde d'audio. Pas de
+        // chiffre pour 12 s : la mesure sur un audio répété n'a écrit qu'une
+        // phrase sur deux et demie, elle ne vaut pas pour une vraie dictée.
+        pace: Tr::new("Text appears at each pause: a 5 s sentence is written in 1.3 s on an i7-10700K CPU, 4 threads.", "Le texte arrive à chaque pause : une phrase de 5 s s'écrit en 1,3 s sur le processeur d'un i7-10700K, 4 fils."),
+        companions: &[
+            hf(WHISPER_SMALL_INT8_REPO, WHISPER_SMALL_INT8_REVISION, "small-decoder.int8.onnx", 262226114),
+            hf(WHISPER_SMALL_INT8_REPO, WHISPER_SMALL_INT8_REVISION, "small-tokens.txt", 816730),
+        ],
+        runtime: Runtime::WhisperSherpa,
+        kind: Kind::Dictation,
+        voices_label: Tr::new("", ""),
+        licenses: Tr::new("Apache-2.0 weights (OpenAI) · sherpa-onnx Apache-2.0 · ONNX Runtime MIT", "Poids Apache-2.0 (OpenAI) · sherpa-onnx Apache-2.0 · ONNX Runtime MIT"),
+    },
+    ModelPackage {
         id: "whisper_large_v3_turbo_4bit",
         family: "whisper_large_v3_turbo_4bit",
         display_name: Tr::new("Whisper large-v3-turbo", "Whisper large-v3-turbo"),
@@ -491,6 +609,32 @@ pub const CATALOG: &[ModelPackage] = &[
         kind: Kind::Dictation,
         voices_label: Tr::new("", ""),
         licenses: Tr::new("Apache-2.0", "Apache-2.0"),
+    },
+    ModelPackage {
+        id: "whisper_large_v3_turbo_int8",
+        family: "whisper_large_v3_turbo_4bit",
+        display_name: Tr::new("Whisper large-v3-turbo · int8", "Whisper large-v3-turbo · int8"),
+        description: Tr::new("The most accurate Whisper in the list, at the cost of a heavier download, on the CPU. It writes in the dictation language; on “auto”, in the interface language.", "Le plus juste des Whisper de la liste, au prix d'un téléchargement plus lourd, sur le processeur ; il écrit dans la langue de la dictée, et en « auto » dans celle de l'interface."),
+        precision: Tr::new("int8", "int8"),
+        languages: &["fr", "en"],
+        repo: WHISPER_TURBO_INT8_REPO,
+        revision: WHISPER_TURBO_INT8_REVISION,
+        file: "turbo-encoder.int8.onnx",
+        languages_label: Tr::new("99 languages", "99 langues"),
+        bytes: 674716297,
+        recommended: false,
+        // fr.wav (4,97 s) lu sans faute en 0,28 s par seconde d'audio. Pas de
+        // chiffre pour 3 s (turbo y a bouclé jusqu'au plafond) ni pour 12 s
+        // (l'audio répété n'a été écrit qu'une fois).
+        pace: Tr::new("Text appears at each pause: a 5 s sentence is written in 1.4 s on an i7-10700K CPU, 4 threads.", "Le texte arrive à chaque pause : une phrase de 5 s s'écrit en 1,4 s sur le processeur d'un i7-10700K, 4 fils."),
+        companions: &[
+            hf(WHISPER_TURBO_INT8_REPO, WHISPER_TURBO_INT8_REVISION, "turbo-decoder.int8.onnx", 361080764),
+            hf(WHISPER_TURBO_INT8_REPO, WHISPER_TURBO_INT8_REVISION, "turbo-tokens.txt", 816730),
+        ],
+        runtime: Runtime::WhisperSherpa,
+        kind: Kind::Dictation,
+        voices_label: Tr::new("", ""),
+        licenses: Tr::new("MIT weights (OpenAI) · sherpa-onnx Apache-2.0 · ONNX Runtime MIT", "Poids MIT (OpenAI) · sherpa-onnx Apache-2.0 · ONNX Runtime MIT"),
     },
     ModelPackage {
         id: "canary_1b_v2_q8",
@@ -707,7 +851,10 @@ impl Runtime {
     /// ajouté doit dire le sien.
     pub fn accelerator(self) -> Accelerator {
         match self {
-            Runtime::KokoroOnnx => Accelerator::OrtCpu,
+            Runtime::KokoroOnnx
+            | Runtime::ParakeetSherpa
+            | Runtime::WhisperSherpa
+            | Runtime::PiperSherpa => Accelerator::OrtCpu,
             Runtime::KokoroMlx
             | Runtime::ParakeetMlx
             | Runtime::PhononMlx
@@ -721,45 +868,139 @@ impl Runtime {
             | Runtime::MagpieMlx => Accelerator::Mlx,
         }
     }
+
+    /// Ce binaire sait le calculer : en Rust s'il est porté, sinon par l'app.
+    /// Sans joker : un moteur ajouté, ou porté, doit dire le sien.
+    pub fn loadable(self, app_mlx: bool) -> bool {
+        let rust_mlx = cfg!(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"));
+        match self {
+            // Porté (tâche 3) ; l'app le calcule encore aussi (Swift).
+            Runtime::KokoroMlx => app_mlx || rust_mlx,
+            Runtime::KokoroOnnx => cfg!(feature = "kokoro-onnx"),
+            // L'app Swift n'embarque pas ONNX Runtime ; l'app GPUI le fait avec
+            // la feature `dictation` (`app_mlx` est alors faux).
+            Runtime::ParakeetSherpa | Runtime::WhisperSherpa | Runtime::PiperSherpa => {
+                !app_mlx && cfg!(feature = "stt-sherpa")
+            }
+            // Pas encore portés : seule l'app les calcule (Swift).
+            Runtime::ParakeetMlx
+            | Runtime::PhononMlx
+            | Runtime::WhisperMlx
+            | Runtime::CanaryMlx
+            | Runtime::VoxtralRealtimeMlx
+            | Runtime::NemotronMlx
+            | Runtime::Qwen3AsrMlx
+            | Runtime::CohereMlx
+            | Runtime::Qwen3TtsMlx
+            | Runtime::MagpieMlx => app_mlx,
+        }
+    }
 }
 
 /// Par famille, seulement les paquets du meilleur accélérateur disponible.
-/// Ordre du catalogue.
-pub fn available_for(accelerators: &[Accelerator]) -> Vec<&'static ModelPackage> {
-    let best = |family: &str| {
-        accelerators
-            .iter()
-            .position(|a| CATALOG.iter().any(|p| p.family == family && p.runtime.accelerator() == *a))
+/// Ordre du catalogue. `loadable` écarte d'abord ce que ce binaire ne sait
+/// pas calculer (`Runtime::loadable`) : une famille dont le moteur MLX n'est
+/// pas porté garde ainsi son paquet ONNX.
+pub fn available_for(accelerators: &[Accelerator], loadable: impl Fn(Runtime) -> bool) -> Vec<&'static ModelPackage> {
+    let rank = |p: &ModelPackage| {
+        loadable(p.runtime).then(|| accelerators.iter().position(|a| *a == p.runtime.accelerator())).flatten()
     };
+    let best = |family: &str| CATALOG.iter().filter(|p| p.family == family).filter_map(rank).min();
     CATALOG
         .iter()
-        .filter(|p| {
-            let rank = accelerators.iter().position(|a| *a == p.runtime.accelerator());
-            rank.is_some() && rank == best(p.family)
-        })
+        .filter(|p| rank(p).is_some_and(|r| Some(r) == best(p.family)))
+        .collect()
+}
+
+/// Les paquets de dictée que ces accélérateurs calculent, du meilleur par
+/// famille, que ce binaire sache déjà les charger ou non : `available_for`
+/// sans `Runtime::loadable`. Ce que les réglages d'un système montrent de sa
+/// dictée avant qu'elle n'existe (l'app sans `stt-sherpa` ne charge pas
+/// Parakeet int8). Rien ne se charge ni ne se télécharge.
+pub fn dictation_for(accelerators: &[Accelerator]) -> Vec<&'static ModelPackage> {
+    available_for(accelerators, |_| true)
+        .into_iter()
+        .filter(|p| p.kind == Kind::Dictation)
+        .collect()
+}
+
+/// Tout ce que ce binaire sait charger ici, du meilleur accélérateur au
+/// moins bon, puis dans l'ordre du catalogue : pas seulement ce que le
+/// catalogue montre. Un Kokoro int8 installé sur un Mac en fait partie (D7).
+pub fn loadable_for(accelerators: &[Accelerator], loadable: impl Fn(Runtime) -> bool) -> Vec<&'static ModelPackage> {
+    accelerators
+        .iter()
+        .flat_map(|a| CATALOG.iter().filter(move |p| p.runtime.accelerator() == *a))
+        .filter(|p| loadable(p.runtime))
         .collect()
 }
 
 /// Les paquets installés de la famille, dans l'ordre des accélérateurs : le
 /// repli quand le meilleur ne se charge pas. La liste rend aussi le paquet qui
-/// vient d'échouer, s'il est installé : à exclure par l'appelant (lot 3).
+/// vient d'échouer, s'il est installé : à exclure par l'appelant.
 pub fn fallbacks(
     family: &str,
     accelerators: &[Accelerator],
+    loadable: impl Fn(Runtime) -> bool,
     is_installed: impl Fn(&ModelPackage) -> bool,
 ) -> Vec<&'static ModelPackage> {
-    accelerators
-        .iter()
-        .flat_map(|a| CATALOG.iter().filter(move |p| p.family == family && p.runtime.accelerator() == *a))
-        .filter(|p| is_installed(p))
+    loadable_for(accelerators, loadable)
+        .into_iter()
+        .filter(|p| p.family == family && is_installed(p))
         .collect()
 }
 
+/// Le paquet à charger pour un choix enregistré : lui, sinon un installé de sa famille.
+///
+/// `configured` est l'identifiant du paquet choisi. Il sert dès qu'il est
+/// installé et chargeable ici, même à côté d'un moteur mieux placé (« mêmes
+/// réglages », D7) ; sinon, le premier installé de sa famille dans l'ordre des
+/// accélérateurs (un identifiant MLX lu sous Linux). Un accélérateur forcé
+/// passe avant lui par `forced_choice`. `None` : rien d'installé qui se
+/// charge — le repli ne télécharge jamais rien.
+pub fn resolve(
+    configured: &str,
+    accelerators: &[Accelerator],
+    loadable: impl Fn(Runtime) -> bool,
+    installed: impl Fn(&ModelPackage) -> bool,
+) -> Option<&'static ModelPackage> {
+    let chosen = CATALOG.iter().find(|p| p.id == configured)?;
+    let candidates = fallbacks(chosen.family, accelerators, loadable, installed);
+    candidates.iter().copied().find(|p| p.id == chosen.id).or_else(|| candidates.first().copied())
+}
+
+/// Le paquet qu'un accélérateur forcé (`DYSFLOW_ACCELERATOR`) fait charger
+/// pour la famille de `configured` : le premier installé et chargeable de cet
+/// accélérateur. `None` : rien d'installé pour lui, `resolve` décide.
+pub fn forced_choice(
+    configured: &str,
+    forced: Accelerator,
+    loadable: impl Fn(Runtime) -> bool,
+    installed: impl Fn(&ModelPackage) -> bool,
+) -> Option<&'static ModelPackage> {
+    let chosen = CATALOG.iter().find(|p| p.id == configured)?;
+    fallbacks(chosen.family, &[forced], loadable, installed).into_iter().next()
+}
+
 /// Catalogue restreint à ce que ce binaire sait charger : Kokoro MLX quand
-/// l'app fournit le calcul (`mlx`), et alors jamais le paquet ONNX à côté ;
-/// Kokoro int8 seulement avec la feature `kokoro-onnx`.
+/// l'app fournit le calcul (`mlx`) ou que le binaire le calcule (feature
+/// `mlx`), et alors jamais le paquet ONNX à côté ; Kokoro int8 avec la
+/// feature `kokoro-onnx`.
 pub fn available_with(mlx: bool) -> Vec<&'static ModelPackage> {
-    available_for(&crate::compute::available(mlx))
+    available_for(&crate::compute::available(mlx), |r| r.loadable(mlx))
+}
+
+/// Tout ce que ce lecteur sait charger (`loadable_for`), pour un lecteur dont
+/// l'app fournit (ou non) le calcul MLX.
+pub fn loadable_with(mlx: bool) -> Vec<&'static ModelPackage> {
+    loadable_for(&crate::compute::available(mlx), |r| r.loadable(mlx))
+}
+
+/// Le paquet de la famille `family` dont `model_path` est le fichier
+/// principal : chaque paquet d'une famille a son propre nom de fichier.
+pub fn package_of(family: &str, model_path: &str) -> Option<&'static ModelPackage> {
+    let name = Path::new(model_path.trim()).file_name()?.to_str()?;
+    CATALOG.iter().find(|p| p.family == family && p.file_name() == name)
 }
 
 /// Le catalogue du terminal : sans calcul MLX.
@@ -872,20 +1113,23 @@ pub fn first_installed() -> Option<&'static ModelPackage> {
 /// Comme `first_installed`, pour un lecteur dont l'app fournit (ou non) le
 /// calcul MLX.
 pub fn first_installed_with(mlx: bool) -> Option<&'static ModelPackage> {
-    available_with(mlx).into_iter().find(|p| p.kind == Kind::Speech && is_installed(p))
+    loadable_with(mlx).into_iter().find(|p| p.kind == Kind::Speech && is_installed(p))
 }
 
-/// Le paquet que l'installation automatique télécharge : le Kokoro
-/// recommandé de ce catalogue, quand aucun Kokoro du catalogue n'est
-/// installé. `None` : déjà là, ou pas de Kokoro dans ce binaire.
+/// Le paquet que l'installation automatique télécharge : le premier Kokoro
+/// recommandé de `loadable` (`loadable_with`, du meilleur accélérateur au
+/// moins bon), quand aucun Kokoro de `loadable` n'est installé. `None` : déjà
+/// là, ou pas de Kokoro dans ce binaire.
 ///
 /// Seul compte ce que ce binaire sait charger : un Kokoro int8 posé par le
-/// terminal ne dispense pas l'app (MLX) d'installer le sien.
+/// terminal ne dispense pas l'app (MLX, sans ONNX Runtime) d'installer le
+/// sien ; sur le terminal d'un Mac qui calcule aussi MLX, il reste la voix et
+/// rien ne se télécharge (D7).
 pub fn default_voice_to_install(
-    available: &[&'static ModelPackage],
+    loadable: &[&'static ModelPackage],
     installed: impl Fn(&ModelPackage) -> bool,
 ) -> Option<&'static ModelPackage> {
-    let kokoro: Vec<&'static ModelPackage> = available.iter().copied().filter(|p| p.family == "kokoro").collect();
+    let kokoro: Vec<&'static ModelPackage> = loadable.iter().copied().filter(|p| p.family == "kokoro").collect();
     if kokoro.iter().any(|p| installed(p)) {
         return None;
     }
@@ -900,7 +1144,7 @@ pub fn ensure_default_voice(mlx: bool, running: Option<&Download>) -> Result<Opt
     if running.is_some_and(|d| !d.is_finished()) {
         return Ok(None);
     }
-    match default_voice_to_install(&available_with(mlx), is_installed) {
+    match default_voice_to_install(&loadable_with(mlx), is_installed) {
         Some(package) => Download::start(package).map(Some),
         None => Ok(None),
     }
@@ -1143,9 +1387,11 @@ impl Download {
         }
     }
 
-    /// Un téléchargement sans réseau ni fil, pour les tests.
-    #[cfg(test)]
-    pub(crate) fn fake(package: &'static ModelPackage, finished: bool) -> Self {
+    /// Un téléchargement sans réseau ni fil, pour les tests (du moteur, ou
+    /// de l'app par la feature `test-paths`) : en cours, ou fini si
+    /// `finished`.
+    #[cfg(any(test, feature = "test-paths"))]
+    pub fn fake(package: &'static ModelPackage, finished: bool) -> Self {
         Self {
             package,
             received: Arc::new(AtomicU64::new(0)),
@@ -1236,6 +1482,16 @@ fn fetch_with(
         Resume::At(bytes) => bytes,
         Resume::FromScratch => 0,
     };
+
+    // Sous test, jamais de réseau : seuls les serveurs locaux des tests
+    // (`127.0.0.1`) sont joignables. Refusé avant toute connexion.
+    #[cfg(test)]
+    if !url.starts_with("http://127.0.0.1:") {
+        anyhow::bail!(crate::tr!(
+            en = "tests never reach the network: {url} refused",
+            fr = "les tests n'atteignent jamais le réseau : {url} refusé"
+        ));
+    }
 
     // Un serveur qui ne répond plus ne doit pas figer l'installation : sans
     // délai, `d` restait sans effet et toute autre installation refusée.
@@ -1376,6 +1632,8 @@ pub fn voices_for_family(family: &str) -> &'static [VoiceOption] {
         "kokoro" => KOKORO_VOICES,
         "qwen3_tts_06b_base_8bit" => QWEN3_BASE_VOICES,
         "magpie_tts_357m_8bit" => MAGPIE_VOICES,
+        "piper_fr_siwis_medium" => PIPER_SIWIS_VOICES,
+        "piper_en_gb_alba_medium" => PIPER_ALBA_VOICES,
         _ => &[],
     }
 }
@@ -1419,6 +1677,15 @@ const KOKORO_VOICES: &[VoiceOption] = &[
     VoiceOption { id: "bm_lewis", label: Tr::new("bm_lewis · British, male", "bm_lewis · britannique, homme"), language: "en" },
 ];
 
+/// Une seule voix par paquet Piper (le genre vient de l'usage : la
+/// `MODEL_CARD` du dépôt ne le dit pas).
+const PIPER_SIWIS_VOICES: &[VoiceOption] = &[
+    VoiceOption { id: "siwis", label: Tr::new("siwis · French, female", "siwis · française, femme"), language: "fr" },
+];
+const PIPER_ALBA_VOICES: &[VoiceOption] = &[
+    VoiceOption { id: "alba", label: Tr::new("alba · British, female", "alba · britannique, femme"), language: "en" },
+];
+
 const QWEN3_BASE_VOICES: &[VoiceOption] = &[
     VoiceOption { id: "siwis", label: Tr::new("siwis · French, female, recommended", "siwis · française, femme, recommandée"), language: "fr" },
 ];
@@ -1441,6 +1708,11 @@ fn reads_text(family: &str) -> bool {
         .any(|p| p.family == family && matches!(p.runtime, Runtime::Qwen3TtsMlx | Runtime::MagpieMlx))
 }
 
+/// Les familles des voix Piper (sherpa-onnx, sur le processeur).
+fn is_piper(family: &str) -> bool {
+    CATALOG.iter().any(|p| p.family == family && p.runtime == Runtime::PiperSherpa)
+}
+
 /// Sessions de synthèse qu'une famille demande pour lire d'un trait.
 ///
 /// Une session pèse environ 460 Mo — deux fois le modèle — et s'ouvre après
@@ -1454,6 +1726,8 @@ pub fn sessions_for_family(family: &str) -> u32 {
         // Kokoro, Qwen3 et Magpie calculent en série sous un seul verrou MLX :
         // une session.
         f if f == "kokoro" || reads_text(f) => 1,
+        // Piper : un `OfflineTts` sous un verrou (4 fils au plus).
+        f if is_piper(f) => 1,
         // Les familles inconnues sont supposées lentes et parallélisables, la
         // synthèse en avance valant mieux qu'un silence ; jamais plus d'une
         // session pour deux cœurs, pour que la lecture garde les siens.
@@ -1471,6 +1745,8 @@ pub fn honoured_options(family: &str) -> &'static [&'static str] {
         // Kokoro, Qwen3, Magpie : la voix et la langue ; la vitesse
         // s'applique au son.
         f if f == "kokoro" || reads_text(f) => &["voice", "language"],
+        // Piper : une voix, dans la langue de son modèle.
+        f if is_piper(f) => &["voice"],
         // Famille inconnue : on n'affirme rien, tout est présenté comme possible.
         _ => &[],
     }
@@ -1625,19 +1901,371 @@ mod tests {
     #[test]
     fn each_family_shows_only_its_best_accelerator() {
         use crate::compute::Accelerator;
-        let ids: Vec<_> = super::available_for(&[Accelerator::Mlx, Accelerator::OrtCpu]).iter().map(|p| p.id).collect();
+        let ids: Vec<_> = super::available_for(&[Accelerator::Mlx, Accelerator::OrtCpu], |_| true).iter().map(|p| p.id).collect();
         assert!(ids.contains(&"kokoro_82m_mlx") && !ids.contains(&"kokoro_82m_int8"));
-        let ids: Vec<_> = super::available_for(&[Accelerator::OrtCpu]).iter().map(|p| p.id).collect();
-        assert_eq!(ids, vec!["kokoro_82m_int8"]);
+        let ids: Vec<_> = super::available_for(&[Accelerator::OrtCpu], |_| true).iter().map(|p| p.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "kokoro_82m_int8",
+                "piper_fr_siwis_medium",
+                "piper_en_gb_alba_medium",
+                "parakeet_tdt_v3_int8",
+                "whisper_small_int8",
+                "whisper_large_v3_turbo_int8",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_cpu_dictation_is_the_int8_models_even_when_this_binary_cannot_load_them() {
+        use crate::compute::Accelerator;
+        let ids: Vec<_> = super::dictation_for(&[Accelerator::OrtCpu]).iter().map(|p| p.id).collect();
+        assert_eq!(ids, CPU_DICTATION);
+        assert!(super::dictation_for(&[]).is_empty());
     }
 
     #[test]
     fn fallback_lists_only_installed_packages_of_the_family_in_order() {
         use crate::compute::Accelerator;
-        let order = super::fallbacks("kokoro", &[Accelerator::Mlx, Accelerator::OrtCpu], |p| p.id == "kokoro_82m_int8");
+        let order = super::fallbacks("kokoro", &[Accelerator::Mlx, Accelerator::OrtCpu], |_| true, |p| p.id == "kokoro_82m_int8");
         assert_eq!(order.iter().map(|p| p.id).collect::<Vec<_>>(), vec!["kokoro_82m_int8"]);
-        let both = super::fallbacks("kokoro", &[Accelerator::Mlx, Accelerator::OrtCpu], |_| true);
+        let both = super::fallbacks("kokoro", &[Accelerator::Mlx, Accelerator::OrtCpu], |_| true, |_| true);
         assert_eq!(both.iter().map(|p| p.id).collect::<Vec<_>>(), vec!["kokoro_82m_mlx", "kokoro_82m_int8"]);
+    }
+
+    /// Le terminal d'un Mac qui calcule Kokoro en Rust (MLX et ONNX
+    /// Runtime) : seuls les deux Kokoro y sont portés.
+    fn mac_terminal(runtime: Runtime) -> bool {
+        matches!(runtime, Runtime::KokoroMlx | Runtime::KokoroOnnx)
+    }
+
+    const MAC: [crate::compute::Accelerator; 2] = [crate::compute::Accelerator::Mlx, crate::compute::Accelerator::OrtCpu];
+    const LINUX: [crate::compute::Accelerator; 1] = [crate::compute::Accelerator::OrtCpu];
+
+    fn ids(packages: &[&'static ModelPackage]) -> Vec<&'static str> {
+        packages.iter().map(|p| p.id).collect()
+    }
+
+    #[test]
+    fn the_app_still_sees_the_same_fifteen_packages() {
+        use crate::compute::Accelerator;
+        // L'app fournit le calcul : tout est chargeable, avec ou sans ONNX
+        // Runtime dans le binaire, avec ou sans MLX Rust.
+        assert_eq!(ids(&available_for(&[Accelerator::Mlx], |r| r.loadable(true))), BEFORE_LOT_2_MAC_IDS);
+        assert_eq!(ids(&available_for(&MAC, |r| r.loadable(true))), BEFORE_LOT_2_MAC_IDS);
+        assert_eq!(ids(&available_with(true)), BEFORE_LOT_2_MAC_IDS);
+    }
+
+    #[test]
+    fn the_mac_terminal_shows_only_ported_mlx_runtimes() {
+        let rust_mlx = cfg!(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"));
+        assert_eq!(Runtime::KokoroMlx.loadable(false), rust_mlx, "Kokoro MLX : porté (tâche 3)");
+        for runtime in [Runtime::Qwen3TtsMlx, Runtime::MagpieMlx, Runtime::WhisperMlx, Runtime::ParakeetMlx] {
+            assert!(!runtime.loadable(false), "{runtime:?} : pas encore porté");
+            assert!(runtime.loadable(true), "{runtime:?} : calculé par l'app");
+        }
+        let shown = ids(&available_for(&MAC, |r| r.loadable(false)));
+        assert_eq!(shown.contains(&"kokoro_82m_mlx"), rust_mlx);
+        for id in ["qwen3_tts_06b_base_8bit", "magpie_tts_357m_8bit", "whisper_small_4bit"] {
+            assert!(!shown.contains(&id), "{id} : pas au terminal");
+        }
+        // La même chose, chargeabilité passée par le test.
+        assert_eq!(ids(&available_for(&MAC, mac_terminal)), vec!["kokoro_82m_mlx"]);
+    }
+
+    #[test]
+    fn an_unported_best_engine_gives_way_to_a_loadable_one() {
+        // Kokoro : deux paquets ; son moteur MLX supposé non porté.
+        let shown = available_for(&MAC, |r| r != Runtime::KokoroMlx);
+        let kokoro: Vec<_> = shown.iter().filter(|p| p.family == "kokoro").map(|p| p.id).collect();
+        assert_eq!(kokoro, vec!["kokoro_82m_int8"], "filtré après le choix du meilleur, Kokoro n'aurait plus rien");
+        let installed = fallbacks("kokoro", &MAC, |r| r != Runtime::KokoroMlx, |_| true);
+        assert_eq!(ids(&installed), vec!["kokoro_82m_int8"]);
+        assert_eq!(
+            resolve("kokoro_82m_mlx", &MAC, |r| r != Runtime::KokoroMlx, |_| true).map(|p| p.id),
+            Some("kokoro_82m_int8")
+        );
+    }
+
+    #[test]
+    fn an_installed_int8_on_a_mac_is_kept_and_nothing_downloads() {
+        let int8 = |p: &ModelPackage| p.id == "kokoro_82m_int8";
+        let loadable = loadable_for(&MAC, mac_terminal);
+        assert_eq!(default_voice_to_install(&loadable, int8), None, "D7 : pas les 327 Mo du MLX");
+        assert_eq!(resolve("kokoro_82m_int8", &MAC, mac_terminal, int8).map(|p| p.id), Some("kokoro_82m_int8"));
+        // Rien d'installé : c'est le meilleur qui s'installe.
+        assert_eq!(default_voice_to_install(&loadable, |_| false).map(|p| p.id), Some("kokoro_82m_mlx"));
+    }
+
+    #[test]
+    fn an_mlx_choice_read_on_linux_resolves_to_its_family() {
+        let int8 = |p: &ModelPackage| p.id == "kokoro_82m_int8";
+        // Les poids MLX copiés d'un Mac ne s'y chargent pas, même présents.
+        let both = |p: &ModelPackage| p.family == "kokoro";
+        assert_eq!(resolve("kokoro_82m_mlx", &LINUX, |_| true, int8).map(|p| p.id), Some("kokoro_82m_int8"));
+        assert_eq!(resolve("kokoro_82m_mlx", &LINUX, |_| true, both).map(|p| p.id), Some("kokoro_82m_int8"));
+    }
+
+    #[test]
+    fn an_mlx_choice_with_nothing_installed_downloads_nothing() {
+        assert_eq!(resolve("kokoro_82m_mlx", &LINUX, |_| true, |_| false), None);
+        assert_eq!(resolve("kokoro_82m_mlx", &MAC, mac_terminal, |_| false), None);
+        assert_eq!(resolve("n-existe-pas", &MAC, |_| true, |_| true), None);
+    }
+
+    /// Le terminal sous Linux ou Windows, construit avec `stt-sherpa` : ONNX
+    /// Runtime seul.
+    fn sherpa_terminal(runtime: Runtime) -> bool {
+        matches!(
+            runtime,
+            Runtime::KokoroOnnx
+                | Runtime::ParakeetSherpa
+                | Runtime::WhisperSherpa
+                | Runtime::PiperSherpa
+        )
+    }
+
+    /// Les moteurs de dictée et de voix de sherpa-onnx : jamais dans l'app.
+    fn is_sherpa(runtime: Runtime) -> bool {
+        matches!(
+            runtime,
+            Runtime::ParakeetSherpa | Runtime::WhisperSherpa | Runtime::PiperSherpa
+        )
+    }
+
+    const CPU_DICTATION: [&str; 3] = ["parakeet_tdt_v3_int8", "whisper_small_int8", "whisper_large_v3_turbo_int8"];
+
+    /// Le terminal d'un Mac avec `stt-sherpa` : Kokoro des deux côtés, la
+    /// dictée par sherpa-onnx tant que Parakeet MLX n'est pas porté.
+    fn mac_terminal_with_sherpa(runtime: Runtime) -> bool {
+        mac_terminal(runtime) || sherpa_terminal(runtime)
+    }
+
+    fn dictation_ids(packages: &[&'static ModelPackage]) -> Vec<&'static str> {
+        packages.iter().filter(|p| p.kind == Kind::Dictation).map(|p| p.id).collect()
+    }
+
+    #[test]
+    fn linux_and_windows_see_the_cpu_dictation_models() {
+        for runtime in [Runtime::ParakeetSherpa, Runtime::WhisperSherpa, Runtime::PiperSherpa] {
+            assert_eq!(runtime.accelerator(), crate::compute::Accelerator::OrtCpu, "{runtime:?}");
+            assert_eq!(runtime.loadable(false), cfg!(feature = "stt-sherpa"), "{runtime:?}");
+            assert!(!runtime.loadable(true), "{runtime:?} : l'app n'embarque pas ONNX Runtime");
+        }
+        assert_eq!(dictation_ids(&available_for(&LINUX, sherpa_terminal)), CPU_DICTATION);
+        // Même chargeable partout (l'app), aucun paquet MLX n'a d'ONNX
+        // Runtime : seuls les paquets du processeur restent.
+        assert_eq!(dictation_ids(&available_for(&LINUX, |_| true)), CPU_DICTATION);
+        assert_eq!(dictation_ids(&loadable_for(&LINUX, sherpa_terminal)), CPU_DICTATION);
+    }
+
+    #[test]
+    fn the_cpu_packages_are_pinned_with_their_sizes() {
+        for (id, main, total) in [
+            ("whisper_small_int8", "small-encoder.int8.onnx", 375_485_327),
+            ("whisper_large_v3_turbo_int8", "turbo-encoder.int8.onnx", 1_036_613_791),
+            ("piper_fr_siwis_medium", "fr_FR-siwis-medium.onnx", 63_202_342),
+            ("piper_en_gb_alba_medium", "en_GB-alba-medium.onnx", 63_202_351),
+        ] {
+            let p = package(id);
+            assert_eq!(p.file, main, "{id}");
+            assert_eq!(p.total_bytes(), total, "{id}");
+            assert_eq!(p.revision.len(), 40, "{id}");
+            assert!(p.repo.starts_with("csukuangfj/"), "{id}");
+            assert!(p.companions.iter().all(|c| c.repo == p.repo && c.revision == p.revision), "{id}");
+            assert!(p.companions.iter().all(|c| c.dest == c.file), "{id}");
+            assert!(!p.recommended, "{id}");
+            assert!(is_sherpa(p.runtime), "{id}");
+        }
+        assert_eq!(package("whisper_small_int8").runtime, Runtime::WhisperSherpa);
+        assert_eq!(package("piper_en_gb_alba_medium").runtime, Runtime::PiperSherpa);
+    }
+
+    #[test]
+    fn whisper_int8_shares_the_folder_of_its_mlx_sibling_without_a_clash() {
+        for (int8, mlx) in [
+            ("whisper_small_int8", "whisper_small_4bit"),
+            ("whisper_large_v3_turbo_int8", "whisper_large_v3_turbo_4bit"),
+        ] {
+            let (int8, mlx) = (package(int8), package(mlx));
+            assert_eq!(int8.family, mlx.family);
+            fn names(p: &'static ModelPackage) -> Vec<&'static str> {
+                std::iter::once(p.file_name()).chain(p.companions.iter().map(|c| c.dest)).collect()
+            }
+            let (a, b) = (names(int8), names(mlx));
+            assert!(a.iter().all(|n| !b.contains(n)), "{a:?} / {b:?}");
+        }
+    }
+
+    #[test]
+    fn each_piper_voice_is_its_own_family_with_one_voice() {
+        for (id, voice, language) in [
+            ("piper_fr_siwis_medium", "siwis", "fr"),
+            ("piper_en_gb_alba_medium", "alba", "en"),
+        ] {
+            let p = package(id);
+            assert_eq!((p.family, p.kind), (id, Kind::Speech));
+            let voices = voices_for_family(id);
+            assert_eq!(voices.len(), 1, "{id}");
+            assert_eq!((voices[0].id, voices[0].language), (voice, language), "{id}");
+            assert_eq!(sessions_for_family(id), 1, "{id}");
+            assert_eq!(honoured_options(id), ["voice"], "{id}");
+            assert!(p.description.get().contains("Suivi des mots approché"), "{id}");
+            assert_eq!(p.languages, [language], "{id}");
+        }
+    }
+
+    #[test]
+    fn the_mac_terminal_sees_parakeet_int8_until_the_mlx_port() {
+        assert!(!Runtime::ParakeetMlx.loadable(false), "Parakeet MLX : pas encore porté");
+        let shown = available_for(&MAC, mac_terminal_with_sherpa);
+        assert_eq!(dictation_ids(&shown), CPU_DICTATION);
+        // Le port de Parakeet fait (supposé, v2 compris) : son MLX passe
+        // devant, l'int8 ne se montre plus ; Whisper, lui, n'a pas de
+        // port : ses int8 restent.
+        let ported = |r: Runtime| mac_terminal_with_sherpa(r) || r == Runtime::ParakeetMlx;
+        assert_eq!(
+            dictation_ids(&available_for(&MAC, ported)),
+            vec!["parakeet_tdt_v3", "whisper_small_int8", "whisper_large_v3_turbo_int8", "parakeet_tdt_v2"]
+        );
+    }
+
+    #[test]
+    fn an_mlx_choice_resolves_to_installed_parakeet_int8() {
+        let int8 = |p: &ModelPackage| p.id == "parakeet_tdt_v3_int8";
+        // Les poids MLX copiés d'un Mac ne se chargent pas, même présents.
+        let both = |p: &ModelPackage| p.family == "parakeet_tdt_v3";
+        assert_eq!(resolve("parakeet_tdt_v3", &LINUX, sherpa_terminal, int8).map(|p| p.id), Some("parakeet_tdt_v3_int8"));
+        assert_eq!(resolve("parakeet_tdt_v3", &LINUX, sherpa_terminal, both).map(|p| p.id), Some("parakeet_tdt_v3_int8"));
+        assert_eq!(resolve("parakeet_tdt_v3", &MAC, mac_terminal_with_sherpa, both).map(|p| p.id), Some("parakeet_tdt_v3_int8"));
+        // R34 : l'int8 enregistré, installé et chargeable, reste le choix.
+        let ported = |r: Runtime| mac_terminal_with_sherpa(r) || r == Runtime::ParakeetMlx;
+        assert_eq!(resolve("parakeet_tdt_v3_int8", &MAC, ported, both).map(|p| p.id), Some("parakeet_tdt_v3_int8"));
+        // Le repli ne télécharge rien.
+        assert_eq!(resolve("parakeet_tdt_v3", &LINUX, sherpa_terminal, |_| false), None);
+    }
+
+    #[test]
+    fn the_app_never_sees_a_sherpa_package() {
+        let app = |r: Runtime| r.loadable(true);
+        for (name, list) in [
+            ("available_with", available_with(true)),
+            ("loadable_with", loadable_with(true)),
+            ("available_for", available_for(&MAC, app)),
+            ("loadable_for", loadable_for(&MAC, app)),
+        ] {
+            assert!(list.iter().all(|p| !is_sherpa(p.runtime)), "{name} : {:?}", ids(&list));
+        }
+        assert_eq!(ids(&available_with(true)), BEFORE_LOT_2_MAC_IDS);
+        // Un int8 posé par le terminal n'est jamais chargé par l'app.
+        let both = |p: &ModelPackage| p.family == "parakeet_tdt_v3";
+        assert_eq!(resolve("parakeet_tdt_v3_int8", &MAC, app, both).map(|p| p.id), Some("parakeet_tdt_v3"));
+        assert_eq!(resolve("parakeet_tdt_v3_int8", &MAC, app, |p| p.id == "parakeet_tdt_v3_int8"), None);
+    }
+
+    #[test]
+    fn removing_one_parakeet_keeps_the_other_in_the_same_folder() {
+        let root = scratch("partage-parakeet");
+        let (mlx, int8) = (package("parakeet_tdt_v3"), package("parakeet_tdt_v3_int8"));
+        sparse(&root, mlx, true);
+        sparse(&root, int8, true);
+        let folder = root.join("parakeet_tdt_v3");
+        assert_eq!(main_path_in(&root, mlx).parent(), Some(folder.as_path()));
+        assert_eq!(main_path_in(&root, int8).parent(), Some(folder.as_path()));
+        assert!(is_installed_in(&root, mlx) && is_installed_in(&root, int8));
+        remove_in(&root, int8).unwrap();
+        assert!(is_installed_in(&root, mlx), "le MLX garde ses fichiers");
+        assert!(!has_files_in(&root, int8), "plus rien de l'int8");
+        sparse(&root, int8, true);
+        remove_in(&root, mlx).unwrap();
+        assert!(is_installed_in(&root, int8), "l'int8 garde les siens");
+        assert!(!has_files_in(&root, mlx));
+        remove_in(&root, int8).unwrap();
+        assert!(!folder.exists(), "dossier de famille retiré");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn parakeet_int8_is_pinned_to_the_sherpa_package() {
+        let int8 = package("parakeet_tdt_v3_int8");
+        assert_eq!(int8.family, "parakeet_tdt_v3");
+        assert_eq!(int8.kind, Kind::Dictation);
+        assert_eq!(int8.runtime, Runtime::ParakeetSherpa);
+        assert!(int8.recommended);
+        assert!(int8.licenses.get().contains("CC-BY-4.0"));
+        assert_eq!(int8.repo, "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8");
+        assert_eq!(int8.revision, "ed5d745623472f97cfc2e6c2916ee248798fc5a8");
+        let files: Vec<(&str, u64)> =
+            std::iter::once((int8.file, int8.bytes)).chain(int8.companions.iter().map(|c| (c.file, c.bytes))).collect();
+        assert_eq!(
+            files,
+            [
+                ("encoder.int8.onnx", 652_282_294),
+                ("decoder.int8.onnx", 11_845_274),
+                ("joiner.int8.onnx", 6_355_277),
+                ("tokens.txt", 93_939),
+            ]
+        );
+        assert!(int8.companions.iter().all(|c| c.dest == c.file));
+        assert_eq!(
+            int8.url(),
+            "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/ed5d745623472f97cfc2e6c2916ee248798fc5a8/encoder.int8.onnx"
+        );
+    }
+
+    #[test]
+    fn a_configured_package_that_loads_is_kept() {
+        let all = |_: &ModelPackage| true;
+        assert_eq!(resolve("kokoro_82m_mlx", &MAC, mac_terminal, all).map(|p| p.id), Some("kokoro_82m_mlx"));
+        // Installé mais non chargeable ici : sa famille sert.
+        assert_eq!(resolve("kokoro_82m_mlx", &MAC, |r| r == Runtime::KokoroOnnx, all).map(|p| p.id), Some("kokoro_82m_int8"));
+    }
+
+    #[test]
+    fn a_forced_accelerator_is_used() {
+        use crate::compute::{forced, Accelerator};
+        let (order, warning) = forced(MAC.to_vec(), Some("ort-cpu"));
+        assert_eq!(warning, None);
+        assert_eq!(order.first(), Some(&Accelerator::OrtCpu));
+        let all = |_: &ModelPackage| true;
+        assert_eq!(forced_choice("kokoro_82m_mlx", Accelerator::OrtCpu, mac_terminal, all).map(|p| p.id), Some("kokoro_82m_int8"));
+        assert_eq!(forced_choice("kokoro_82m_int8", Accelerator::Mlx, mac_terminal, all).map(|p| p.id), Some("kokoro_82m_mlx"));
+        assert_eq!(ids(&fallbacks("kokoro", &order, mac_terminal, all)), vec!["kokoro_82m_int8", "kokoro_82m_mlx"]);
+        // Forcé, mais rien d'installé pour lui : le choix enregistré décide.
+        let mlx_only = |p: &ModelPackage| p.id == "kokoro_82m_mlx";
+        assert_eq!(forced_choice("kokoro_82m_mlx", Accelerator::OrtCpu, mac_terminal, mlx_only), None);
+        assert_eq!(resolve("kokoro_82m_mlx", &order, mac_terminal, mlx_only).map(|p| p.id), Some("kokoro_82m_mlx"));
+        // Forcé mais non chargeable ici : rien à forcer.
+        assert_eq!(forced_choice("kokoro_82m_int8", Accelerator::Mlx, |r| r == Runtime::KokoroOnnx, all), None);
+    }
+
+    /// R34 : le choix enregistré, installé et chargeable, reste la voix, même
+    /// à côté d'un moteur mieux placé (« mêmes réglages », D7).
+    #[test]
+    fn a_saved_installed_int8_stays_the_voice_beside_an_installed_mlx() {
+        let all = |_: &ModelPackage| true;
+        assert_eq!(resolve("kokoro_82m_int8", &MAC, mac_terminal, all).map(|p| p.id), Some("kokoro_82m_int8"));
+        assert_eq!(resolve("kokoro_82m_mlx", &MAC, mac_terminal, all).map(|p| p.id), Some("kokoro_82m_mlx"));
+    }
+
+    /// R35 : aucun test n'atteint le réseau. Le vrai départ d'un
+    /// téléchargement, appelé sous test, est refusé avant toute connexion.
+    #[test]
+    fn a_real_download_is_refused_under_tests() {
+        let download = Download::start(package("kokoro_82m_int8")).unwrap();
+        let ending = wait(&download);
+        let Progress::Failed(reason) = ending else { panic!("pas refusé : {ending:?}") };
+        assert!(reason.contains("huggingface.co"), "{reason}");
+        assert!(reason.contains("network") || reason.contains("réseau"), "{reason}");
+    }
+
+    #[test]
+    fn a_main_file_names_its_package() {
+        assert_eq!(package_of("kokoro", "/x/kokoro/kokoro-v1_0.safetensors").map(|p| p.id), Some("kokoro_82m_mlx"));
+        assert_eq!(package_of("kokoro", "~/m/model_quantized.onnx").map(|p| p.id), Some("kokoro_82m_int8"));
+        assert_eq!(package_of("kokoro", "/x/autre.bin"), None);
+        assert_eq!(package_of("autre", "/x/kokoro/kokoro-v1_0.safetensors"), None);
     }
 
     #[test]
@@ -1726,10 +2354,15 @@ mod tests {
         // Le lecteur s'adresse d'abord à un usage francophone. La dictée peut
         // proposer un modèle anglais seulement (Parakeet v2) : la
         // bibliothèque des modèles le filtre par langue.
-        for package in CATALOG.iter().filter(|p| p.kind == Kind::Speech) {
+        // Seule exception : une voix Piper anglaise (alba), qui ne lit que
+        // l'anglais. Rien ne filtre une voix Piper par la langue du texte :
+        // choisie, alba lit aussi un texte français.
+        let english_only = |p: &ModelPackage| p.runtime == Runtime::PiperSherpa && p.languages == ["en"];
+        for package in CATALOG.iter().filter(|p| p.kind == Kind::Speech && !english_only(p)) {
             assert!(package.speaks("fr"), "{} ne parle pas français", package.id);
             assert!(package.speaks("fr-FR"), "variante régionale rejetée");
         }
+        assert_eq!(CATALOG.iter().filter(|p| p.kind == Kind::Speech && english_only(p)).count(), 1);
     }
 
     #[test]
@@ -1754,11 +2387,14 @@ mod tests {
             [
                 "kokoro_82m_mlx",
                 "kokoro_82m_int8",
+                "piper_fr_siwis_medium",
+                "piper_en_gb_alba_medium",
                 "qwen3_tts_06b_base_8bit",
                 "magpie_tts_357m_8bit"
             ]
         );
-        assert!(available().iter().filter(|p| p.kind == Kind::Speech).all(|p| p.family == "kokoro"));
+        // Le terminal voit Kokoro et Piper, jamais les moteurs MLX à texte.
+        assert!(available().iter().filter(|p| p.kind == Kind::Speech).all(|p| p.family == "kokoro" || p.runtime == Runtime::PiperSherpa));
         assert_eq!(
             available_with(true).iter().filter(|p| matches!(p.runtime, Runtime::Qwen3TtsMlx | Runtime::MagpieMlx)).count(),
             2
@@ -1873,17 +2509,27 @@ mod tests {
     }
 
     #[test]
-    fn dictation_packages_each_have_their_own_folder() {
+    fn dictation_families_each_have_their_own_folder() {
         let dictation: Vec<&ModelPackage> = CATALOG.iter().filter(|p| p.kind == Kind::Dictation).collect();
-        assert_eq!(dictation.len(), 12);
+        assert_eq!(dictation.len(), 15);
         for p in &dictation {
-            assert_eq!(p.family, p.id, "{} : un dossier par paquet", p.id);
+            // Le dossier d'une famille porte le nom de son premier paquet :
+            // un Mac déjà installé garde le sien.
+            assert!(dictation.iter().any(|q| q.id == p.family), "{} : famille {} sans paquet du même nom", p.id, p.family);
         }
+        let shared: Vec<&str> = dictation.iter().filter(|p| p.family != p.id).map(|p| p.id).collect();
+        assert_eq!(
+            shared,
+            ["parakeet_tdt_v3_int8", "whisper_small_int8", "whisper_large_v3_turbo_int8"],
+            "seuls les int8 partagent le dossier de leur famille MLX"
+        );
     }
 
     #[test]
-    fn dictation_is_only_offered_to_the_app() {
-        assert!(available_with(false).iter().all(|p| p.kind == Kind::Speech));
+    fn dictation_reaches_the_terminal_only_through_sherpa() {
+        let terminal = dictation_ids(&available_with(false));
+        let expected: &[&str] = if cfg!(feature = "stt-sherpa") { &CPU_DICTATION } else { &[] };
+        assert_eq!(terminal, expected);
         assert_eq!(available_with(true).iter().filter(|p| p.kind == Kind::Dictation).count(), 12);
     }
 
@@ -1908,7 +2554,13 @@ mod tests {
         for p in CATALOG.iter().filter(|p| p.kind == Kind::Dictation) {
             assert_eq!(p.revision.len(), 40, "{}", p.id);
             assert!(p.companions.iter().all(|c| c.repo == p.repo && c.revision == p.revision), "{}", p.id);
-            let expected = if p.runtime == Runtime::PhononMlx { "phonon-2.bps.tar.zst" } else { "model.safetensors" };
+            let expected = match p.runtime {
+                Runtime::PhononMlx => "phonon-2.bps.tar.zst",
+                Runtime::ParakeetSherpa => "encoder.int8.onnx",
+                Runtime::WhisperSherpa if p.id == "whisper_small_int8" => "small-encoder.int8.onnx",
+                Runtime::WhisperSherpa => "turbo-encoder.int8.onnx",
+                _ => "model.safetensors",
+            };
             assert_eq!(p.file, expected, "{}", p.id);
         }
     }
@@ -1966,9 +2618,12 @@ mod tests {
         let with_mlx: Vec<&str> = available_with(true).iter().map(|p| p.id).collect();
         assert!(with_mlx.contains(&"kokoro_82m_mlx"));
         assert!(!with_mlx.contains(&"kokoro_82m_int8"), "pas d'ORT dans l'app");
+        // Sans l'app : le MLX du binaire (feature `mlx`), et alors jamais
+        // l'int8 à côté.
+        let rust_mlx = cfg!(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"));
         let without: Vec<&str> = available_with(false).iter().map(|p| p.id).collect();
-        assert!(!without.contains(&"kokoro_82m_mlx"));
-        assert_eq!(without.contains(&"kokoro_82m_int8"), cfg!(feature = "kokoro-onnx"));
+        assert_eq!(without.contains(&"kokoro_82m_mlx"), rust_mlx);
+        assert_eq!(without.contains(&"kokoro_82m_int8"), cfg!(feature = "kokoro-onnx") && !rust_mlx);
     }
 
     #[test]
@@ -2628,8 +3283,10 @@ mod tests {
         assert!(ensure_default_voice(true, Some(&running)).unwrap().is_none());
     }
 
-    /// Un terminal construit sans `kokoro-onnx` n'a aucun Kokoro à installer.
-    #[cfg(not(feature = "kokoro-onnx"))]
+    /// Un terminal construit sans `kokoro-onnx` ni MLX en Rust n'a aucun
+    /// Kokoro à installer. (Avec l'un des deux, l'appel téléchargerait pour de
+    /// bon : le test n'existe pas.)
+    #[cfg(not(any(feature = "kokoro-onnx", all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))))]
     #[test]
     fn the_terminal_without_onnx_has_nothing_to_install() {
         assert!(ensure_default_voice(false, None).unwrap().is_none());

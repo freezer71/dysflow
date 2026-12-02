@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Phrase suivante (forward.end.fill) : un triangle plein pointé à droite, puis une barre, dans la cible de 32 pt (unités : demi-points). -->
+  <g transform="translate(1 0)">
+  <rect x="38.5" y="20.5" width="7.5" height="24" rx="1.6"/>
+  <path d="M19 22.3 V42.7 L36.4 32.5 Z" stroke="black" stroke-width="3" stroke-linejoin="round"/>
+  </g>
+</svg>

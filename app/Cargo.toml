@@ -1,0 +1,153 @@
+[package]
+name = "dysflow-app"
+version = "0.7.0"
+edition = "2021"
+rust-version = "1.100"
+description = "Lecteur Dysflow en interface graphique (GPUI)"
+license = "MIT"
+
+[lib]
+name = "dysflow_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dysflow-app"
+path = "src/main.rs"
+
+[dependencies]
+dysflow = { path = "..", default-features = false, features = ["clipboard"] }
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui-component = "=0.11.0"
+# Les primitives sans style de gpui-component (le curseur : clavier, glisser,
+# lecteurs d'écran), sous les contrôles du Mac redessinés des réglages.
+# Déjà dans Cargo.lock par gpui-component.
+gpui-base = "=0.11.0"
+# Les icônes Lucide de gpui-component (lecture, pause, phrase précédente…).
+gpui-kit-assets = "=0.11.0"
+# Les plateformes réelles (Metal, Windows, Wayland/X11) : gpui-pre n'embarque que la plateforme de test.
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["font-kit", "wayland", "x11"] }
+# La langue du système quand l'environnement n'en donne pas (app lancée du
+# Finder, Windows) : déjà dans Cargo.lock par gpui.
+sys-locale = "=0.3.2"
+# L'icône de la zone de notification, dessinée depuis le SVG du dépôt
+# (`tray::icon`), sans texte ni image : pas de fonctionnalité par défaut.
+# Déjà dans Cargo.lock par gpui.
+resvg = { version = "=0.46.0", default-features = false }
+# Les commandes envoyées aux fils des hôtes de l'icône (`tray::sni`), puis le
+# canal des fils vers GPUI. Déjà dans Cargo.lock par gpui.
+async-channel = "=2.5.0"
+# Les futures des portails (`hotkey::portal` : `Boxed`, la fusion des flux du
+# portail des raccourcis ; `desktop` : celle du portail des réglages), et
+# `block_on` des essais. Déjà dans Cargo.lock par gpui (smol, async-io).
+futures-lite = "=2.6.1"
+# La classe de la fenêtre active que Hyprland donne en JSON
+# (`dictation::wayland::rules::active_class`). Déjà dans Cargo.lock par le
+# cœur et gpui.
+serde_json = "=1.0.151"
+
+# « Augmenter le contraste » et « Réduire les animations » (`desktop`) :
+# NSWorkspace. Déjà dans Cargo.lock par gpui.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace", "NSResponder", "NSView", "NSWindow", "NSControl", "NSButton"] }
+# La vue de la fenêtre des réglages, pour masquer Réduire et Agrandir
+# (`frame::prepare_settings_window`). Déjà dans Cargo.lock par gpui.
+raw-window-handle = "=0.6.2"
+
+# La boîte du système quand la fenêtre ne s'ouvre pas (`startup::system_alert`) :
+# l'app Windows n'a pas de console. Le contraste élevé et les animations
+# (`desktop`, `SystemParametersInfoW`). Déjà dans Cargo.lock par gpui, clap,
+# arboard…
+[target.'cfg(windows)'.dependencies]
+# Le tube nommé de l'instance unique (`instance/windows.rs`) : Pipes, IO
+# (`OVERLAPPED`), Storage_FileSystem (ReadFile, WriteFile), Threading
+# (événements, jetons des processus), Security (SID du jeton, exigée aussi
+# par CreateNamedPipeW et CreateEventW), Security_Authorization (DACL en
+# SDDL, SID en texte). Le lancement à la connexion (`autostart/registry.rs`) :
+# System_Registry (la clé `Run` de HKCU). L'icône de la zone de notification
+# (`tray/windows.rs`) : UI_Shell (Shell_NotifyIconW), Graphics_Gdi (exigée par
+# RegisterClassW et WNDCLASSW), System_LibraryLoader (GetModuleHandleW).
+# La pilule de la dictée qui ne s'active jamais au clic
+# (`dictation::window`, le `HWND` de la fenêtre). Déjà dans Cargo.lock par gpui.
+# Le raccourci global (`hotkey/windows.rs`) : UI_Input_KeyboardAndMouse
+# (RegisterHotKey, UnregisterHotKey).
+raw-window-handle = "=0.6.2"
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Threading", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse"] }
+
+# Le portail des réglages (`desktop`) : contraste, animations, police du
+# bureau, par D-Bus. Déjà dans Cargo.lock par gpui.
+[target.'cfg(target_os = "linux")'.dependencies]
+# Le raccourci de la dictée par le portail GlobalShortcuts (`hotkey::portal`) :
+# la feature `global_shortcuts`.
+ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings", "global_shortcuts"] }
+# L'icône de la zone de notification (`tray::sni`) : StatusNotifierItem et
+# `com.canonical.dbusmenu`. Déjà dans Cargo.lock par ashpd.
+zbus = { version = "=5.19.0", default-features = false, features = ["async-io"] }
+# Le minuteur des reprises de l'enregistrement auprès du portail
+# (`hotkey::portal`), sans sommeil du fil de l'exécuteur. Déjà dans
+# Cargo.lock par zbus et gpui.
+async-io = "=2.6.0"
+# Le raccourci global sous X11 (`hotkey/x11.rs`) : GrabKey sur la racine,
+# par le cœur du protocole seul (aucune feature : xproto est toujours là).
+# Déjà dans Cargo.lock par gpui.
+x11rb = { version = "=0.13.2", default-features = false }
+# Le presse-papiers de la saisie sous Wayland (`dictation::wayland::clipboard`) :
+# une connexion à soi, hors de GPUI, menée par un fil sous calloop. Toutes déjà
+# dans Cargo.lock par gpui (le backend `client_system` + `dlopen` vient de lui :
+# libwayland-client n'est pas liée en dur).
+wayland-client = "=0.31.15"
+# `ext-data-control-v1` (staging).
+wayland-protocols = { version = "=0.32.13", features = ["client", "staging"] }
+# `zwlr-data-control-unstable-v1`, quand le compositeur n'offre pas le précédent.
+wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
+# La boucle du fil `dysflow-saisie` : la connexion, les ordres, la minuterie.
+calloop = "=0.14.5"
+calloop-wayland-source = "=0.4.1"
+# Les tubes de la lecture de l'ancien contenu, `poll` et `O_NONBLOCK`, le
+# memfd du keymap du clavier virtuel (`fs`) et l'horodatage de ses touches
+# en temps monotone (`time`, sans autre crate).
+rustix = { version = "=1.1.4", features = ["pipe", "event", "fs", "time"] }
+# Le clavier virtuel (`dictation::wayland::keyboard`) : le code client de
+# `zwp_virtual_keyboard_v1`, généré depuis app/protocols/ (le protocole n'est
+# dans aucune des crates wayland-protocols déjà liées). Déjà dans Cargo.lock
+# par wayland-client et wayland-protocols.
+wayland-scanner = "=0.31.11"
+
+# Le micro de la dictée (`dictation::mic`) : WASAPI sous Windows, ALSA (PulseAudio
+# et PipeWire par son greffon) sous Linux. Déjà dans Cargo.lock par rodio.
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+cpal = "=0.15.3"
+
+[dev-dependencies]
+# Les erreurs des téléchargements factices des essais (`set_download_start`).
+anyhow = "1.0"
+# La plateforme de test de GPUI (TestAppContext), sans fenêtre réelle.
+gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
+# Les essais ne touchent jamais aux fichiers de l'utilisateur (positions,
+# réglages, cache) : les répertoires du lecteur sont ceux des essais.
+dysflow = { path = "..", default-features = false, features = ["clipboard", "test-paths"] }
+# Le banc de captures (`tests/captures.rs`) : le rendu Metal hors écran
+# (`current_headless_renderer`), et les PNG qu'il écrit. Déjà dans Cargo.lock.
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["font-kit", "test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# Le vrai système de texte du Mac (CoreText) pour le banc de captures, sans
+# plateforme Mac (qui exige le fil principal d'AppKit). Déjà dans Cargo.lock.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_apple = { package = "gpui-pre-apple", version = "=0.3.14", features = ["font-kit"] }
+
+# Le banc de captures : son propre `main`, sauté sans DYSFLOW_CAPTURES_DIR.
+[[test]]
+name = "captures"
+path = "tests/captures.rs"
+harness = false
+
+[features]
+# Les tests construisent sans moteur ; les paquets choisissent leurs features.
+default = []
+mlx = ["dysflow/mlx"]
+onnx = ["dysflow/kokoro-onnx"]
+ocr = ["dysflow/ocr"]
+# La dictée de Linux et Windows : Parakeet par sherpa-onnx (stt-sherpa du
+# cœur, qui implique kokoro-onnx : une seule copie d'ONNX Runtime). À
+# construire avec les --config de scripts/sherpa-onnx.sh ; jamais sur Mac.
+dictation = ["dysflow/stt-sherpa"]

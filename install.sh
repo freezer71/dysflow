@@ -31,6 +31,10 @@
 # Apostrophes typographiques voulues dans les messages ; $PATH affiché tel quel.
 # shellcheck disable=SC1112,SC2016
 set -eu
+# Défense en profondeur : aucun ONNX Runtime lancé d'ici (le binaire du
+# paquet : --version, --show-config, --check-kokoro) n'écrit ni n'envoie sa
+# télémétrie (onnx::NO_TELEMETRY).
+export ORT_DISABLE_TELEMETRY=1
 
 # DYSFLOW_DEPOT : un autre dépôt (ou un serveur local, pour les tests).
 DEPOT="${DYSFLOW_DEPOT:-https://github.com/freezer71/dysflow}"
@@ -118,12 +122,24 @@ repertoires_du_lecteur() {
     done
 }
 
+# bin/dysflow-app, seulement s'il est notre lien vers ../lib/dysflow/dysflow-app
+# (comme scripts/install.sh) : un fichier ou un lien d'ailleurs reste.
+retirer_lien_app() {
+    lien="$PREFIX/bin/dysflow-app"
+    if [ -L "$lien" ] && [ "$(readlink "$lien")" = ../lib/dysflow/dysflow-app ]; then
+        rm -f "$lien"
+    fi
+}
+
 if [ -n "$DESINSTALLER" ]; then
     if [ "$(uname -s)" = Darwin ]; then
         osascript -e 'quit app "Dysflow"' >/dev/null 2>&1 || true
         rm -rf /Applications/Dysflow.app "$HOME/Applications/Dysflow.app"
     else
         rm -rf "$PREFIX/lib/dysflow"
+        # Le lien de l'app de bureau (paquet Linux qui la porte), seulement
+        # s'il est le nôtre : un autre bin/dysflow-app reste.
+        retirer_lien_app
     fi
     rm -f "$PREFIX/bin/dysflow"
     retirer_anciens
@@ -285,10 +301,22 @@ else
     if [ -z "$dossier" ] || [ ! -x "$dossier/dysflow" ]; then
         echec "$(t 'the archive does not contain the dysflow binary' "l'archive ne contient pas le binaire dysflow")"
     fi
+    # Le binaire exige ses bibliothèques (la dictée : sherpa-onnx, à côté de
+    # lui) : il doit démarrer depuis l'archive avant de remplacer quoi que ce
+    # soit.
+    "$dossier/dysflow" --version >/dev/null 2>&1 \
+        || echec "$(t 'the binary of the archive does not start (a library of the package is missing): nothing was replaced' "le binaire de l'archive ne démarre pas (il manque une bibliothèque du paquet) : rien n'est remplacé")"
     mkdir -p "$PREFIX/lib"
     rm -rf "$PREFIX/lib/dysflow"
     mv "$dossier" "$PREFIX/lib/dysflow"
     ln -sfn ../lib/dysflow/dysflow "$PREFIX/bin/dysflow"
+    # L'app de bureau, quand le paquet la porte : son lien comme celui du
+    # terminal ; sinon, un ancien lien vers elle ne pointerait sur rien.
+    if [ -x "$PREFIX/lib/dysflow/dysflow-app" ]; then
+        ln -sfn ../lib/dysflow/dysflow-app "$PREFIX/bin/dysflow-app"
+    else
+        retirer_lien_app
+    fi
     etape "$(t "Installed in $PREFIX/lib/dysflow" "Installé dans $PREFIX/lib/dysflow")"
     "$PREFIX/bin/dysflow" --check-kokoro >/dev/null 2>&1 \
         || etape "$(t "Warning: Kokoro does not load ($PREFIX/bin/dysflow --check-kokoro); the system voice will be used instead" "Attention : Kokoro ne se charge pas ($PREFIX/bin/dysflow --check-kokoro) ; la voix du système lira")"
@@ -308,5 +336,7 @@ if [ "$systeme" = Darwin ]; then
 else
     printf '\n%s %sdysflow document.md%s   ·   cat notes.md | dysflow\n' "$(t 'To read a file:' 'Pour lire un fichier :')" "$gras" "$fin" >&2
     printf '%s\n' "$(t 'The Kokoro voice (108 MB) is downloaded automatically the first time you read.' 'La voix Kokoro (108 Mo) se télécharge toute seule à la première lecture.')" >&2
+    printf '%s %sdysflow --install-model parakeet_tdt_v3_int8%s, %s %sdysflow --transcribe note.wav%s\n' \
+        "$(t 'To dictate a file:' 'Pour dicter un fichier :')" "$gras" "$fin" "$(t 'then' 'puis')" "$gras" "$fin" >&2
 fi
 printf '%s %scurl -fsSL https://dysflow.koumalabs.org/install.sh | sh -s -- --uninstall%s\n' "$(t 'To uninstall:' 'Pour désinstaller :')" "$gras" "$fin" >&2

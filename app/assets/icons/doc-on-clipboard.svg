@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 64" width="48" height="64">
+  <!-- Coller (doc.on.clipboard) : une feuille cornée devant un presse-papiers plein. Boîte de 24 × 32 pt (unités : demi-points), l'intitulé suit. -->
+  <g transform="translate(-1 0)">
+  <defs>
+    <mask id="cut">
+      <rect width="48" height="64" fill="white"/>
+      <path d="M13.5 23 H7.5 A2.5 2.5 0 0 0 5 25.5 V44 A2.5 2.5 0 0 0 7.5 46.5 H20.5 A2.5 2.5 0 0 0 23 44 V32.5 Z" fill="black"/>
+      <path d="M13.5 23 L23 32.5" stroke="black" stroke-width="4"/>
+    </mask>
+  </defs>
+  <path mask="url(#cut)" fill-rule="evenodd" d="M13 16 H27.5 A3 3 0 0 1 30.5 19 V38.5 A3 3 0 0 1 27.5 41.5 H13 A3 3 0 0 1 10 38.5 V19 A3 3 0 0 1 13 16 Z M18.5 18.5 H24 A1 1 0 0 1 25 19.5 A1 1 0 0 1 24 20.5 H18.5 A1 1 0 0 1 17.5 19.5 A1 1 0 0 1 18.5 18.5 Z"/>
+  <path d="M13.5 23 H7.5 A2.5 2.5 0 0 0 5 25.5 V44 A2.5 2.5 0 0 0 7.5 46.5 H20.5 A2.5 2.5 0 0 0 23 44 V32.5 Z M13.5 23 V30 A2.5 2.5 0 0 0 16 32.5 H23" fill="none" stroke="black" stroke-width="2" stroke-linejoin="round"/>
+  </g>
+</svg>

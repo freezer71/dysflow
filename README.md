@@ -245,6 +245,35 @@ voix inconnue, un format autre que `.wav` ou un texte vide sortent en erreur
 (code 1). Sur Mac, les voix MLX (Kokoro, Qwen3, Magpie) ne tournent que dans
 l'app : le terminal parle alors avec la voix du système, et le dit.
 
+#### Dicter un fichier
+
+`--transcribe` fait l'inverse : il dicte un fichier WAV, sans écran, avec le
+modèle de dictée installé (Parakeet v3 · int8, pour un binaire construit avec
+la feature `stt-sherpa`, celui du paquet). Le paquet livre à côté du binaire
+la bibliothèque C de sherpa-onnx, qui calcule sur le même ONNX Runtime que
+Kokoro, et Silero VAD (`silero_vad.onnx`), qui entend où chaque phrase
+commence et finit. Le texte est écrit seul sur la sortie standard ; la
+progression (chargement du modèle, un énoncé après l'autre, les échecs) passe
+par la sortie d'erreur.
+
+```bash
+dysflow --install-model parakeet_tdt_v3_int8     # une fois : télécharge le modèle
+dysflow --transcribe reunion.wav > reunion.txt   # le texte, rien d'autre
+dysflow --transcribe note.wav --dictation-language en
+```
+
+- `--transcribe <WAV>` : le fichier doit être en **16 kHz, mono**, PCM 16 bits
+  ou flottant 32 bits. Pour tout autre fichier, la commande sort en erreur
+  (code 1) et donne la conversion à lancer, avec votre chemin :
+  `ffmpeg -i 'mon fichier.m4a' -ar 16000 -ac 1 'mon fichier-16k.wav'`.
+- `--dictation-model <ID>` : le modèle de dictée ; par défaut, celui que le
+  binaire sait lancer. `--dictation-language <fr|en>` : la langue, celle de
+  l'interface par défaut.
+- `--install-model <ID>` : télécharge un modèle (son identifiant, celui du
+  catalogue), puis quitte. C'est la **seule** option qui télécharge :
+  `--transcribe` ne télécharge jamais, et un modèle absent sort en erreur en
+  nommant la commande `--install-model` à lancer.
+
 ### Installation
 
 **Sous Linux (x86_64, ARM64)**, le paquet tout prêt est joint à chaque
@@ -259,16 +288,38 @@ Depuis les sources :
 cargo install --path .          # voix du système seule, build en quelques secondes
 ```
 
+`install.sh` installe le terminal seul ; `DYSFLOW_DESKTOP=1 ./scripts/install.sh`
+ajoute l'app de bureau (`$PREFIX/bin/dysflow-app`), qui demande sous Linux
+`libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev
+libfreetype-dev`.
+
 `install.sh` assemble le paquet (`package.sh`, ci-dessous) et le copie en
 entier dans `$PREFIX/lib/dysflow` — le binaire, ONNX Runtime, dysflow-espeak et
-ses données, les licences —, puis pose `$PREFIX/bin/dysflow`, un lien vers
+ses données, la bibliothèque C de sherpa-onnx et Silero VAD pour la dictée, les
+licences —, puis pose `$PREFIX/bin/dysflow`, un lien vers
 `../lib/dysflow/dysflow` : le binaire suit ce lien pour trouver ses voisins.
 `~/.local` par défaut, sans droits ; `PREFIX=/usr/local sudo -E
 ./scripts/install.sh` pour toute la machine. Il vérifie ensuite, depuis la
 racine, que `dysflow` démarre et que Kokoro se charge (`dysflow --check-kokoro` :
 ONNX Runtime et dysflow-espeak, sans le modèle), et dit s'il manque le `bin/` au
 `PATH`. Modèles et configuration vivent dans le répertoire de données. Pour
-désinstaller, `rm -r $PREFIX/lib/dysflow $PREFIX/bin/dysflow`.
+désinstaller, `rm -r $PREFIX/lib/dysflow $PREFIX/bin/dysflow` (et
+`$PREFIX/bin/dysflow-app` avec l'app).
+
+**Installation abîmée.** Le paquet va d'un seul bloc : le binaire exige les
+fichiers posés à côté de lui. Sans la bibliothèque C de sherpa-onnx, `dysflow`
+ne démarre pas du tout, et c'est le système qui le dit (Linux : *error while
+loading shared libraries: libsherpa-onnx-c-api.so* ; macOS : *Library not
+loaded: @rpath/libsherpa-onnx-c-api.dylib* ; Windows : *sherpa-onnx-c-api.dll
+introuvable*). Sans `silero_vad.onnx`, ou avec un fichier tronqué, la dictée
+s'arrête sur une erreur qui le nomme. Dans tous ces cas, **réinstallez le
+paquet entier** — `curl -fsSL https://dysflow.koumalabs.org/install.sh | sh -s
+-- --force`, ou `./scripts/install.sh` depuis les sources, ou sous Windows
+l'archive décompressée de nouveau dans un dossier vide — plutôt que de copier
+un fichier seul. Les modèles et les réglages, rangés ailleurs, restent. Un
+modèle de dictée dont un fichier manque ou est tronqué n'est plus vu comme
+installé : `--transcribe` le dit, avec la commande `--install-model` qui le
+télécharge de nouveau.
 
 Sur Mac, la commande `dysflow` est soit le lecteur au terminal, soit celle qui
 ouvre l'app (`install-app-command.sh`, voir *L'app macOS*). Chacun des deux
@@ -279,14 +330,17 @@ retirer à la main.
 #### Distribuer le binaire
 
 `scripts/package.sh` assemble dans `dist/` le binaire et ce qu'il charge —
-ONNX Runtime et dysflow-espeak pour Kokoro —, avec les licences, et vérifie que
-l'ensemble s'exécute hors de l'arbre de compilation. ONNX Runtime 1.31.0 est
-téléchargé depuis sa publication officielle, empreinte SHA-256 vérifiée, pour
-Linux x86_64 et ARM64 et pour macOS sur Apple Silicon :
+ONNX Runtime et dysflow-espeak pour Kokoro, la bibliothèque C de sherpa-onnx et
+Silero VAD pour la dictée, sur Mac les noyaux de MLX (`mlx.metallib`) —, avec
+les licences, et vérifie que l'ensemble s'exécute hors de l'arbre de
+compilation. ONNX Runtime 1.31.0 vient du paquet NuGet officiel de Microsoft,
+sherpa-onnx 2.0.2 et Silero VAD des publications de k2-fsa, chacun empreinte
+SHA-256 vérifiée, pour Linux x86_64 et ARM64, Windows x86_64 et macOS sur
+Apple Silicon :
 
 ```bash
-./scripts/package.sh                 # ocr + kokoro-onnx par défaut
-FEATURES=kokoro-onnx ./scripts/package.sh
+./scripts/package.sh                 # ocr, kokoro-onnx, stt-sherpa (et mlx sur Mac)
+FEATURES=ocr,kokoro-onnx ./scripts/package.sh   # sans la dictée
 ```
 
 Pour la **reconnaissance de texte** — images, dossiers de scans, images
@@ -661,8 +715,17 @@ sous `#![cfg(feature = "ocr")]`, comme le test du PDF photocopié de
 `tests/pdf_input.rs`. Sans elle, ces chemins ne sont pas *ignorés* — ils
 n'existent pas dans le binaire de test, et rien ne signale leur absence.
 
-Les tests de l'app (`DysflowTests`) tournent sur la CI : en local, `xcodebuild
-test` ouvre l'app et prend la main sur le Mac.
+Les tests de l'app (`DysflowTests`) se lancent par un seul script, en local
+comme sur la CI. Ils tournent sans rien montrer : aucune fenêtre visible,
+aucune activation, ni icône dans la barre des menus ni presse-papiers général
+(`macos/Tests/Headless`) ; un test échoue si l'hôte se montre quand même. Les
+tests d'interface (`DysflowUITests`) n'en font jamais partie.
+
+```bash
+./scripts/build-ffi.sh
+./scripts/test-macos.sh                       # toute la suite
+./scripts/test-macos.sh PanelControllerTests  # une classe
+```
 
 Deux sondes ne tournent qu'à la demande, faute d'être vérifiables par une
 assertion : elles rendent un son ou une mesure, à écouter ou à lire.

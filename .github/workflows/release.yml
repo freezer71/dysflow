@@ -1,7 +1,10 @@
 # Publication, à chaque tag `v*` :
 # - le lecteur au terminal pour Linux (x86_64 et ARM64) : scripts/install.sh
-#   assemble le paquet (ocr, kokoro-onnx), l'installe et le vérifie depuis / ;
-#   le dossier dist/ part en archive, avec son empreinte ;
+#   assemble le paquet (ocr, kokoro-onnx, stt-sherpa : la voix et la dictée,
+#   avec la bibliothèque C de sherpa-onnx et Silero VAD), l'installe et le
+#   vérifie depuis / ; le dossier dist/ part en archive, avec son empreinte.
+#   La CI (ci.yml) l'essaie avant : mise à jour depuis la dernière
+#   publication, et bout en bout (voix puis dictée) depuis le paquet ;
 # - l'app macOS, à la demande seulement (lancement manuel, case « macos ») :
 #   construite (signée Developer ID et notariée si les secrets MACOS_* et
 #   NOTARY_* sont là, sinon ad hoc), emballée en .zip (pour install.sh à la
@@ -36,6 +39,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Aucun ONNX Runtime lancé par un job (essais, paquet, binaires du
+  # paquet) n'écrit ni n'envoie sa télémétrie (onnx::NO_TELEMETRY).
+  ORT_DISABLE_TELEMETRY: "1"
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
@@ -57,9 +63,27 @@ jobs:
           # push de tag, `inputs` est vide : d'où le test de l'événement.
           ref: ${{ github.event_name == 'workflow_dispatch' && !inputs.publier && github.ref || env.TAG }}
       - name: Dépendances système
+        # ALSA pour rodio/cpal ; cmake et clang pour Tesseract (feature ocr)
+        # et espeak-ng (build-espeak.sh) ; et ce que lient les crates de GPUI
+        # (dysflow-app, construit par package.sh, que lance install.sh),
+        # lu dans les sources de gpui-pre-linux 0.3.14 :
+        # - libxkbcommon-dev, libxkbcommon-x11-dev : xkbcommon 0.8 lie
+        #   libxkbcommon et libxkbcommon-x11 (#[link]), claviers Wayland et X11 ;
+        # - libxcb1-dev : x11rb (feature xcb_ffi) lie libxcb ;
+        # - libfontconfig-dev : yeslogic-fontconfig-sys (font-kit) la cherche par
+        #   pkg-config ;
+        # - libfreetype-dev : freetype-sys la prend par pkg-config, sinon
+        #   compile ses propres sources en C++ (long) ;
+        # - Wayland (wayland-backend, feature dlopen), Vulkan (ash) et EGL
+        #   (khronos-egl, feature dynamic) se chargent à l'exécution : aucun
+        #   paquet de développement, et les essais (plateforme de test de GPUI)
+        #   n'ouvrent ni fenêtre ni GPU ; ni xvfb, ni mesa-vulkan.
+        # libxcb-xkb-dev, libxcb-xinput-dev… viennent en dépendances de ces
+        # paquets -dev. Ni libssl ni libzstd : absents du graphe d'app/.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config cmake clang
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config cmake clang \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfontconfig-dev libfreetype-dev
       - name: Chaîne Rust stable
         run: |
           rustup update stable --no-self-update
@@ -73,7 +97,9 @@ jobs:
             exit 1
           fi
       - name: Paquet, installation et vérification
-        run: PREFIX="$RUNNER_TEMP/prefix" ./scripts/install.sh
+        # DYSFLOW_DESKTOP=1 : le paquet publié porte l'app de bureau
+        # (install.sh, depuis les sources, reste au terminal seul par défaut).
+        run: DYSFLOW_DESKTOP=1 PREFIX="$RUNNER_TEMP/prefix" ./scripts/install.sh
       - name: Archive
         id: archive
         run: |

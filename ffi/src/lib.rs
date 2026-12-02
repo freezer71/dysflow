@@ -7,15 +7,16 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use dysflow::audio::Player;
 use dysflow::config::Config;
 use dysflow::reader::command::Command;
 use dysflow::reader::handle::{ReaderHandle, Request};
-use dysflow::reader::{preview, settings, view, Reader};
+use dysflow::reader::{build, preview, settings, view};
 use dysflow::tts::kokoro::{self, KokoroBackend, KokoroRaw};
-use dysflow::tts::{self, silent::SilentEngine, TtsEngine};
+use dysflow::tts;
 
 uniffi::setup_scaffolding!();
+
+mod dictation;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum DysflowError {
@@ -241,26 +242,6 @@ pub fn kokoro_bridge_check(compute: Arc<dyn KokoroCompute>, model_dir: String) -
     let raw = raw?;
     kokoro::check(&raw, 3).map_err(failed)?;
     Ok(raw.samples.len() as u64)
-}
-
-/// Le lecteur de l'app sur la configuration lue (`Config::load`). Un
-/// `config.toml` illisible est retenu : la migration ne l'écrasera pas.
-/// `compute` : les calculs MLX de l'app ; Kokoro y est enveloppé **une
-/// fois** — chaque moteur reçoit ce même `Arc` (voir `SharedCompute`).
-fn app_reader(loaded: (Config, Option<String>), compute: tts::AppCompute) -> Reader {
-    let (config, unreadable) = loaded;
-    let available = compute.kokoro.is_some() || compute.text.is_some();
-    let mut reader = Reader::new(
-        config,
-        Box::new(move |config: &Config| {
-            tts::build_engine_with(config.engine_preference(), &config.engine_settings(), &compute).0
-        }),
-        Box::new(Player::with_output),
-        Instant::now(),
-    );
-    reader.set_mlx_compute(available);
-    reader.set_config_unreadable(unreadable.is_some());
-    reader
 }
 
 #[derive(uniffi::Enum)]
@@ -608,7 +589,7 @@ impl DysflowReader {
     /// Le lecteur réel : configuration de l'utilisateur, voix Kokoro.
     #[uniffi::constructor]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { handle: ReaderHandle::spawn(|| app_reader(Config::load(), tts::AppCompute::default())) })
+        Arc::new(Self { handle: ReaderHandle::spawn(|| build::app_reader(Config::load(), tts::AppCompute::default())) })
     }
 
     /// Le lecteur réel avec les calculs MLX de l'app : Kokoro (enveloppé une
@@ -619,27 +600,14 @@ impl DysflowReader {
             kokoro: Some(Arc::new(kokoro::SharedCompute::new(Arc::new(ForeignKokoro(kokoro))))),
             text: Some(Arc::new(ForeignText(text))),
         };
-        Arc::new(Self { handle: ReaderHandle::spawn(move || app_reader(Config::load(), compute)) })
+        Arc::new(Self { handle: ReaderHandle::spawn(move || build::app_reader(Config::load(), compute)) })
     }
 
     /// Lecteur muet, sans modèle ni carte son : tests et mode de test.
     #[uniffi::constructor]
     pub fn silent() -> Arc<Self> {
         Arc::new(Self {
-            handle: ReaderHandle::spawn(|| {
-                let mut config = Config::default();
-                config.reading.autoplay = false;
-                config.app.keep_voice_minutes = -1;
-                let mut reader = Reader::new(
-                    config,
-                    Box::new(|_| Arc::new(SilentEngine) as Arc<dyn TtsEngine>),
-                    Box::new(|_: &str| Player::silent()),
-                    Instant::now(),
-                );
-                // L'app de test ne touche pas au disque de l'utilisateur.
-                reader.set_persistent(false);
-                reader
-            }),
+            handle: ReaderHandle::spawn(build::silent_reader),
         })
     }
 
@@ -949,11 +917,7 @@ impl DysflowReader {
     /// Le dossier d'un paquet installé (dictée : l'app y charge le modèle).
     /// Ne passe pas par le fil du lecteur.
     pub fn model_directory(&self, id: String) -> Option<String> {
-        let package = dysflow::models::available_with(true).into_iter().find(|p| p.id == id)?;
-        dysflow::models::is_installed(package)
-            .then(|| dysflow::models::install_path(package))
-            .flatten()
-            .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
+        dictation::installed_directory(&id).map(|d| d.to_string_lossy().into_owned())
     }
 
     /// Les sorties audio branchées, et celle que le système choisit. Ne passe
@@ -1007,11 +971,105 @@ pub fn set_interface_language(tag: String) {
 /// cohabitent (lot 0 des moteurs). Seulement avec la feature `mlx` de ffi/,
 /// que seul le build de test de la CI active : l'app livrée n'a ni MLX en Rust
 /// ni cette fonction avant le lot 3. Sans effet hors Mac Apple Silicon, comme
-/// `compute::mlx_smoke`.
+/// `compute::mlx`. Passe par le fil MLX : une erreur, sans attendre, si ce fil
+/// tient le verrou du GPU (`gpu_lock`).
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 #[uniffi::export]
 pub fn mlx_rust_smoke() -> Result<f32, DysflowError> {
-    dysflow::compute::mlx_smoke::smoke().map_err(failed)
+    dysflow::compute::mlx::smoke().map_err(failed)
+}
+
+/// Ce que la porte du lot 3 (`MLXLoadTests`) compte : appelé au début et à
+/// la fin de chaque calcul, sous le verrou du GPU, par les deux copies de
+/// MLX. Seulement avec la feature `mlx`.
+#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+#[uniffi::export(with_foreign)]
+pub trait MlxComputeProbe: Send + Sync {
+    fn enter(&self);
+    fn leave(&self);
+}
+
+/// Un passage Kokoro de la copie Rust de MLX, et sa mémoire juste après.
+#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+#[derive(uniffi::Record)]
+pub struct MlxRustKokoroPass {
+    pub durations: Vec<u32>,
+    pub samples: Vec<f32>,
+    /// Octets de la copie Rust : en usage, au plus haut depuis le lancement,
+    /// en cache.
+    pub mlx_active: u64,
+    pub mlx_peak: u64,
+    pub mlx_cache: u64,
+    /// Le plafond de mémoire posé (la somme des besoins inscrits).
+    pub mlx_memory_limit: u64,
+}
+
+/// L'essai de charge de la porte du lot 3 : un passage Kokoro de la copie
+/// Rust, graine `seed`, sur le modèle de `model_dir`, chargé au premier appel
+/// et gardé (un autre dossier le remplace). `probe` encadre le calcul, sur le
+/// fil MLX, verrou du GPU tenu. Seulement avec la feature `mlx`, que seul le
+/// build de test active : jamais dans l'app livrée.
+#[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+#[uniffi::export]
+pub fn mlx_rust_kokoro_check(
+    model_dir: String,
+    ids: Vec<i64>,
+    style: Vec<f32>,
+    seed: u64,
+    probe: Arc<dyn MlxComputeProbe>,
+) -> Result<MlxRustKokoroPass, DysflowError> {
+    use dysflow::compute::mlx;
+    use dysflow::tts::kokoro::mlx::MlxBackend;
+    use std::sync::Mutex;
+
+    static LOADED: Mutex<Option<(String, MlxBackend)>> = Mutex::new(None);
+    struct Leave(Arc<dyn MlxComputeProbe>);
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            self.0.leave();
+        }
+    }
+
+    let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    if loaded.as_ref().is_none_or(|(dir, _)| *dir != model_dir) {
+        if let Some((_, old)) = loaded.take() {
+            old.release();
+        }
+        let backend = MlxBackend::new();
+        backend.load(std::path::Path::new(&model_dir)).map_err(failed)?;
+        *loaded = Some((model_dir, backend));
+    }
+    let (_, backend) = loaded.as_ref().expect("chargé ci-dessus");
+    let raw = backend
+        .infer_seeded(&ids, &style, seed, move || {
+            probe.enter();
+            Leave(probe)
+        })
+        .map_err(failed)?;
+    let memory = mlx::memory().map_err(failed)?;
+    Ok(MlxRustKokoroPass {
+        durations: raw.durations,
+        samples: raw.samples,
+        mlx_active: memory.active as u64,
+        mlx_peak: memory.peak as u64,
+        mlx_cache: memory.cache as u64,
+        mlx_memory_limit: mlx::budget::total().memory as u64,
+    })
+}
+
+/// Prend le verrou du GPU, commun aux deux copies de MLX (`MLXGate.shared`),
+/// en attendant s'il le faut. Synchrone : le fil qui l'appelle est celui qui
+/// le rendra. En le tenant, ne jamais appeler un calcul Rust. Hors de la
+/// feature `mlx` : l'app l'appelle toujours.
+#[uniffi::export]
+pub fn gpu_lock() {
+    dysflow::compute::gpu::lock();
+}
+
+/// Rend le verrou du GPU, sur le fil qui l'a pris ; sans effet sinon.
+#[uniffi::export]
+pub fn gpu_unlock() {
+    dysflow::compute::gpu::unlock();
 }
 
 /// La phrase d'exemple des aperçus, dans `language` (`fr` par défaut) : le
@@ -1071,10 +1129,20 @@ fn patch_from(p: SettingsPatch) -> settings::SettingsPatch {
         reading_ruler: p.reading_ruler,
         keep_voice_minutes: p.keep_voice_minutes,
         output_device: p.output_device,
+        // La dictée du Mac reste celle de Swift : ces réglages sont ceux de
+        // l'app de bureau (Linux et Windows).
+        input_device: None,
+        dictation_stats: None,
+        dictation_shortcut: None,
+        dictation_shortcut_offered: None,
+        dictation_shortcut_bound: None,
+        dictation_model: None,
         voice_for_language: p.voice_for_language.map(|v| (v.language, v.voice)),
         family_voice: p.family_voice,
         reading_font: p.reading_font,
         reading_size: p.reading_size,
+        theme: None,
+        ui_language: None,
     }
 }
 
@@ -1197,6 +1265,7 @@ fn doc_of(d: &view::DocView) -> DocView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dysflow::tts::{silent::SilentEngine, TtsEngine};
     use std::time::{Duration, Instant};
 
     /// La langue de l'interface est globale, et le lecteur répond sur son
@@ -1207,6 +1276,31 @@ mod tests {
 
     fn langue() -> std::sync::MutexGuard<'static, ()> {
         LANGUE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// R21 : aucun essai de ffi ne résout les répertoires de l'utilisateur.
+    /// `scratch_paths()` d'abord : sans lui, `data_dir()` résoudrait (et
+    /// reprendrait) les vrais répertoires avant que l'essai n'échoue.
+    #[test]
+    fn the_tests_never_resolve_the_user_directories() {
+        assert!(
+            dysflow::paths::scratch_paths(),
+            "dysflow est lié sans la feature test-paths : les essais de ffi verraient les répertoires de l'utilisateur"
+        );
+        let scratch = std::env::temp_dir().join(format!("dysflow-tests-{}", std::process::id()));
+        for dir in [
+            dysflow::paths::data_dir(),
+            dysflow::paths::config_dir(),
+            dysflow::paths::cache_dir(),
+        ] {
+            let dir = dir.expect("répertoire de test");
+            assert!(
+                dir.starts_with(&scratch),
+                "{} n'est pas sous {}",
+                dir.display(),
+                scratch.display()
+            );
+        }
     }
 
     #[test]
@@ -1363,8 +1457,14 @@ mod tests {
         assert_eq!(ui_lang(), UiLang::Fr);
         let french = reader.voices();
         let system = |v: &[VoiceModel]| v.iter().find(|m| m.system).map(|m| m.name.clone());
-        assert_eq!(system(&english).as_deref(), Some("macOS voice"));
-        assert_eq!(system(&french).as_deref(), Some("Voix de macOS"));
+        // Hors du Mac, la ligne ne parle plus de macOS (le cœur l'adapte).
+        let (en, fr) = if cfg!(target_os = "macos") {
+            ("macOS voice", "Voix de macOS")
+        } else {
+            ("System voice", "Voix du système")
+        };
+        assert_eq!(system(&english).as_deref(), Some(en));
+        assert_eq!(system(&french).as_deref(), Some(fr));
         // Les paquets du catalogue passent par `voice_model`, comme la ligne de
         // macOS : le lecteur muet n'a pas MLX, certains manquent donc ici.
         for (en, fr) in english.iter().zip(&french).filter(|(m, _)| !m.system) {
@@ -1557,9 +1657,9 @@ mod tests {
     /// disque touché : le lecteur est seulement construit.
     #[test]
     fn an_unreadable_config_reaches_the_reader() {
-        let damaged = app_reader((Config::default(), Some("configuration ignorée".into())), tts::AppCompute::default());
+        let damaged = build::app_reader((Config::default(), Some("configuration ignorée".into())), tts::AppCompute::default());
         assert!(damaged.config_unreadable());
-        let fine = app_reader((Config::default(), None), tts::AppCompute::default());
+        let fine = build::app_reader((Config::default(), None), tts::AppCompute::default());
         assert!(!fine.config_unreadable());
     }
 
@@ -1612,5 +1712,77 @@ mod tests {
         assert_eq!(at(0.6), 2);
         assert_eq!(at(1.0), 3, "le bout de la barre : la dernière phrase");
         assert_eq!(at(0.0), 0);
+    }
+
+    #[test]
+    fn the_exported_lock_is_the_one_of_the_core() {
+        gpu_lock();
+        let held = dysflow::compute::gpu::held_by_this_thread();
+        gpu_unlock();
+        assert!(held && !dysflow::compute::gpu::held_by_this_thread());
+    }
+
+    /// Ce que fait `MLXGate.shared` : pendant qu'un fil tient le verrou, un
+    /// calcul Rust ne commence pas, et le sien est refusé. Les noyaux viennent
+    /// de `DYSFLOW_MLX_METALLIB` (scripts/mlx-sources.sh).
+    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_exported_lock_excludes_the_rust_compute() {
+        assert_eq!(mlx_rust_smoke().expect("MLX"), 6.0);
+        let (done, is_done) = std::sync::mpsc::channel();
+        gpu_lock();
+        let refused = mlx_rust_smoke().is_err();
+        std::thread::spawn(move || done.send(mlx_rust_smoke()));
+        let waited = is_done.recv_timeout(Duration::from_millis(300)).is_err();
+        gpu_unlock();
+        assert!(refused, "un calcul sous le verrou attendrait sans fin");
+        assert!(waited, "le calcul Rust a commencé pendant que le verrou est tenu");
+        assert_eq!(is_done.recv_timeout(Duration::from_secs(20)).expect("verrou jamais rendu").expect("MLX"), 6.0);
+    }
+
+    /// Compte ses appels : `enter`, puis `leave`.
+    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    #[derive(Default)]
+    struct CountingProbe(std::sync::Mutex<Vec<(&'static str, bool)>>);
+
+    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    impl MlxComputeProbe for CountingProbe {
+        fn enter(&self) {
+            self.0.lock().unwrap().push(("enter", dysflow::compute::gpu::held_by_this_thread()));
+        }
+        fn leave(&self) {
+            self.0.lock().unwrap().push(("leave", dysflow::compute::gpu::held_by_this_thread()));
+        }
+    }
+
+    /// Un dossier sans modèle : une erreur, et la sonde jamais appelée.
+    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_kokoro_check_without_a_model_is_an_error() {
+        let probe = Arc::new(CountingProbe::default());
+        let dir = std::env::temp_dir().join("dysflow-sans-kokoro");
+        let result = mlx_rust_kokoro_check(dir.display().to_string(), vec![0], vec![0.0; 256], 7, probe.clone());
+        assert!(result.is_err());
+        assert!(probe.0.lock().unwrap().is_empty());
+    }
+
+    /// Avec le vrai modèle (`DYSFLOW_MODELS`, le dossier qui contient
+    /// `kokoro/`) : une durée par jeton, la sonde appelée une fois de chaque
+    /// côté, verrou tenu, la mémoire de la copie Rust relevée et le plafond
+    /// de Kokoro posé. La parité avec la fixture : `tts::kokoro::mlx`.
+    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "poids Kokoro"]
+    fn the_kokoro_check_computes_and_calls_the_probe_under_the_lock() {
+        let models = std::env::var_os("DYSFLOW_MODELS").expect("DYSFLOW_MODELS : le dossier des modèles");
+        let dir = std::path::PathBuf::from(models).join("kokoro").display().to_string();
+        let ids = dysflow::tts::kokoro::mlx::warm_up_ids();
+        let probe = Arc::new(CountingProbe::default());
+        let pass = mlx_rust_kokoro_check(dir, ids.clone(), vec![0.0; 256], 7, probe.clone()).unwrap();
+        assert_eq!(pass.durations.len(), ids.len());
+        assert!(!pass.samples.is_empty());
+        assert_eq!(*probe.0.lock().unwrap(), [("enter", true), ("leave", true)]);
+        assert!(pass.mlx_peak >= pass.mlx_active && pass.mlx_active > 0, "{:?}", (pass.mlx_peak, pass.mlx_active));
+        assert_eq!(pass.mlx_memory_limit, 1 << 30, "le besoin de Kokoro");
     }
 }

@@ -1,0 +1,11 @@
+[package]
+name = "felt-compare"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Banc de captures Felt : assemble les PNG du Mac et de GPUI (côte à côte, différences, rapport)"
+license = "MIT"
+
+[dependencies]
+# Déjà dans Cargo.lock (le cœur, GPUI) : rien de plus à télécharger.
+image = { version = "0.25", default-features = false, features = ["png"] }
