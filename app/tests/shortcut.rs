@@ -492,6 +492,7 @@ impl Drop for Scratch {
 }
 
 /// Un lecteur muet qui lit et écrit `config` (un lancement de l'app).
+#[cfg(not(windows))]
 fn launch_on(config: PathBuf) -> Arc<Session> {
     Arc::new(Session::new(ReaderHandle::spawn(move || {
         let read = if config.exists() {
@@ -511,6 +512,7 @@ fn launch_on(config: PathBuf) -> Arc<Session> {
     })))
 }
 
+#[cfg(not(windows))]
 #[gpui::test]
 fn the_portal_window_opens_once_in_the_config_life(cx: &mut TestAppContext) {
     let scratch = Scratch::new("portal-once");
@@ -553,6 +555,7 @@ fn the_portal_window_opens_once_in_the_config_life(cx: &mut TestAppContext) {
 /// KDE ≥ 6.7.4 n'active que les raccourcis liés dans la session en cours :
 /// au second lancement, le raccourci accepté la première fois est relié
 /// sans nouvelle fenêtre, et ses appuis basculent la dictée.
+#[cfg(not(windows))]
 #[gpui::test]
 fn a_second_launch_binds_again_without_a_window(cx: &mut TestAppContext) {
     let scratch = Scratch::new("portal-rebind");
@@ -595,6 +598,7 @@ fn a_second_launch_binds_again_without_a_window(cx: &mut TestAppContext) {
 
 /// Hyprland ne liste que les raccourcis de la session : c'est la
 /// configuration (`dictation_shortcut_bound`) qui dit de relier.
+#[cfg(not(windows))]
 #[gpui::test]
 fn a_desktop_that_forgets_its_list_is_bound_again_from_the_config(cx: &mut TestAppContext) {
     let scratch = Scratch::new("portal-session-only");
@@ -622,6 +626,7 @@ fn a_desktop_that_forgets_its_list_is_bound_again_from_the_config(cx: &mut TestA
 /// Le bureau a oublié le raccourci (retiré dans ses réglages) : le lien
 /// du lancement suivant rouvre sa fenêtre, une fois ; refusée, plus aucun
 /// lien ni fenêtre aux lancements suivants. Le bouton de la ligne reste.
+#[cfg(not(windows))]
 #[gpui::test]
 fn a_forgotten_shortcut_refused_again_is_not_bound_at_the_next_launch(cx: &mut TestAppContext) {
     let scratch = Scratch::new("portal-forgotten");
@@ -667,6 +672,7 @@ fn a_forgotten_shortcut_refused_again_is_not_bound_at_the_next_launch(cx: &mut T
 /// Un clic sur « Choisir le raccourci… » pendant le lien du lancement :
 /// la fenêtre suit la réponse du lien (une demande à la fois, Ruling 9),
 /// une seule fois même après deux clics.
+#[cfg(not(windows))]
 #[gpui::test]
 fn a_choose_during_the_rebind_follows_it(cx: &mut TestAppContext) {
     let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
@@ -689,6 +695,7 @@ fn a_choose_during_the_rebind_follows_it(cx: &mut TestAppContext) {
     );
 }
 
+#[cfg(not(windows))]
 #[gpui::test]
 fn a_portal_press_toggles_the_dictation(cx: &mut TestAppContext) {
     let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
@@ -706,6 +713,7 @@ fn a_portal_press_toggles_the_dictation(cx: &mut TestAppContext) {
     assert_eq!(rig.got(), vec![DictationRequest::Toggle]);
 }
 
+#[cfg(not(windows))]
 #[gpui::test]
 fn with_the_portal_on_x11_escape_still_uses_the_grab(cx: &mut TestAppContext) {
     let grabber = FakeGrabber::new();
@@ -728,6 +736,7 @@ fn with_the_portal_on_x11_escape_still_uses_the_grab(cx: &mut TestAppContext) {
     assert!(grabber.active().is_empty());
 }
 
+#[cfg(not(windows))]
 #[gpui::test]
 fn a_failed_portal_falls_back_to_the_command(cx: &mut TestAppContext) {
     let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
@@ -744,6 +753,7 @@ fn a_failed_portal_falls_back_to_the_command(cx: &mut TestAppContext) {
 
 /// Sous X11, un portail qui tombe laisse la prise directe : la
 /// combinaison des réglages est prise, la commande n'est pas nécessaire.
+#[cfg(not(windows))]
 #[gpui::test]
 fn a_failed_portal_on_x11_falls_back_to_the_grab(cx: &mut TestAppContext) {
     let grabber = FakeGrabber::new();
@@ -779,6 +789,7 @@ fn without_portal_nor_grab_the_command_remains(cx: &mut TestAppContext) {
 /// (c'est ce qui le fait paraître dans `hyprctl globalshortcuts`), et la
 /// ligne « Dicter » reçoit la liaison à ajouter, dans la syntaxe de la
 /// config, pour la combinaison des réglages.
+#[cfg(not(windows))]
 #[gpui::test]
 fn under_hyprland_the_portal_still_binds_and_the_line_follows_the_combo(cx: &mut TestAppContext) {
     let session = silent_session();
@@ -809,6 +820,7 @@ fn under_hyprland_the_portal_still_binds_and_the_line_follows_the_combo(cx: &mut
     assert_eq!(rig.got(), vec![DictationRequest::Toggle]);
 }
 
+#[cfg(not(windows))]
 #[gpui::test]
 fn a_classic_hyprland_config_gets_the_bind_line(cx: &mut TestAppContext) {
     let portal = FakePortal::with_trigger(None).on_hyprland(HyprSyntax::Classic);
@@ -824,6 +836,7 @@ fn a_classic_hyprland_config_gets_the_bind_line(cx: &mut TestAppContext) {
     assert_eq!(rig.service.read_with(cx, |s, _| s.hyprland_line()), None);
 }
 
+#[cfg(not(windows))]
 #[gpui::test]
 fn outside_hyprland_there_is_no_line(cx: &mut TestAppContext) {
     let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
@@ -837,6 +850,7 @@ fn outside_hyprland_there_is_no_line(cx: &mut TestAppContext) {
     assert_eq!(absent.service.read_with(cx, |s, _| s.hyprland_line()), None);
 }
 
+#[cfg(not(windows))]
 fn rig_absent_hyprland(cx: &mut TestAppContext) -> Rig {
     let portal = FakePortal::absent().on_hyprland(HyprSyntax::Classic);
     rig(cx, silent_session(), None, &portal)
