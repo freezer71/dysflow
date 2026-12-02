@@ -2065,6 +2065,9 @@ fn without_the_service_the_row_keeps_the_command(cx: &mut TestAppContext) {
 /// presse-papiers (celui de la plateforme de test), et l'aide dit de
 /// recharger Hyprland. Plus de bouton de la fenêtre du bureau : Hyprland
 /// n'en ouvre pas. Sans le moteur, le banc la montre par la fixture.
+// Sous Windows, la prise directe tient le raccourci : jamais le portail,
+// donc jamais la ligne de Hyprland.
+#[cfg(not(windows))]
 #[gpui::test]
 fn under_hyprland_the_row_shows_the_line_to_copy(cx: &mut TestAppContext) {
     let _serial = serial();

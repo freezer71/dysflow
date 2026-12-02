@@ -271,10 +271,13 @@ jobs:
       - name: L'app livrée démarre sans LD_LIBRARY_PATH (Linux)
         # dysflow-app lié à sherpa-onnx (feature dictation) : son RUNPATH
         # $ORIGIN (app/build.rs) trouve libsherpa-onnx-c-api.so à côté de
-        # lui. Vérifié sur le binaire installé, par le lien
-        # $PREFIX/bin/dysflow-app ($ORIGIN y est le vrai dossier), depuis /
-        # et dans un environnement vide : aucune bibliothèque introuvable,
-        # puis --dicter-annuler, qui passe le chargeur dynamique et sort
+        # lui. Vérifié sur le binaire installé, depuis / et dans un
+        # environnement vide : ldd sur le vrai fichier (lancé par
+        # `ld.so --list`, ldd prend $ORIGIN dans le chemin donné, sans suivre
+        # le lien : vu faux sous Ubuntu 24.04), aucune bibliothèque
+        # introuvable ; puis --dicter-annuler par le lien
+        # $PREFIX/bin/dysflow-app (exécuté, $ORIGIN y est le vrai dossier, lu
+        # dans /proc/self/exe), qui passe le chargeur dynamique et sort
         # (code 0) avant GPUI, sans fenêtre ni icône quand aucune instance
         # ne tourne.
         if: runner.os == 'Linux'
@@ -282,7 +285,7 @@ jobs:
         run: |
           app="$RUNNER_TEMP/prefix/bin/dysflow-app"
           readelf -d "$(readlink -f "$app")" | tee /dev/stderr | grep -E '\((RUNPATH|RPATH)\).*\$ORIGIN'
-          manque=$(cd / && env -i PATH=/usr/bin:/bin ldd "$app" | grep 'not found' || true)
+          manque=$(cd / && env -i PATH=/usr/bin:/bin ldd "$(readlink -f "$app")" | grep 'not found' || true)
           if [ -n "$manque" ]; then
             echo "::error::dysflow-app ne trouve pas ses bibliothèques : $manque" >&2
             exit 1
