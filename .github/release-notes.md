@@ -1,6 +1,14 @@
 Lecteur à voix haute fait pour être suivi des yeux : markdown, PDF et images
 (reconnaissance de texte), lus par Kokoro, sur votre machine.
 
+## Nouveau en 0.7.1
+
+- **Mac** : la dictée colle son texte dans l'application qui a le clavier,
+  même après un clic dans le lecteur (elle le copiait parfois sans le
+  coller).
+- **Linux** : l'icône de Dysflow apparaît dans les lanceurs et la barre des
+  tâches ; l'installation pose l'entrée des lanceurs tout de suite.
+
 ## Nouveau en 0.7.0
 
 - **L'app de bureau sous Linux** (`dysflow-app`) : elle vit en fond, avec
