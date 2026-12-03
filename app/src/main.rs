@@ -9,6 +9,13 @@ use std::io::Write;
 use dysflow_app::{launch, startup};
 
 fn main() {
+    // install.sh, après la copie : l'entrée du bureau et l'icône, pour que
+    // les lanceurs voient l'app avant son premier lancement. Ni fenêtre ni
+    // instance.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--entree-bureau")) {
+        dysflow_app::hotkey::entry::install_for_user();
+        return;
+    }
     match launch::parse(std::env::args_os().skip(1)) {
         Ok(launch) => dysflow_app::run(launch),
         // Des arguments refusés : le message, puis le code 2 (l'usage).

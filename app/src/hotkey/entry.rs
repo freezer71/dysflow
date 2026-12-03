@@ -1,10 +1,13 @@
 //! L'entrée d'application de Dysflow pour le portail du bureau :
 //! `org.koumalabs.Dysflow.desktop` dans un dossier `applications` des données
-//! XDG. Le frontal xdg-desktop-portal (GNOME, KDE, Hyprland) n'accepte
-//! `Registry.Register` d'une app hôte qu'avec ce fichier, et
-//! `GlobalShortcuts` refuse toute app sans identifiant. Du texte et des
-//! fichiers, sans `cfg` : essayé sur tous les systèmes ; seul le vrai
-//! portail (`portal::Ashpd`, sous Linux) appelle `install_for_user`.
+//! XDG, et son icône dans le thème `hicolor` de l'utilisateur. Le frontal
+//! xdg-desktop-portal (GNOME, KDE, Hyprland) n'accepte `Registry.Register`
+//! d'une app hôte qu'avec ce fichier, et `GlobalShortcuts` refuse toute app
+//! sans identifiant ; les lanceurs (touche Super) y lisent le nom, la
+//! commande et l'icône. Du texte et des fichiers, sans `cfg` : essayé sur
+//! tous les systèmes ; seuls le vrai portail (`portal::Ashpd`, sous Linux)
+//! et `dysflow-app --entree-bureau` (install.sh) appellent
+//! `install_for_user`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -17,23 +20,49 @@ pub fn file_name() -> String {
     format!("{APP_ID}.desktop")
 }
 
-/// Le dossier `applications` de l'utilisateur :
-/// `$XDG_DATA_HOME/applications` si la variable est un chemin absolu (la
-/// spécification XDG ignore un chemin relatif), sinon
-/// `<home>/.local/share/applications`.
+/// Le dossier des données de l'utilisateur : `$XDG_DATA_HOME` si la
+/// variable est un chemin absolu (la spécification XDG ignore un chemin
+/// relatif), sinon `<home>/.local/share`.
+fn data_dir(env: impl Fn(&str) -> Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
+    match env("XDG_DATA_HOME").map(PathBuf::from) {
+        Some(data) if data.is_absolute() => Some(data),
+        _ => home.map(|home| home.join(".local").join("share")),
+    }
+}
+
+/// Le dossier `applications` de l'utilisateur (voir `data_dir`).
 pub fn applications_dir(
     env: impl Fn(&str) -> Option<OsString>,
     home: Option<PathBuf>,
 ) -> Option<PathBuf> {
-    match env("XDG_DATA_HOME").map(PathBuf::from) {
-        Some(data) if data.is_absolute() => Some(data.join("applications")),
-        _ => home.map(|home| home.join(".local").join("share").join("applications")),
-    }
+    data_dir(env, home).map(|data| data.join("applications"))
 }
 
-/// Le texte exact du fichier pour l'exécutable `exe`. Ni `Icon` (le paquet
-/// n'installe aucune icône à désigner) ni `StartupWMClass` (les fenêtres
-/// GPUI ne posent pas d'app_id).
+/// Le dossier `icons` de l'utilisateur, à côté de `applications`.
+pub fn icons_dir(env: impl Fn(&str) -> Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
+    data_dir(env, home).map(|data| data.join("icons"))
+}
+
+/// Les icônes de l'app dans le thème `hicolor`, au nom de l'identifiant
+/// (`Icon=` de l'entrée) : le dessin vectoriel, et 512 pixels pour les
+/// lanceurs qui ne lisent pas le SVG (`assets/logo/README.md`).
+pub fn icon_files() -> [(PathBuf, &'static [u8]); 2] {
+    [
+        (
+            Path::new("hicolor/scalable/apps").join(format!("{APP_ID}.svg")),
+            include_bytes!("../../../assets/logo/dysflow-app.svg"),
+        ),
+        (
+            Path::new("hicolor/512x512/apps").join(format!("{APP_ID}.png")),
+            include_bytes!("../../../assets/logo/dysflow.png"),
+        ),
+    ]
+}
+
+/// Le texte exact du fichier pour l'exécutable `exe`. `Icon` nomme les
+/// icônes d'`icon_files` ; `StartupWMClass` est l'app_id que posent les
+/// fenêtres (`frame::window_options`) : le lanceur et la barre des tâches
+/// relient la fenêtre à l'entrée, donc à l'icône.
 pub fn app_entry(exe: &Path) -> Result<String, String> {
     let exec = quoted_program(exe)?;
     Ok(format!(
@@ -41,12 +70,14 @@ pub fn app_entry(exe: &Path) -> Result<String, String> {
          Type=Application\n\
          Name=Dysflow\n\
          Exec={exec}\n\
+         Icon={APP_ID}\n\
+         StartupWMClass={APP_ID}\n\
          Categories=Accessibility;Utility;\n"
     ))
 }
 
-/// La valeur de `Exec` dans le groupe `[Desktop Entry]`, s'il y en a une.
-fn exec_of(contents: &str) -> Option<&str> {
+/// La valeur de `key` dans le groupe `[Desktop Entry]`, s'il y en a une.
+fn value_of<'a>(contents: &'a str, wanted: &str) -> Option<&'a str> {
     let mut in_group = false;
     let mut exec = None;
     for line in contents.lines() {
@@ -59,7 +90,7 @@ fn exec_of(contents: &str) -> Option<&str> {
             continue;
         }
         if let Some((key, value)) = line.split_once('=') {
-            if key.trim() == "Exec" {
+            if key.trim() == wanted {
                 exec = Some(value.trim());
             }
         }
@@ -67,14 +98,18 @@ fn exec_of(contents: &str) -> Option<&str> {
     exec
 }
 
-/// Faut-il écrire le fichier ? Oui s'il manque (`None`) ou si son `Exec`,
-/// dans le groupe `[Desktop Entry]`, n'est pas celui de `exe`.
+/// Faut-il écrire le fichier ? Oui s'il manque (`None`), si son `Exec`,
+/// dans le groupe `[Desktop Entry]`, n'est pas celui de `exe`, ou s'il n'a
+/// pas d'`Icon` (une entrée de la 0.7.0, d'avant l'icône).
 pub fn needs_writing(existing: Option<&str>, exe: &Path) -> bool {
     let Some(existing) = existing else {
         return true;
     };
+    if value_of(existing, "Icon").is_none() {
+        return true;
+    }
     match quoted_program(exe) {
-        Ok(wanted) => exec_of(existing) != Some(wanted.as_str()),
+        Ok(wanted) => value_of(existing, "Exec") != Some(wanted.as_str()),
         // Un chemin qu'on ne sait pas écrire : `install` dira l'erreur.
         Err(_) => true,
     }
@@ -116,14 +151,53 @@ pub fn install(dir: &Path, exe: &Path) -> Result<bool, String> {
         })
 }
 
-/// L'entrée de l'exécutable en cours dans le dossier de l'utilisateur. Une
-/// erreur : une ligne sur la sortie d'erreur, rien d'autre ne s'arrête.
-/// Rend vrai si le fichier vient d'être écrit (le portail reprend alors
-/// l'enregistrement, le temps que GIO le voie). Seul le vrai portail
-/// l'appelle, hors du fil de l'interface : jamais un essai.
+/// Écrit dans `dir` (un dossier `icons`) chaque icône d'`icon_files` qui
+/// manque ou diffère. Rend vrai si une icône a été écrite.
+pub fn install_icons(dir: &Path) -> Result<bool, String> {
+    let mut written = false;
+    for (relative, bytes) in icon_files() {
+        let file = dir.join(&relative);
+        if std::fs::read(&file).ok().as_deref() == Some(bytes) {
+            continue;
+        }
+        dysflow::paths::write_atomic(&file, bytes).map_err(|e| {
+            dysflow::tr!(
+                en = "cannot write {}: {}",
+                fr = "écriture de {} : {}",
+                file.display(),
+                e
+            )
+        })?;
+        written = true;
+    }
+    Ok(written)
+}
+
+/// L'entrée de l'exécutable en cours et ses icônes, dans les dossiers de
+/// l'utilisateur. Une erreur : une ligne sur la sortie d'erreur, rien
+/// d'autre ne s'arrête. Rend vrai si l'entrée vient d'être écrite (le
+/// portail reprend alors l'enregistrement, le temps que GIO la voie). Seuls
+/// le vrai portail, hors du fil de l'interface, et `--entree-bureau`
+/// l'appellent : jamais un essai.
 pub fn install_for_user() -> bool {
-    let outcome = applications_dir(|k| std::env::var_os(k), std::env::home_dir())
-        .ok_or_else(|| dysflow::tr!("no home folder", "aucun dossier personnel").to_string())
+    let env = |k: &str| std::env::var_os(k);
+    let home = std::env::home_dir();
+    let no_home = || dysflow::tr!("no home folder", "aucun dossier personnel").to_string();
+    if let Err(err) = icons_dir(env, home.clone())
+        .ok_or_else(no_home)
+        .and_then(|dir| install_icons(&dir))
+    {
+        eprintln!(
+            "{}",
+            dysflow::tr!(
+                en = "dysflow: the app icon wasn't installed ({})",
+                fr = "dysflow : l'icône de l'app n'a pas été installée ({})",
+                err
+            )
+        );
+    }
+    let outcome = applications_dir(env, home)
+        .ok_or_else(no_home)
         .and_then(|dir| {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             install(&dir, &exe)
@@ -183,6 +257,8 @@ mod tests {
              Type=Application\n\
              Name=Dysflow\n\
              Exec=\"/opt/dysflow/dysflow-app\"\n\
+             Icon=org.koumalabs.Dysflow\n\
+             StartupWMClass=org.koumalabs.Dysflow\n\
              Categories=Accessibility;Utility;\n"
         );
         // Les règles d'échappement de l'autostart, sans `--en-fond`.
@@ -219,6 +295,14 @@ mod tests {
             Some("/home/u/.local/share/applications".into())
         );
         assert_eq!(applications_dir(env(None), None), None);
+        assert_eq!(
+            icons_dir(env(Some("/x/data")), Some(PathBuf::from("/home/u"))),
+            Some("/x/data/icons".into())
+        );
+        assert_eq!(
+            icons_dir(env(None), Some(PathBuf::from("/home/u"))),
+            Some("/home/u/.local/share/icons".into())
+        );
     }
 
     #[test]
@@ -235,8 +319,45 @@ mod tests {
             Some("[Desktop Action x]\nExec=\"/opt/dysflow/dysflow-app\"\n"),
             exe
         ));
-        // Le reste du fichier (une icône ajoutée à la main) ne compte pas.
-        assert!(!needs_writing(Some(&format!("{ours}Icon=dysflow\n")), exe));
+        // Le reste du fichier (une clé ajoutée à la main) ne compte pas.
+        assert!(!needs_writing(
+            Some(&format!("{ours}Keywords=lire;\n")),
+            exe
+        ));
+        // Une entrée de la 0.7.0, sans icône : réécrite.
+        let without_icon = "[Desktop Entry]\nType=Application\nName=Dysflow\n\
+                            Exec=\"/opt/dysflow/dysflow-app\"\n\
+                            Categories=Accessibility;Utility;\n";
+        assert!(needs_writing(Some(without_icon), exe));
+    }
+
+    #[test]
+    fn the_icons_are_named_after_the_app_id_in_hicolor() {
+        let files = icon_files();
+        assert_eq!(
+            files[0].0,
+            Path::new("hicolor/scalable/apps/org.koumalabs.Dysflow.svg")
+        );
+        assert!(files[0].1.starts_with(b"<svg"), "un SVG");
+        assert_eq!(
+            files[1].0,
+            Path::new("hicolor/512x512/apps/org.koumalabs.Dysflow.png")
+        );
+        assert!(files[1].1.starts_with(b"\x89PNG"), "un PNG");
+    }
+
+    #[test]
+    fn install_icons_writes_what_is_missing_or_different() {
+        let scratch = Scratch::new("icons");
+        let dir = scratch.0.join("icons");
+        assert_eq!(install_icons(&dir), Ok(true));
+        for (relative, bytes) in icon_files() {
+            assert_eq!(std::fs::read(dir.join(&relative)).unwrap(), bytes);
+        }
+        assert_eq!(install_icons(&dir), Ok(false));
+        let (svg, _) = &icon_files()[0];
+        std::fs::write(dir.join(svg), "ancien").unwrap();
+        assert_eq!(install_icons(&dir), Ok(true));
     }
 
     #[test]
@@ -252,7 +373,7 @@ mod tests {
             app_entry(exe).unwrap()
         );
         // Déjà juste : rien n'est réécrit (une retouche reste).
-        let touched = format!("{}Icon=dysflow\n", app_entry(exe).unwrap());
+        let touched = format!("{}Keywords=lire;\n", app_entry(exe).unwrap());
         std::fs::write(&file, &touched).unwrap();
         assert_eq!(install(&dir, exe), Ok(false));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), touched);

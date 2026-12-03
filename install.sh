@@ -131,6 +131,17 @@ retirer_lien_app() {
     fi
 }
 
+# L'entrée du bureau et les icônes que dysflow-app pose (--entree-bureau, et
+# le portail du raccourci) : les lanceurs n'afficheraient plus qu'une entrée
+# morte.
+retirer_entree_bureau() {
+    donnees=${XDG_DATA_HOME:-}
+    case "$donnees" in /*) ;; *) donnees="$HOME/.local/share" ;; esac
+    rm -f "$donnees/applications/org.koumalabs.Dysflow.desktop" \
+        "$donnees/icons/hicolor/scalable/apps/org.koumalabs.Dysflow.svg" \
+        "$donnees/icons/hicolor/512x512/apps/org.koumalabs.Dysflow.png"
+}
+
 if [ -n "$DESINSTALLER" ]; then
     if [ "$(uname -s)" = Darwin ]; then
         osascript -e 'quit app "Dysflow"' >/dev/null 2>&1 || true
@@ -140,6 +151,7 @@ if [ -n "$DESINSTALLER" ]; then
         # Le lien de l'app de bureau (paquet Linux qui la porte), seulement
         # s'il est le nôtre : un autre bin/dysflow-app reste.
         retirer_lien_app
+        retirer_entree_bureau
     fi
     rm -f "$PREFIX/bin/dysflow"
     retirer_anciens
@@ -314,8 +326,13 @@ else
     # terminal ; sinon, un ancien lien vers elle ne pointerait sur rien.
     if [ -x "$PREFIX/lib/dysflow/dysflow-app" ]; then
         ln -sfn ../lib/dysflow/dysflow-app "$PREFIX/bin/dysflow-app"
+        # L'entrée des lanceurs (touche Super) et l'icône, dès maintenant :
+        # sans fenêtre, sans instance.
+        "$PREFIX/lib/dysflow/dysflow-app" --entree-bureau \
+            || etape "$(t 'Warning: the launcher entry was not installed' "Attention : l'entrée des lanceurs n'a pas été installée")"
     else
         retirer_lien_app
+        retirer_entree_bureau
     fi
     etape "$(t "Installed in $PREFIX/lib/dysflow" "Installé dans $PREFIX/lib/dysflow")"
     "$PREFIX/bin/dysflow" --check-kokoro >/dev/null 2>&1 \

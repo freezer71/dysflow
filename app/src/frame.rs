@@ -66,6 +66,9 @@ pub fn window_options(display: Option<Bounds<Pixels>>) -> WindowOptions {
         },
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         window_decorations: Some(gpui::WindowDecorations::Client),
+        // L'app_id de Wayland (la classe sous X11) : le `StartupWMClass` de
+        // l'entrée du bureau, qui relie la fenêtre à son icône.
+        app_id: Some(crate::hotkey::portal::APP_ID.to_string()),
         ..base
     }
 }
@@ -111,6 +114,9 @@ pub fn settings_window_options(display: Option<Bounds<Pixels>>, title: &str) -> 
         window_background: WindowBackgroundAppearance::Opaque,
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         window_decorations: Some(gpui::WindowDecorations::Client),
+        // L'app_id de Wayland (la classe sous X11) : le `StartupWMClass` de
+        // l'entrée du bureau, qui relie la fenêtre à son icône.
+        app_id: Some(crate::hotkey::portal::APP_ID.to_string()),
         ..base
     }
 }

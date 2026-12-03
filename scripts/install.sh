@@ -20,6 +20,9 @@
 #
 # Pour désinstaller :
 #   rm -r "$PREFIX/lib/dysflow" "$PREFIX/bin/dysflow"; rm -f "$PREFIX/bin/dysflow-app"
+#   et, sous Linux, l'entrée du bureau et l'icône (dossiers de données XDG) :
+#   rm -f ~/.local/share/applications/org.koumalabs.Dysflow.desktop \
+#       ~/.local/share/icons/hicolor/*/apps/org.koumalabs.Dysflow.*
 set -eu
 # Défense en profondeur : aucun ONNX Runtime lancé d'ici (le binaire du
 # paquet : --version, --show-config, --check-kokoro) n'écrit ni n'envoie sa
@@ -78,6 +81,8 @@ ln -sfn ../lib/dysflow/dysflow "$BIN"
 # avec l'app ne pointe plus sur rien : il part.
 if [ -x "$LIB/dysflow-app" ]; then
     ln -sfn ../lib/dysflow/dysflow-app "$APP_BIN"
+    # L'entrée des lanceurs (touche Super) et l'icône, sans fenêtre.
+    "$LIB/dysflow-app" --entree-bureau
 elif [ -L "$APP_BIN" ] && [ "$(readlink "$APP_BIN")" = ../lib/dysflow/dysflow-app ]; then
     rm -f "$APP_BIN"
 fi
