@@ -618,6 +618,20 @@ final class TextInserterTests: XCTestCase {
         XCTAssertTrue(board.transient)
     }
 
+    func testAnotherAppWithTheKeyboardWinsOverAStaleKeyPanel() {
+        // Le lecteur, panneau non activant, encore « fenêtre clé » pour AppKit
+        // après un clic dans une autre application : celle-ci a le clavier.
+        XCTAssertFalse(KeyboardFocus.isOwn(focusedPid: 42, ownPid: 7, keyWindow: true, frontmostIsOwn: false))
+        XCTAssertTrue(KeyboardFocus.isOwn(focusedPid: 7, ownPid: 7, keyWindow: true, frontmostIsOwn: false))
+        XCTAssertTrue(KeyboardFocus.isOwn(focusedPid: 7, ownPid: 7, keyWindow: false, frontmostIsOwn: false))
+    }
+
+    func testWithoutAccessibilityTheKeyWindowRuleStays() {
+        XCTAssertTrue(KeyboardFocus.isOwn(focusedPid: nil, ownPid: 7, keyWindow: true, frontmostIsOwn: false))
+        XCTAssertTrue(KeyboardFocus.isOwn(focusedPid: nil, ownPid: 7, keyWindow: false, frontmostIsOwn: true))
+        XCTAssertFalse(KeyboardFocus.isOwn(focusedPid: nil, ownPid: 7, keyWindow: false, frontmostIsOwn: false))
+    }
+
     func testDysflowsOwnWindowAndSecureInputGetACopy() async {
         let board = WritablePasteboard()
         let keys = PasteRecorder(board)

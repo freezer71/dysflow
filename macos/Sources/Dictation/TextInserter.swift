@@ -52,6 +52,36 @@ enum CopyReason: Equatable {
 /// Saisit le texte dicté dans le champ qui a le focus, quelle que soit
 /// l'application : le texte passe par le presse-papiers le temps d'un ⌘V
 /// simulé, puis le presse-papiers revient comme avant.
+/// Qui reçoit le clavier au moment de saisir.
+///
+/// Le lecteur est un panneau qui n'active pas Dysflow : après un clic dans
+/// une autre application, AppKit peut le garder pour « fenêtre clé »
+/// (`NSApp.keyWindow`) alors que l'autre application a le clavier. Se fier à
+/// `keyWindow` faisait copier le texte au lieu de le coller, de temps en
+/// temps : seulement après avoir touché le lecteur. L'Accessibilité dit
+/// l'application qui a le focus pour tout le système ; sans elle, la règle
+/// d'AppKit reste.
+enum KeyboardFocus {
+    static func isOwn(focusedPid: pid_t?, ownPid: pid_t, keyWindow: Bool, frontmostIsOwn: Bool) -> Bool {
+        if let focusedPid { return focusedPid == ownPid }
+        return keyWindow || frontmostIsOwn
+    }
+
+    /// Le processus de l'application qui a le focus du clavier, lu par
+    /// l'Accessibilité (`nil` sans elle, ou si rien ne répond).
+    static func focusedApplicationPid() -> pid_t? {
+        let system = AXUIElementCreateSystemWide()
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute as CFString,
+                                            &focused) == .success,
+              let element = focused, CFGetTypeID(element) == AXUIElementGetTypeID()
+        else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element as! AXUIElement, &pid) == .success, pid > 0 else { return nil }
+        return pid
+    }
+}
+
 @MainActor
 struct TextInserter {
     let pasteboard: PasteboardWriting
@@ -60,9 +90,11 @@ struct TextInserter {
     /// et se relit dès qu'elle est accordée (pas besoin de relancer).
     var trusted: () -> Bool = { AXIsProcessTrusted() }
     var secureInput: () -> Bool = { SecureInput.active() }
-    /// Une fenêtre de Dysflow a le clavier, ou Dysflow est au premier plan.
+    /// Dysflow reçoit le clavier (voir `KeyboardFocus`).
     var ownAppHasKeyboard: () -> Bool = {
-        NSApp.keyWindow != nil || NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid()
+        KeyboardFocus.isOwn(focusedPid: KeyboardFocus.focusedApplicationPid(), ownPid: getpid(),
+                            keyWindow: NSApp.keyWindow != nil,
+                            frontmostIsOwn: NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid())
     }
     /// Le temps laissé à l'application pour lire le presse-papiers.
     var restoreDelay: Duration = .milliseconds(500)
