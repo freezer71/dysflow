@@ -382,6 +382,7 @@ fn on_wayland_copy_last_dictation_opens_the_pill(cx: &mut TestAppContext) {
                 clipboard_reachable: false,
                 deliverer: None,
                 open: Box::new(dysflow_app::dictation::window::open),
+                foreground_own: || None,
             },
             cx,
         )

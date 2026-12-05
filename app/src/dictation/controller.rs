@@ -55,6 +55,10 @@ pub struct PillPlatform {
     /// dictée), le texte attend « Copier » dans la pilule.
     pub deliverer: Option<Arc<dyn Deliverer>>,
     pub open: OpenPill,
+    /// La fenêtre au premier plan est-elle à l'app ? `None` : GPUI seul
+    /// décide (`system::own_window_has_keyboard`). Le système :
+    /// `system::foreground_is_own` ; les essais donnent leur réponse.
+    pub foreground_own: fn() -> Option<bool>,
 }
 
 /// La pilule de ce système : `window::open`, et le presse-papiers selon
@@ -67,6 +71,7 @@ pub fn for_this_system() -> PillPlatform {
         clipboard_reachable: clipboard_reachable(std::env::consts::OS, wayland.as_deref()),
         deliverer: wayland_deliverer(wayland.as_deref()).or_else(windows_deliverer),
         open: Box::new(crate::dictation::window::open),
+        foreground_own: crate::dictation::system::foreground_is_own,
     }
 }
 
@@ -388,10 +393,8 @@ impl DictationController {
         let gpui = cx
             .active_window()
             .is_some_and(|w| open.contains(&w) && Some(w.window_id()) != pill);
-        if crate::dictation::system::own_window_has_keyboard(
-            gpui,
-            crate::dictation::system::foreground_is_own(),
-        ) {
+        if crate::dictation::system::own_window_has_keyboard(gpui, (self.platform.foreground_own)())
+        {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.input(Input::Delivered(Delivery::Copied), cx);
             return;

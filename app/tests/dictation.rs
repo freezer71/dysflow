@@ -117,7 +117,7 @@ fn rig_with(
     engine: Arc<FakeEngine>,
     clipboard: bool,
 ) -> Rig {
-    rig_full(cx, session, engine, clipboard, true, None)
+    rig_full(cx, session, engine, clipboard, true, None, || None)
 }
 
 /// `pill_opens` faux : l'ouverture de la pilule échoue (le compositeur la
@@ -129,6 +129,7 @@ fn rig_full(
     clipboard: bool,
     pill_opens: bool,
     deliverer: Option<Arc<dyn Deliverer>>,
+    foreground_own: fn() -> Option<bool>,
 ) -> Rig {
     set_ui_lang(UiLang::Fr);
     // Le moteur factice livre ses événements depuis son propre fil, comme le
@@ -154,6 +155,8 @@ fn rig_full(
                 Err("refusée par le compositeur".into())
             }
         }),
+        // Jamais le vrai premier plan de la machine qui fait les essais.
+        foreground_own,
     };
     let requests = cx.new(|_| DictationRequests::new());
     let (given_requests, given_session) = (requests.clone(), Arc::clone(&session));
@@ -184,6 +187,15 @@ fn rig(cx: &mut TestAppContext, clipboard: bool) -> Rig {
 
 /// Wayland (presse-papiers hors de portée), avec un moyen de saisie.
 fn rig_delivering(cx: &mut TestAppContext, deliverer: &Arc<FakeDeliverer>) -> Rig {
+    rig_delivering_with(cx, deliverer, || None)
+}
+
+/// Comme `rig_delivering`, avec la réponse du système sur le premier plan.
+fn rig_delivering_with(
+    cx: &mut TestAppContext,
+    deliverer: &Arc<FakeDeliverer>,
+    foreground_own: fn() -> Option<bool>,
+) -> Rig {
     let deliverer: Arc<dyn Deliverer> = deliverer.clone();
     rig_full(
         cx,
@@ -192,6 +204,7 @@ fn rig_delivering(cx: &mut TestAppContext, deliverer: &Arc<FakeDeliverer>) -> Ri
         false,
         true,
         Some(deliverer),
+        foreground_own,
     )
 }
 
@@ -398,6 +411,26 @@ fn when_a_dysflow_window_has_the_keyboard_the_text_is_only_copied(cx: &mut TestA
         rig.controller.read_with(cx, |c, _| c.pill()).is_some(),
         "la pilule dit le message"
     );
+}
+
+/// Windows : GPUI dit le lecteur actif (`GetActiveWindow`, la dernière
+/// fenêtre active de l'app), mais une autre app est au premier plan. Le
+/// texte va chez elle : il est collé, pas seulement copié.
+#[gpui::test]
+fn another_app_in_the_foreground_gets_the_paste_even_if_a_dysflow_window_looks_active(
+    cx: &mut TestAppContext,
+) {
+    let fake = FakeDeliverer::new(Delivery::Pasted, true);
+    let rig = rig_delivering_with(cx, &fake, || Some(false));
+    let reader = cx.add_window(|_, _| EmptyView);
+    cx.update_window(reader.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.update(|cx| cx.active_window()).is_some());
+    rig.listening(cx);
+    rig.press(cx);
+    rig.settle(cx, "le collage", |_, _| !fake.pasted().is_empty());
+    assert_eq!(fake.pasted(), vec!["Bonjour".to_string()]);
 }
 
 #[gpui::test]
@@ -858,7 +891,15 @@ fn a_microphone_lost_while_listening_keeps_the_text_then_is_shown(cx: &mut TestA
 /// sans micro resté à l'écoute derrière.
 #[gpui::test]
 fn a_pill_that_cannot_open_leaves_nothing_listening(cx: &mut TestAppContext) {
-    let rig = rig_full(cx, silent_session(), speaking_engine(), true, false, None);
+    let rig = rig_full(
+        cx,
+        silent_session(),
+        speaking_engine(),
+        true,
+        false,
+        None,
+        || None,
+    );
     rig.press(cx);
     assert_eq!(rig.opened.get(), 1, "l'ouverture a été tentée");
     assert_eq!(rig.phase(cx), Phase::Hidden);
