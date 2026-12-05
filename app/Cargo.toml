@@ -15,6 +15,8 @@ name = "dysflow-app"
 path = "src/main.rs"
 
 [dependencies]
+# Le WAV du micro d'essai (feature essai-micro). Déjà dans Cargo.lock par le cœur.
+hound = { version = "3.5", optional = true }
 dysflow = { path = "..", default-features = false, features = ["clipboard"] }
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui-component = "=0.11.0"
@@ -154,3 +156,6 @@ ocr = ["dysflow/ocr"]
 # cœur, qui implique kokoro-onnx : une seule copie d'ONNX Runtime). À
 # construire avec les --config de scripts/sherpa-onnx.sh ; jamais sur Mac.
 dictation = ["dysflow/stt-sherpa"]
+# Le micro d'essai du bout en bout Windows (`dictation::essai_micro`) : un
+# WAV à la place du micro. Jamais dans un paquet publié.
+essai-micro = ["dep:hound"]

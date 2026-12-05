@@ -273,6 +273,21 @@ fn elect() -> Election<Primary, Secondary> {
 /// fenêtre possible (pas de GPU, pas d'écran) : `startup::no_gpu_message`
 /// sur la sortie d'erreur (et, sous Windows, sans console, dans une boîte du
 /// système), et le code de sortie 1.
+/// Le micro de l'app : celui du système, ou, dans un build d'essai
+/// (feature `essai-micro`) lancé avec `DYSFLOW_ESSAI_MICRO`, un WAV.
+fn microphone() -> Arc<dyn dictation::mic::Microphone> {
+    #[cfg(feature = "essai-micro")]
+    match dictation::essai_micro::FileMicrophone::from_env() {
+        Some(Ok(mic)) => {
+            eprintln!("dysflow: micro d'essai : le WAV de DYSFLOW_ESSAI_MICRO");
+            return Arc::new(mic);
+        }
+        Some(Err(why)) => eprintln!("dysflow: micro d'essai refusé : {why}"),
+        None => {}
+    }
+    Arc::new(dictation::mic::SystemMicrophone)
+}
+
 pub fn run(launch: Launch) {
     // Avant tout, avant le moindre fil : ONNX Runtime lit cette variable à
     // son premier environnement (voir `tts::kokoro::onnx::NO_TELEMETRY`).
@@ -394,7 +409,7 @@ pub fn run(launch: Launch) {
                         // Les vrais micros, et le vrai moteur, pour la section
                         // Dictée.
                         m.settings().clone().update(cx, |page, _| {
-                            page.set_microphone_source(Arc::new(dictation::mic::SystemMicrophone));
+                            page.set_microphone_source(microphone());
                             page.set_dictation_engine(Arc::clone(&page_engine));
                         });
                         m.bar().clone().update(cx, |bar, cx| {
@@ -416,7 +431,7 @@ pub fn run(launch: Launch) {
                 if cfg!(any(target_os = "linux", windows)) {
                     shell.start_dictation(
                         Arc::clone(&dictation_engine),
-                        Arc::new(dictation::mic::SystemMicrophone),
+                        microphone(),
                         dictation::controller::for_this_system(),
                         cx,
                     );

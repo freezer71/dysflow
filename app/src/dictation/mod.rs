@@ -6,6 +6,8 @@ pub mod consent;
 pub mod controller;
 pub mod deliver;
 pub mod engine;
+#[cfg(feature = "essai-micro")]
+pub mod essai_micro;
 pub mod flow;
 pub mod mic;
 pub mod pill;
