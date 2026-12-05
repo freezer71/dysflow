@@ -382,12 +382,16 @@ impl DictationController {
     fn deliver(&mut self, text: String, cx: &mut Context<Self>) {
         let pill = self.pill.as_ref().map(|p| p.handle.window_id());
         // Une fenêtre fermée (la pilule partie) n'a plus le clavier, même si
-        // la plateforme la dit encore active.
+        // la plateforme la dit encore active ; sous Windows, une autre app au
+        // premier plan l'emporte sur la fenêtre que GPUI dit active.
         let open = cx.windows();
-        if cx
+        let gpui = cx
             .active_window()
-            .is_some_and(|w| open.contains(&w) && Some(w.window_id()) != pill)
-        {
+            .is_some_and(|w| open.contains(&w) && Some(w.window_id()) != pill);
+        if crate::dictation::system::own_window_has_keyboard(
+            gpui,
+            crate::dictation::system::foreground_is_own(),
+        ) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.input(Input::Delivered(Delivery::Copied), cx);
             return;

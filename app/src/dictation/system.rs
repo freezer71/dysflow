@@ -37,6 +37,46 @@ pub fn pill_answer(message: u32) -> Option<isize> {
     (message == WM_MOUSEACTIVATE).then_some(MA_NOACTIVATE)
 }
 
+/// Une fenêtre de l'app, hors pilule, a-t-elle le clavier ? `gpui` : ce
+/// qu'en dit GPUI (sa fenêtre active est ouverte et n'est pas la pilule) ;
+/// `foreground_own` : la fenêtre au premier plan est-elle à ce processus
+/// (Windows seulement, `None` ailleurs).
+///
+/// Sous Windows, GPUI répond par `GetActiveWindow`, la dernière fenêtre
+/// active du fil de l'app, même quand une autre app est au premier plan :
+/// une fois le lecteur ouvert, la dictée se croyait toujours chez elle et
+/// copiait au lieu de coller. Seul le premier plan tranche, comme
+/// `KeyboardFocus.isOwn` sur le Mac.
+pub fn own_window_has_keyboard(gpui: bool, foreground_own: Option<bool>) -> bool {
+    gpui && foreground_own.unwrap_or(true)
+}
+
+/// La fenêtre au premier plan est-elle à ce processus ? `None` hors de
+/// Windows, et sous Windows quand aucune fenêtre n'est au premier plan
+/// (GPUI seul décide alors).
+pub fn foreground_is_own() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+        // SAFETY : lit la fenêtre au premier plan et son processus ; un
+        // `hwnd` nul (aucune fenêtre) n'est pas interrogé.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            Some(pid == GetCurrentProcessId())
+        }
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 /// Le numéro de la sous-classe de la pilule.
 #[cfg(windows)]
 const SUBCLASS: usize = 0x6479_7366; // « dysf »
@@ -94,6 +134,19 @@ unsafe extern "system" fn subclass(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_app_in_the_foreground_wins_over_a_stale_active_window() {
+        // GPUI dit « le lecteur est actif », mais une autre app est au
+        // premier plan (Windows) : la dictée colle chez elle.
+        assert!(!own_window_has_keyboard(true, Some(false)));
+        assert!(own_window_has_keyboard(true, Some(true)));
+        // Aucune fenêtre de l'app active : jamais chez nous.
+        assert!(!own_window_has_keyboard(false, Some(true)));
+        assert!(!own_window_has_keyboard(false, None));
+        // Hors de Windows, GPUI seul décide.
+        assert!(own_window_has_keyboard(true, None));
+    }
 
     #[test]
     fn a_click_never_activates_the_pill_but_still_reaches_it() {
