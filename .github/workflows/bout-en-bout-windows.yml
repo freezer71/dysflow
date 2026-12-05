@@ -1,0 +1,96 @@
+# L'app de bureau de bout en bout sur un vrai Windows (windows-2025 : un
+# bureau réel, sans micro). Le paquet de package.sh, avec le micro d'essai
+# (DYSFLOW_ESSAI_MICRO_BUILD=1, feature essai-micro : un WAV à la place du
+# micro), puis scripts/bout-en-bout-windows.ps1 : lancement, icône, roue des
+# réglages au clic, dictée dans le Bloc-notes depuis un profil sans modèle
+# (le vrai téléchargement de Parakeet), presse-papiers rendu, lecteur fermé.
+# Les captures d'écran et le journal de l'app sont joints, réussite ou non.
+# Ce paquet n'est jamais publié : release.yml construit le sien, sans essai.
+name: Bout en bout Windows
+
+# Chaque poussée (toute branche) qui touche l'app ou son paquet, et à la
+# demande. Pas de pull_request : la poussée de la branche le lance déjà.
+on:
+  push:
+    paths:
+      - "app/**"
+      - "src/**"
+      - "Cargo.lock"
+      - "scripts/package.sh"
+      - "scripts/paquet-commun.sh"
+      - "scripts/sherpa-onnx.sh"
+      - "scripts/bout-en-bout-windows.ps1"
+      - ".github/workflows/bout-en-bout-windows.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  ORT_DISABLE_TELEMETRY: "1"
+
+jobs:
+  windows:
+    name: App de bureau (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Chaîne Rust stable
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bout-en-bout
+      - name: Clé des archives épinglées (ONNX Runtime, sherpa-onnx)
+        id: archives
+        shell: bash
+        run: |
+          cle=$(grep -hE '^ *(ORT_VERSION|ORT_SHA256|SHERPA_VERSION|SHERPA_SHA256)=' \
+            scripts/paquet-commun.sh scripts/sherpa-onnx.sh | tr -d '\r ' | git hash-object --stdin)
+          echo "cle=$cle" >> "$GITHUB_OUTPUT"
+      - name: Archives d'ONNX Runtime et de sherpa-onnx (cache)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/ort/*.nupkg
+            target/sherpa-onnx/*.tar.bz2
+          key: archives-${{ runner.os }}-${{ runner.arch }}-${{ steps.archives.outputs.cle }}
+      - name: MinGW-w64 (dysflow-espeak)
+        id: msys2
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+      - name: Paquet avec le micro d'essai
+        env:
+          MINGW_BIN: ${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin
+          DYSFLOW_ESSAI_MICRO_BUILD: "1"
+        shell: bash
+        run: DYSFLOW_DESKTOP=1 ./scripts/package.sh
+      - name: L'échantillon français de Parakeet (épinglé, vérifié)
+        shell: bash
+        run: |
+          ./scripts/modeles-epingles.sh "$(cygpath -u "$RUNNER_TEMP")/echantillons" parakeet_tdt_v3/test_wavs/fr.wav
+      - name: Bout en bout
+        shell: powershell
+        run: |
+          .\scripts\bout-en-bout-windows.ps1 -App "$PWD\dist" `
+            -Wav "$env:RUNNER_TEMP\echantillons\parakeet_tdt_v3\test_wavs\fr.wav" `
+            -Out "$env:RUNNER_TEMP\bout-en-bout"
+      - name: Captures et journal joints
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bout-en-bout-windows
+          path: ${{ runner.temp }}/bout-en-bout
+          retention-days: 7
+          if-no-files-found: warn

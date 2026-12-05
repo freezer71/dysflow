@@ -110,6 +110,13 @@ if [ -n "$APP" ]; then
     case ",$FEATURES," in *,kokoro-onnx,*) APP_FEATURES="onnx" ;; esac
     case ",$FEATURES," in *,ocr,*) APP_FEATURES="${APP_FEATURES:+$APP_FEATURES,}ocr" ;; esac
     case ",$FEATURES," in *,stt-sherpa,*) APP_FEATURES="${APP_FEATURES:+$APP_FEATURES,}dictation" ;; esac
+    # Le bout en bout Windows (scripts/bout-en-bout-windows.ps1) : le micro
+    # d'essai, qui lit un WAV. Jamais pour une publication (release.yml ne
+    # pose pas DYSFLOW_ESSAI_MICRO_BUILD).
+    if [ "${DYSFLOW_ESSAI_MICRO_BUILD:-}" = 1 ]; then
+        APP_FEATURES="${APP_FEATURES:+$APP_FEATURES,}essai-micro"
+        echo "Attention : dysflow-app avec le micro d'essai (essai-micro), paquet à ne jamais publier." >&2
+    fi
     echo "Compilation de dysflow-app (features : ${APP_FEATURES:-aucune})…"
     DYSFLOW_PACKAGE_BUILD=1 cargo build --release --locked -p dysflow-app --features "$APP_FEATURES" "$@"
 fi
