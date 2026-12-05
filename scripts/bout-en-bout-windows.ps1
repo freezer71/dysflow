@@ -272,6 +272,11 @@ function Dictate([string] $label, [int] $speakSeconds) {
     $nextShot = $started.AddSeconds(30)
     while (-not (Test-Path $Done)) {
         if ($dysflow.HasExited) { break }
+        # La pilule partie avant la fin : la dictée a échoué, inutile d'attendre.
+        if ($pill -and -not ((Shown-Windows $dysflow.Id) | Where-Object { $_ -eq $pill })) {
+            Say "$label : la pilule est partie avant la fin de l'échantillon"
+            break
+        }
         if (((Get-Date) - $started).TotalSeconds -gt $speakSeconds) { break }
         if ((Get-Date) -gt $nextShot) {
             Shoot "$label-attente"

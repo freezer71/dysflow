@@ -138,6 +138,27 @@ impl Started {
 /// `absent` compte les sondes de suite où le téléchargement manque à
 /// l'instantané sans que le modèle soit installé ; à
 /// `DOWNLOAD_GONE_PROBES`, c'est un échec (Ruling 16, I6).
+/// Comment la dictée obtient son modèle, d'après le téléchargement du
+/// lecteur (il n'en mène qu'un à la fois).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadStart {
+    /// Le sien court déjà : suivi, pas relancé.
+    Follow,
+    /// Un autre court (la voix du premier lancement) : attendre sa fin,
+    /// sinon le lecteur refuserait (« téléchargement déjà en cours »).
+    Wait,
+    /// Rien ne court (ou un échec) : le demander.
+    Ask,
+}
+
+pub fn download_start(download: Option<&DownloadView>, model: &str) -> DownloadStart {
+    match download {
+        Some(d) if d.failed.is_none() && d.id == model => DownloadStart::Follow,
+        Some(d) if d.failed.is_none() => DownloadStart::Wait,
+        _ => DownloadStart::Ask,
+    }
+}
+
 pub fn download_step(
     download: Option<&DownloadView>,
     installed: bool,
@@ -704,17 +725,32 @@ impl DictationController {
     fn download(&mut self, cx: &mut Context<Self>) {
         let model = self.engine.model_id();
         self.downloading = model;
-        let following = self
-            .session
-            .snapshot()
-            .download
-            .is_some_and(|d| d.id == model && d.failed.is_none());
         self.download_absent = 0;
-        let reply = (!following).then(|| {
-            self.session
-                .post(move |reader| reader.install_voice(model).map_err(|e| e.to_string()))
-        });
         self._download = Some(cx.spawn(async move |this, cx| {
+            // Un autre téléchargement court : la pilule reste à 0 % jusqu'à
+            // sa fin, puis le modèle est demandé.
+            let start = loop {
+                let start = this.update(cx, |this, _| {
+                    download_start(this.session.snapshot().download.as_ref(), model)
+                });
+                match start {
+                    Ok(DownloadStart::Wait) => {
+                        cx.background_executor().timer(DOWNLOAD_POLL).await;
+                    }
+                    Ok(start) => break start,
+                    Err(_) => return,
+                }
+            };
+            let reply = (start == DownloadStart::Ask)
+                .then(|| {
+                    this.update(cx, |this, _| {
+                        this.session.post(move |reader| {
+                            reader.install_voice(model).map_err(|e| e.to_string())
+                        })
+                    })
+                    .ok()
+                })
+                .flatten();
             if let Some(reply) = reply {
                 let answer = cx
                     .background_spawn(async move { reply.wait_unbounded() })
@@ -810,6 +846,22 @@ mod tests {
             total: 200,
             failed: failed.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn the_dictation_waits_for_another_download_then_asks_for_its_own() {
+        assert_eq!(download_start(None, MODEL_ID), DownloadStart::Ask);
+        let voice = view("kokoro_82m_int8", 10, None);
+        assert_eq!(download_start(Some(&voice), MODEL_ID), DownloadStart::Wait);
+        let failed = view("kokoro_82m_int8", 10, Some("réseau"));
+        assert_eq!(download_start(Some(&failed), MODEL_ID), DownloadStart::Ask);
+        let own = view(MODEL_ID, 10, None);
+        assert_eq!(download_start(Some(&own), MODEL_ID), DownloadStart::Follow);
+        let own_failed = view(MODEL_ID, 10, Some("réseau"));
+        assert_eq!(
+            download_start(Some(&own_failed), MODEL_ID),
+            DownloadStart::Ask
+        );
     }
 
     #[test]
