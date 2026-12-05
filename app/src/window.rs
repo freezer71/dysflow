@@ -1219,12 +1219,13 @@ impl MainWindow {
                     .child(title),
             )
             .when(self.searching, |row| {
+                // Le champ est dans la barre de titre : il en cache la zone
+                // de déplacement, comme les boutons.
                 row.child(
-                    div()
+                    kit::in_title_bar(self.search.clone())
                         .flex_shrink(1.0)
                         .min_w(px(0.0))
-                        .overflow_hidden()
-                        .child(self.search.clone()),
+                        .overflow_hidden(),
                 )
             })
             .child(
@@ -1414,9 +1415,11 @@ impl MainWindow {
     }
 }
 
-/// Un bouton que les essais retrouvent par son nom (`debug_bounds`).
+/// Un bouton de l'en-tête, que les essais retrouvent par son nom
+/// (`debug_bounds`) ; dans la barre de titre, il en cache la zone de
+/// déplacement (`kit::in_title_bar`).
 fn selector(id: &'static str, button: impl IntoElement) -> impl IntoElement {
-    div().debug_selector(move || id.to_string()).child(button)
+    kit::in_title_bar(button).debug_selector(move || id.to_string())
 }
 
 /// La barre de titre dessine Réduire, Agrandir et Fermer : toujours sous

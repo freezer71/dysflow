@@ -119,6 +119,16 @@ fn drawing(name: &str, width: f32, color: Hsla) -> gpui::Svg {
 /// Un bouton de barre fait d'un seul dessin (`BarIconButton`) : la cible de
 /// 32 × 32, le dessin à cette taille, le symbole du Mac à sa place
 /// (`app/assets/icons`, une boîte de 32 pt).
+/// Un élément qu'on clique dans la barre de titre (`gpui_component::TitleBar`) :
+/// il cache ce qui est sous lui. Sous Windows, la rangée de la barre est une
+/// zone de déplacement ; sans ce blocage, GPUI y répond `HTCAPTION`, Windows
+/// prend l'appui pour un déplacement de la fenêtre et le clic n'arrive
+/// jamais à l'élément. Pas sur les boutons de barre eux-mêmes : un
+/// déclencheur de menu qui les entoure ne recevrait plus l'appui.
+pub fn in_title_bar(child: impl IntoElement) -> Div {
+    div().occlude().child(child)
+}
+
 pub fn glyph_button(id: impl Into<ElementId>, name: &str, selected: bool, cx: &App) -> Button {
     glyph_button_wide(id, name, TARGET, selected, cx)
 }
