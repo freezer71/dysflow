@@ -328,6 +328,10 @@ impl DictationController {
     }
 
     fn input(&mut self, input: Input, cx: &mut Context<Self>) {
+        let before = self.flow.phase().trace();
+        if let Some(line) = input.trace() {
+            eprintln!("dysflow: dictée : {line}");
+        }
         for effect in self.flow.input(input) {
             self.run(effect, cx);
         }
@@ -337,6 +341,14 @@ impl DictationController {
             for effect in self.flow.input(Input::Cancel) {
                 self.run(effect, cx);
             }
+        }
+        let after = self.flow.phase().trace();
+        // Le pourcentage du téléchargement change à chaque sonde : seul le
+        // passage d'une étape à l'autre est écrit.
+        if !(before.starts_with("téléchargement") && after.starts_with("téléchargement"))
+            && before != after
+        {
+            eprintln!("dysflow: dictée : {before} → {after}");
         }
         self.show_phase(cx);
         self.publish_active(cx);
@@ -393,8 +405,13 @@ impl DictationController {
         let gpui = cx
             .active_window()
             .is_some_and(|w| open.contains(&w) && Some(w.window_id()) != pill);
-        if crate::dictation::system::own_window_has_keyboard(gpui, (self.platform.foreground_own)())
-        {
+        let foreground = (self.platform.foreground_own)();
+        let own = crate::dictation::system::own_window_has_keyboard(gpui, foreground);
+        eprintln!(
+            "dysflow: dictée : remise ({}, fenêtre active de GPUI : {gpui}, premier plan à Dysflow : {foreground:?})",
+            if own { "copie" } else { "collage" }
+        );
+        if own {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.input(Input::Delivered(Delivery::Copied), cx);
             return;

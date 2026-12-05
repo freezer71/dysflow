@@ -574,7 +574,13 @@ async fn grab(
                 retries -= 1;
                 cx.background_executor().timer(RETRY_DELAY).await;
             }
-            result => return result,
+            result => {
+                match &result {
+                    Ok(_) => eprintln!("dysflow: raccourci : {combo} pris"),
+                    Err(error) => eprintln!("dysflow: raccourci : {combo} refusé ({error:?})"),
+                }
+                return result;
+            }
         }
     }
 }

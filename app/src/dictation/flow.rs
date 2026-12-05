@@ -117,6 +117,58 @@ pub struct Flow {
     memory: Option<u64>,
 }
 
+/// Les lignes du journal (`journal`) : l'étape, jamais le texte dicté.
+impl Phase {
+    pub fn trace(&self) -> String {
+        match self {
+            Phase::Hidden => "cachée".into(),
+            Phase::Preparing { download: None } => "préparation".into(),
+            Phase::Preparing { download: Some(f) } => format!("téléchargement {:.0} %", f * 100.0),
+            Phase::Listening => "écoute".into(),
+            Phase::Finishing => "fin de la parole".into(),
+            Phase::Holding(_) => "texte gardé dans la pilule".into(),
+            Phase::Delivering => "remise".into(),
+            Phase::Notice(message) => format!("avis : {message}"),
+            Phase::Failed(message) => format!("échec : {message}"),
+        }
+    }
+}
+
+impl Input {
+    /// `None` : une entrée trop fréquente pour le journal (le texte qui
+    /// s'écrit, la mémoire, la progression d'un téléchargement, les minuteurs).
+    pub fn trace(&self) -> Option<String> {
+        Some(match self {
+            Input::Toggle => "appui".into(),
+            Input::Cancel => "annulation".into(),
+            Input::ModelMissing => "modèle absent".into(),
+            Input::DownloadFailed(why) => format!("téléchargement refusé : {why}"),
+            Input::Engine(Event::Loading) => "moteur : chargement".into(),
+            Input::Engine(Event::Loaded(took)) => {
+                format!("moteur : chargé en {} ms", took.as_millis())
+            }
+            Input::Engine(Event::Ready) => "moteur : prêt".into(),
+            Input::Engine(Event::Ended { text }) => {
+                format!("moteur : fin, {} caractères", text.chars().count())
+            }
+            Input::Engine(Event::Failed(why)) => format!("moteur : échec : {why}"),
+            Input::MicFailed(why) => format!("micro : {why}"),
+            Input::Finished(Ok(text)) => {
+                format!("texte final, {} caractères", text.chars().count())
+            }
+            Input::Finished(Err(why)) => format!("texte final : échec : {why}"),
+            Input::Copied => "copié".into(),
+            Input::Hold(_) => "texte à copier".into(),
+            Input::Delivered(delivery) => format!("remise : {delivery:?}"),
+            Input::Download(_)
+            | Input::Timer(_)
+            | Input::Engine(Event::Partial { .. } | Event::Committed { .. } | Event::Memory(_)) => {
+                return None
+            }
+        })
+    }
+}
+
 impl Flow {
     pub fn new(clipboard_reachable: bool) -> Self {
         Flow {
@@ -511,6 +563,47 @@ fn copied() -> &'static str {
         "Text copied: press Ctrl+V to paste",
         "Texte copié : Ctrl+V pour le coller"
     )
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+
+    #[test]
+    fn the_journal_never_carries_the_dictated_text() {
+        let secret = "mon code est 1234";
+        let lines = [
+            Phase::Holding(secret.into()).trace(),
+            Input::Finished(Ok(secret.into())).trace().unwrap(),
+            Input::Engine(Event::Ended {
+                text: secret.into(),
+            })
+            .trace()
+            .unwrap(),
+            Input::Hold(secret.into()).trace().unwrap(),
+        ];
+        for line in lines {
+            assert!(!line.contains("1234"), "{line}");
+        }
+        assert_eq!(
+            Input::Finished(Ok(secret.into())).trace().unwrap(),
+            "texte final, 17 caractères"
+        );
+        let partial = Input::Engine(Event::Partial {
+            committed: secret.into(),
+            pending: String::new(),
+        });
+        assert_eq!(partial.trace(), None, "trop fréquent, et c'est du texte");
+    }
+
+    #[test]
+    fn a_download_says_its_share() {
+        let phase = Phase::Preparing {
+            download: Some(0.426),
+        };
+        assert_eq!(phase.trace(), "téléchargement 43 %");
+        assert_eq!(Input::Download(0.5).trace(), None);
+    }
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ pub mod help;
 pub mod hotkey;
 pub mod inputs;
 pub mod instance;
+pub mod journal;
 pub mod keymap;
 pub mod kit;
 pub mod launch;
@@ -295,6 +296,9 @@ pub fn run(launch: Launch) {
         }
         launch::Start::Exit(code, message) => finish(code, message),
     };
+    // L'instance qui garde l'app : sous Windows, sans console, ses messages
+    // vont au journal (`journal`).
+    journal::install();
     // Les ordres et les événements de l'icône, des autres fils vers GPUI. Le
     // canal existe avant GPUI : un ordre reçu pendant le démarrage y attend.
     let (inputs, received) = async_channel::unbounded::<ShellInput>();
