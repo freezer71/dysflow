@@ -71,6 +71,19 @@ public static class Native {
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll", EntryPoint = "GetClassLongPtrW")] public static extern IntPtr GetClassLongPtr(IntPtr h, int index);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, StringBuilder l);
+
+    // Le texte du Bloc-notes classique : son champ « Edit », par WM_GETTEXT.
+    // null : pas de champ « Edit » (un autre Bloc-notes).
+    public static string EditText(IntPtr window) {
+        IntPtr edit = FindWindowEx(window, IntPtr.Zero, "Edit", null);
+        if (edit == IntPtr.Zero) return null;
+        int length = (int) SendMessage(edit, 0x000E, IntPtr.Zero, IntPtr.Zero);   // WM_GETTEXTLENGTH
+        var text = new StringBuilder(length + 1);
+        SendMessage(edit, 0x000D, (IntPtr) (length + 1), text);                    // WM_GETTEXT
+        return text.ToString();
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
@@ -204,6 +217,8 @@ function Notepad-Element([IntPtr] $hwnd) {
 }
 
 function Notepad-Text([IntPtr] $hwnd) {
+    $direct = [Native]::EditText($hwnd)
+    if ($null -ne $direct) { return $direct }
     $element = Notepad-Element $hwnd
     if (-not $element) { return '' }
     $pattern = $null
