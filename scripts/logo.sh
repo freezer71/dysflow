@@ -1,5 +1,6 @@
 #!/bin/sh
-# Rasterise le logo : l'icône macOS (.icns) et le PNG que Linux affiche.
+# Rasterise le logo : l'icône macOS (.icns), l'icône Windows (.ico) et le
+# PNG que Linux affiche.
 #
 # Le dessin vit en SVG dans assets/logo (scripts/logo_gen.py le calcule) ;
 # ce script n'en tire que les images dont les systèmes ont besoin. Elles sont
@@ -78,6 +79,21 @@ cp "$TMP"/icon.iconset/*.png "$SET/"
 printf '{\n  "info" : { "author" : "xcode", "version" : 1 }\n}\n' \
     > macos/Resources/Assets.xcassets/Contents.json
 echo "  $SET"
+
+# Windows : une icône .ico, que app/build.rs met dans dysflow-app.exe (la
+# ressource n° 1, que GPUI donne à ses fenêtres). Les petites tailles de la
+# barre des tâches et des listes (16 à 32, selon l'échelle de l'écran)
+# prennent la marque au trait gras, comme sur le Mac.
+mkdir -p "$TMP/ico"
+ico=""
+for t in petite:16 petite:20 petite:24 petite:32 grande:40 grande:48 grande:64 grande:256; do
+    cp "$TMP/${t%%:*}.png" "$TMP/ico/${t#*:}.png"
+    sips -z "${t#*:}" "${t#*:}" "$TMP/ico/${t#*:}.png" >/dev/null
+    ico="$ico $TMP/ico/${t#*:}.png"
+done
+# shellcheck disable=SC2086 # les chemins viennent de mktemp, sans espace.
+python3 -I scripts/ico.py "$LOGO/dysflow.ico" $ico
+echo "  $LOGO/dysflow.ico"
 
 # Linux : un seul PNG, à la taille que réclament les thèmes d'icônes.
 cp "$TMP/grande.png" "$LOGO/dysflow.png"
