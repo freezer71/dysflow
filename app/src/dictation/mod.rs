@@ -13,4 +13,5 @@ pub mod requests;
 pub mod system;
 pub mod wayland;
 pub mod window;
+pub mod windows_paste;
 pub use requests::{DictationRequest, DictationRequests};

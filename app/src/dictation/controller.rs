@@ -51,7 +51,8 @@ pub type OpenPill = Box<dyn Fn(&mut App) -> Result<WindowHandle<PillView>, Strin
 /// GPUI et une doublure du moyen de saisie.
 pub struct PillPlatform {
     pub clipboard_reachable: bool,
-    /// `None` : sous Wayland, le texte attend « Copier » dans la pilule.
+    /// `None` : sans moyen de saisie (Linux sans Wayland, ou sans la
+    /// dictée), le texte attend « Copier » dans la pilule.
     pub deliverer: Option<Arc<dyn Deliverer>>,
     pub open: OpenPill,
 }
@@ -59,11 +60,12 @@ pub struct PillPlatform {
 /// La pilule de ce système : `window::open`, et le presse-papiers selon
 /// `WAYLAND_DISPLAY`. Sous Wayland (Linux, avec la dictée), le moyen de
 /// saisie de `dictation::wayland` ; sa connexion attend la première dictée.
+/// Sous Windows (avec la dictée), celui de `dictation::windows_paste`.
 pub fn for_this_system() -> PillPlatform {
     let wayland = std::env::var("WAYLAND_DISPLAY").ok();
     PillPlatform {
         clipboard_reachable: clipboard_reachable(std::env::consts::OS, wayland.as_deref()),
-        deliverer: wayland_deliverer(wayland.as_deref()),
+        deliverer: wayland_deliverer(wayland.as_deref()).or_else(windows_deliverer),
         open: Box::new(crate::dictation::window::open),
     }
 }
@@ -79,6 +81,18 @@ fn wayland_deliverer(display: Option<&str>) -> Option<Arc<dyn Deliverer>> {
         }
     }
     let _ = display;
+    None
+}
+
+/// Le moyen de saisie sous Windows (`dictation::windows_paste`) : le texte
+/// au presse-papiers, Ctrl+V par `SendInput`, l'ancien contenu remis.
+fn windows_deliverer() -> Option<Arc<dyn Deliverer>> {
+    #[cfg(windows)]
+    {
+        if cfg!(feature = "dictation") {
+            return Some(Arc::new(crate::dictation::windows_paste::WindowsDeliverer));
+        }
+    }
     None
 }
 
