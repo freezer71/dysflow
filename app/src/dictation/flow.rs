@@ -494,9 +494,9 @@ impl Flow {
         }
         self.kept = true;
         let mut out = vec![Effect::Remember(text.clone())];
-        if !self.clipboard_reachable && self.delivering {
-            // La pilule est partie : le texte va à l'app ; la panne du micro
-            // attend la réponse (`delivered`).
+        if self.delivering {
+            // La pilule est partie : le texte va à l'app (Wayland, Windows) ;
+            // la panne du micro attend la réponse (`delivered`).
             self.mic_failure = failure;
             self.delivered = Some(text.clone());
             self.phase = Phase::Delivering;
@@ -541,6 +541,19 @@ impl Flow {
                 out
             }
             (Delivery::Copied, Some(failure)) => self.fail(failed_but_copied(&failure), vec![]),
+            // Rien de collé, presse-papiers à portée (Windows) : copié,
+            // comme sans moyen de saisie.
+            (Delivery::Unreachable, failure) if self.clipboard_reachable => {
+                let mut out = vec![Effect::WriteClipboard(text)];
+                match failure {
+                    Some(failure) => self.fail(failed_but_copied(&failure), out),
+                    None => {
+                        out.insert(0, Effect::Show);
+                        out.extend(self.notice());
+                        out
+                    }
+                }
+            }
             // Le texte prime sur la panne, comme sans moyen de saisie.
             (Delivery::Unreachable, _) => {
                 self.phase = Phase::Holding(text);
@@ -918,15 +931,48 @@ mod tests {
         assert_eq!(f.phase(), &Phase::Holding("bonjour".into()));
         assert_eq!(f.input(Input::Delivered(Delivery::Pasted)), vec![]);
         assert_eq!(f.phase(), &Phase::Holding("bonjour".into()));
-        // Là où le presse-papiers est à portée, `delivering` ne change rien.
+    }
+
+    /// Windows : le presse-papiers est à portée, et un moyen de saisie
+    /// colle le texte. Il l'emporte : sans lui, le texte n'était que copié.
+    #[test]
+    fn with_a_deliverer_the_text_is_delivered_even_where_the_clipboard_is_reachable() {
         let mut f = Flow::new(true).delivering();
         f.input(Input::Toggle);
         f.input(Input::Engine(Event::Ready));
         let n = timer_of(&f.input(Input::Toggle));
         f.input(Input::Finished(Ok("bonjour".into())));
         let end = f.input(Input::Timer(n));
-        assert!(end.contains(&Effect::WriteClipboard("bonjour".into())));
-        assert!(!end.iter().any(|e| matches!(e, Effect::Deliver(_))));
+        assert_eq!(
+            end,
+            vec![
+                Effect::Remember("bonjour".into()),
+                Effect::Deliver("bonjour".into())
+            ]
+        );
+        assert_eq!(f.phase(), &Phase::Delivering);
+    }
+
+    /// Windows, le collage impossible : le texte est copié et la pilule le
+    /// dit, comme sans moyen de saisie (pas de « Copier » à cliquer).
+    #[test]
+    fn an_unreachable_delivery_copies_where_the_clipboard_is_reachable() {
+        with_ui_lang(UiLang::Fr, || {
+            let mut f = Flow::new(true).delivering();
+            f.input(Input::Toggle);
+            f.input(Input::Engine(Event::Ready));
+            let n = timer_of(&f.input(Input::Toggle));
+            f.input(Input::Finished(Ok("bonjour".into())));
+            f.input(Input::Timer(n));
+            let out = f.input(Input::Delivered(Delivery::Unreachable));
+            assert_eq!(out[0], Effect::Show);
+            assert_eq!(out[1], Effect::WriteClipboard("bonjour".into()));
+            assert!(matches!(out[2], Effect::After(d, _) if d == NOTICE));
+            assert_eq!(
+                f.phase(),
+                &Phase::Notice("Texte copié : Ctrl+V pour le coller".into())
+            );
+        });
     }
 
     #[test]

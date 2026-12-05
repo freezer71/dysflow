@@ -359,6 +359,32 @@ fn on_wayland_copy_last_opens_the_pill_with_the_text(cx: &mut TestAppContext) {
     assert_eq!(clipboard(cx).as_deref(), Some("Déjà dit."));
 }
 
+/// Windows : le presse-papiers est à portée de GPUI, mais le moyen de
+/// saisie colle quand même le texte dans l'app au premier plan. (Avant, le
+/// presse-papiers à portée l'emportait : le texte n'était que copié.)
+#[gpui::test]
+fn on_windows_the_dictation_is_pasted_by_the_deliverer(cx: &mut TestAppContext) {
+    let fake = FakeDeliverer::new(Delivery::Pasted, true);
+    let deliverer: Arc<dyn Deliverer> = fake.clone();
+    let rig = rig_full(
+        cx,
+        silent_session(),
+        speaking_engine(),
+        true,
+        true,
+        Some(deliverer),
+        || Some(false),
+    );
+    rig.listening(cx);
+    rig.press(cx);
+    rig.settle(cx, "le collage", |_, _| !fake.pasted().is_empty());
+    rig.settle(cx, "la fin, sans pilule", |r, cx| {
+        r.phase(cx) == Phase::Hidden && cx.windows().is_empty()
+    });
+    assert_eq!(fake.pasted(), vec!["Bonjour".to_string()]);
+    assert_eq!(clipboard(cx), None, "le moyen de saisie s'en charge");
+}
+
 #[gpui::test]
 fn under_wayland_the_dictation_is_pasted_by_the_deliverer(cx: &mut TestAppContext) {
     let fake = FakeDeliverer::new(Delivery::Pasted, true);
