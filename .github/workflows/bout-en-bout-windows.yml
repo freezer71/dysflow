@@ -49,6 +49,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: bout-en-bout
+          # Un bout en bout qui échoue garde quand même sa compilation.
+          cache-on-failure: true
       - name: Clé des archives épinglées (ONNX Runtime, sherpa-onnx)
         id: archives
         shell: bash

@@ -261,17 +261,17 @@ function Dictate([string] $label, [int] $speakSeconds) {
     [Native]::Keys([byte[]] (0x2E))         # Suppr
     Start-Sleep -Milliseconds 300
     Check "$label : le Bloc-notes a le clavier" ([Native]::GetForegroundWindow() -eq $notepadWindow)
-    $before = @(Shown-Windows $app.Id)
+    $before = @(Shown-Windows $dysflow.Id)
     Press-Dictation
-    $pill = Wait-Until { @(Shown-Windows $app.Id | Where-Object { $before -notcontains $_ }) | Select-Object -First 1 } 15 'la pilule'
+    $pill = Wait-Until { @(Shown-Windows $dysflow.Id | Where-Object { $before -notcontains $_ }) | Select-Object -First 1 } 15 'la pilule'
     Shoot "$label-pilule"
-    Check "$label : Ctrl+Alt+D ouvre la pilule" ($null -ne $pill) (Describe-Windows $app.Id)
+    Check "$label : Ctrl+Alt+D ouvre la pilule" ($null -ne $pill) (Describe-Windows $dysflow.Id)
     Check "$label : la pilule ne prend pas le clavier" ([Native]::GetForegroundWindow() -eq $notepadWindow)
 
     $started = Get-Date
     $nextShot = $started.AddSeconds(30)
     while (-not (Test-Path $Done)) {
-        if ($app.HasExited) { break }
+        if ($dysflow.HasExited) { break }
         if (((Get-Date) - $started).TotalSeconds -gt $speakSeconds) { break }
         if ((Get-Date) -gt $nextShot) {
             Shoot "$label-attente"
@@ -300,11 +300,11 @@ function Dictate([string] $label, [int] $speakSeconds) {
     Start-Sleep -Milliseconds 1500
     $clipboard = (Get-Clipboard -Raw)
     Check "$label : le presse-papiers d'avant revient" ($clipboard -eq $Sentinel) "(il contient : « $clipboard »)"
-    $gone = Wait-Until { -not ((Shown-Windows $app.Id) | Where-Object { $_ -eq $pill }) } 10 'la pilule qui part'
+    $gone = Wait-Until { -not ((Shown-Windows $dysflow.Id) | Where-Object { $_ -eq $pill }) } 10 'la pilule qui part'
     Check "$label : la pilule part" ([bool] $gone)
 }
 
-$app = $null
+$dysflow = $null
 $notepad = $null
 try {
     Say "Paquet : $Exe"
@@ -318,14 +318,14 @@ try {
     if (-not $notepadWindow) { throw 'Le Bloc-notes ne s''ouvre pas.' }
 
     # 1. Le lancement, comme un double clic : ni argument ni sortie d'erreur.
-    $app = Start-Process -FilePath $Exe -WorkingDirectory $App -PassThru
-    $reader = Wait-Until { Shown-Windows $app.Id | Select-Object -First 1 } 60 'la fenêtre du lecteur'
+    $dysflow = Start-Process -FilePath $Exe -WorkingDirectory $App -PassThru
+    $reader = Wait-Until { Shown-Windows $dysflow.Id | Select-Object -First 1 } 60 'la fenêtre du lecteur'
     Start-Sleep -Seconds 5
     Shoot 'lancement'
-    Check 'lancement : la fenêtre du lecteur s''ouvre' ($null -ne $reader) (Describe-Windows $app.Id)
+    Check 'lancement : la fenêtre du lecteur s''ouvre' ($null -ne $reader) (Describe-Windows $dysflow.Id)
     if (-not $reader) { throw 'Sans lecteur, la suite n''a pas de sens.' }
-    $shown = @(Shown-Windows $app.Id)
-    Check 'lancement : une seule fenêtre, pas de pilule' ($shown.Count -eq 1) (Describe-Windows $app.Id)
+    $shown = @(Shown-Windows $dysflow.Id)
+    Check 'lancement : une seule fenêtre, pas de pilule' ($shown.Count -eq 1) (Describe-Windows $dysflow.Id)
     $icon = [Native]::GetClassLongPtr($reader, -14)   # GCLP_HICON
     Check 'lancement : la fenêtre porte une icône' ($icon -ne [IntPtr]::Zero)
 
@@ -343,15 +343,15 @@ try {
     if ($gear) {
         $rect = $gear.Current.BoundingRectangle
         Say ('roue à {0}' -f $rect)
-        $before = @(Shown-Windows $app.Id)
+        $before = @(Shown-Windows $dysflow.Id)
         [Native]::Click([int] ($rect.X + $rect.Width / 2), [int] ($rect.Y + $rect.Height / 2))
-        $settings = Wait-Until { @(Shown-Windows $app.Id | Where-Object { $before -notcontains $_ }) | Select-Object -First 1 } 10 'la fenêtre des réglages'
+        $settings = Wait-Until { @(Shown-Windows $dysflow.Id | Where-Object { $before -notcontains $_ }) | Select-Object -First 1 } 10 'la fenêtre des réglages'
         Start-Sleep -Seconds 1
         Shoot 'reglages'
-        Check 'réglages : le clic sur la roue ouvre les réglages' ($null -ne $settings) (Describe-Windows $app.Id)
+        Check 'réglages : le clic sur la roue ouvre les réglages' ($null -ne $settings) (Describe-Windows $dysflow.Id)
         if ($settings) {
             [Native]::PostMessage($settings, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null   # WM_CLOSE
-            $closed = Wait-Until { -not ((Shown-Windows $app.Id) | Where-Object { $_ -eq $settings }) } 10 'la fermeture des réglages'
+            $closed = Wait-Until { -not ((Shown-Windows $dysflow.Id) | Where-Object { $_ -eq $settings }) } 10 'la fermeture des réglages'
             Check 'réglages : la fenêtre se ferme' ([bool] $closed)
         }
     }
@@ -362,18 +362,18 @@ try {
     # 4. La même, modèle chargé, lecteur fermé.
     [Native]::PostMessage($reader, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     Start-Sleep -Seconds 3
-    Check 'lecteur fermé : l''app reste ouverte' (-not $app.HasExited) (Describe-Windows $app.Id)
-    if (-not $app.HasExited) {
+    Check 'lecteur fermé : l''app reste ouverte' (-not $dysflow.HasExited) (Describe-Windows $dysflow.Id)
+    if (-not $dysflow.HasExited) {
         Dictate 'dictee-2' 120
     }
 
     # Au repos : le processeur de l'app sur 10 s (une boucle se verrait ici).
-    if (-not $app.HasExited) {
-        $app.Refresh()
-        $cpu = $app.TotalProcessorTime
+    if (-not $dysflow.HasExited) {
+        $dysflow.Refresh()
+        $cpu = $dysflow.TotalProcessorTime
         Start-Sleep -Seconds 10
-        $app.Refresh()
-        $spent = ($app.TotalProcessorTime - $cpu).TotalMilliseconds
+        $dysflow.Refresh()
+        $spent = ($dysflow.TotalProcessorTime - $cpu).TotalMilliseconds
         Check 'au repos : l''app ne travaille pas' ($spent -lt 1000) ('({0:N0} ms de processeur en 10 s)' -f $spent)
     }
 } catch {
@@ -381,10 +381,10 @@ try {
     $script:Failures.Add("arrêt du script : $_")
 } finally {
     Shoot 'fin'
-    if ($app -and -not $app.HasExited) {
-        Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
-    } elseif ($app) {
-        Say "L'app est sortie, code $($app.ExitCode)"
+    if ($dysflow -and -not $dysflow.HasExited) {
+        Stop-Process -Id $dysflow.Id -Force -ErrorAction SilentlyContinue
+    } elseif ($dysflow) {
+        Say "L'app est sortie, code $($dysflow.ExitCode)"
     }
     if ($notepad -and -not $notepad.HasExited) {
         Stop-Process -Id $notepad.Id -Force -ErrorAction SilentlyContinue
