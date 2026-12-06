@@ -689,7 +689,7 @@ impl SettingsPage {
     /// « Choisir le raccourci… » : la fenêtre du bureau.
     pub(crate) fn choose_shortcut(&mut self, cx: &mut Context<Self>) {
         if let Some(service) = self.shortcut.clone() {
-            service.update(cx, |s, cx| s.choose(cx));
+            service.update(cx, |s, cx| s.choose(Action::Dictate, cx));
         }
     }
 

@@ -176,15 +176,19 @@ pub struct ShortcutService {
     slots: [Slot; 3],
     /// Le bureau est Hyprland : la syntaxe de sa config (`portal.hyprland`).
     hyprland: Option<HyprSyntax>,
-    /// La fenêtre du portail a déjà été proposée une fois pour les
-    /// raccourcis de la session (la première proposition, jamais refaite
-    /// d'elle-même) : `dictation_shortcut_offered`, gardé tel quel d'une
-    /// version qui ne portait que la dictée.
-    offered: bool,
-    /// Le portail a déjà accepté au moins un raccourci de la session : chaque
-    /// session relie les trois sans fenêtre de Dysflow
-    /// (`PortalCommand::Rebind`) ; `dictation_shortcut_bound`.
-    bound: bool,
+    /// Par action (ordre d'`Action::ALL`) : la fenêtre du portail a déjà
+    /// proposé son raccourci une fois (la première proposition, jamais
+    /// refaite d'elle-même) ; `Action::offered`, persistant.
+    offered: [bool; 3],
+    /// Par action : le portail a déjà accepté son raccourci une fois ;
+    /// chaque session le relie sans fenêtre (`PortalCommand::Rebind`), lui
+    /// seul. `Action::bound`, persistant.
+    bound: [bool; 3],
+    /// Par action : son raccourci est lié dans la session en cours.
+    here: [bool; 3],
+    /// Les réglages n'ont pas pu être lus : le lien suit ce que le bureau
+    /// liste.
+    follow_listing: bool,
     /// L'enregistreur est ouvert : les prises sont lâchées.
     suspended: bool,
     /// La prise d'Échap, pendant une dictée seulement.
@@ -195,12 +199,13 @@ pub struct ShortcutService {
     pressed: async_channel::Sender<Hotkey>,
     /// Les demandes au portail ; `None` hors du portail ou une fois parti.
     commands: Option<async_channel::Sender<PortalCommand>>,
-    /// La demande au portail en attente de sa réponse (Ruling 9 : une à
-    /// la fois).
-    pending: Option<Pending>,
-    /// Un clic sur « Choisir le raccourci… » pendant un `Rebind` : la
-    /// fenêtre suit sa réponse.
-    choose_next: bool,
+    /// La demande au portail en attente de sa réponse, et ses actions
+    /// (Ruling 9 : une à la fois).
+    pending: Option<(Pending, Vec<Action>)>,
+    /// Les actions à proposer dans une fenêtre après la réponse d'un
+    /// `Rebind` (une première proposition, ou un clic sur « Choisir le
+    /// raccourci… » pendant le lien).
+    queued: Vec<Action>,
     /// La dernière opération sur la prise.
     work: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
@@ -252,15 +257,17 @@ impl ShortcutService {
             portal,
             slots: Action::ALL.map(Slot::new),
             hyprland: None,
-            offered: false,
-            bound: false,
+            offered: [false; 3],
+            bound: [false; 3],
+            here: [false; 3],
+            follow_listing: false,
             suspended: false,
             escape: None,
             escape_pending: false,
             pressed,
             commands: None,
             pending: None,
-            choose_next: false,
+            queued: Vec::new(),
             work: None,
             _tasks: vec![listen, start],
             _observed: observed,
@@ -297,11 +304,12 @@ impl ShortcutService {
             .then(|| hyprland_line(action, &slot.combo, syntax == HyprSyntax::Lua))
     }
 
-    /// Le bouton de la ligne, avec le portail : la fenêtre du bureau, une à
-    /// la fois, pour les trois raccourcis de la session.
-    pub fn choose(&mut self, _cx: &mut Context<Self>) {
-        if matches!(self.state(Action::Dictate), ShortcutState::Portal { .. }) {
-            self.send_choose();
+    /// Le bouton de la ligne de `action`, avec le portail : la fenêtre du
+    /// bureau, une à la fois. Elle lie l'action si elle ne l'est pas
+    /// (`BindShortcuts`), sinon elle la change (`configure_shortcuts`).
+    pub fn choose(&mut self, action: Action, cx: &mut Context<Self>) {
+        if matches!(self.state(action), ShortcutState::Portal { .. }) {
+            self.offer(vec![action], cx);
         }
     }
 
@@ -356,22 +364,20 @@ impl ShortcutService {
     }
 
     fn started(&mut self, settings: Option<SettingsView>, available: bool, cx: &mut Context<Self>) {
-        let (offered, bound) = match &settings {
-            Some(s) => (s.dictation_shortcut_offered, s.dictation_shortcut_bound),
-            // Le lecteur n'a pas répondu : aucune fenêtre du bureau sans
-            // savoir si elle a déjà été proposée ; le lien suivra alors ce
-            // que le bureau liste.
-            None => (true, false),
-        };
         for action in Action::ALL {
             // Un réglage illisible prend la combinaison par défaut.
             self.slot_mut(action).combo = settings
                 .as_ref()
                 .and_then(|s| Hotkey::parse(action.setting(s)).ok())
                 .unwrap_or_else(|| action.default_combo());
+            let i = action as usize;
+            // Le lecteur n'a pas répondu : aucune fenêtre du bureau sans
+            // savoir si elle a déjà été proposée ; le lien suivra alors ce
+            // que le bureau liste.
+            self.offered[i] = settings.as_ref().is_none_or(|s| action.offered(s));
+            self.bound[i] = settings.as_ref().is_some_and(|s| action.bound(s));
         }
-        self.offered = offered;
-        self.bound = bound;
+        self.follow_listing = settings.is_none();
         let means = match choose_means(cfg!(windows), available, self.grabber.is_some()) {
             Means::Grab if self.grabber.is_none() => Means::Command,
             means => means,
@@ -415,49 +421,80 @@ impl ShortcutService {
     fn portal_event(&mut self, event: PortalEvent, cx: &mut Context<Self>) {
         match event {
             PortalEvent::Ready { triggers } => {
-                if any_bound(&triggers) || self.bound {
-                    // Déjà accepté une fois (listé par le bureau, ou dit
-                    // par la config quand le bureau ne liste que la
-                    // session) : les trois reliés sans fenêtre de Dysflow,
-                    // sinon KDE ≥ 6.7.4 les garde inactifs dans cette
-                    // session. Un raccourci que le bureau ne connaît pas
-                    // encore (« lire » et « lecteur » après une version qui
-                    // ne portait que la dictée) peut y ouvrir la sienne :
-                    // c'est le bureau qui l'exige.
-                    self.send(PortalCommand::Rebind {
-                        preferred: self.preferred(),
-                    });
-                } else if !self.offered {
-                    // Rien de lié, et jamais proposé : la fenêtre du
-                    // bureau, une fois dans la vie de la config.
-                    self.offered = true;
-                    self.send_choose();
-                    self.save(
-                        SettingsPatch {
-                            dictation_shortcut_offered: Some(true),
-                            ..Default::default()
-                        },
-                        cx,
-                    );
+                let listed =
+                    |action: Action| triggers.iter().any(|(a, t)| *a == action && t.is_some());
+                // Déjà accepté une fois (dit par la config, ou listé par le
+                // bureau quand la config ne dit rien) : relié sans fenêtre,
+                // sinon KDE ≥ 6.7.4 le garde inactif dans cette session.
+                // Jamais un raccourci nouveau : sa fenêtre ferait annuler
+                // tout le lien.
+                let known: Vec<Action> = Action::ALL
+                    .into_iter()
+                    .filter(|&a| {
+                        let i = a as usize;
+                        self.bound[i] || (listed(a) && (!self.offered[i] || self.follow_listing))
+                    })
+                    .collect();
+                // Jamais proposé : la fenêtre du bureau, une fois dans la
+                // vie de la config, après le lien.
+                let new: Vec<Action> = Action::ALL
+                    .into_iter()
+                    .filter(|&a| !known.contains(&a) && !self.offered[a as usize])
+                    .collect();
+                // La ligne montre ce que le bureau liste pour ce qui va
+                // être relié ; le reste n'est pas actif dans la session.
+                let shown = triggers
+                    .into_iter()
+                    .map(|(a, t)| (a, t.filter(|_| known.contains(&a))))
+                    .collect();
+                self.set_triggers(shown);
+                if !known.is_empty() {
+                    let preferred = self.preferred(&known);
+                    self.send(Pending::Rebind, known, PortalCommand::Rebind { preferred });
                 }
-                self.note_bound(&triggers, cx);
-                self.set_triggers(triggers);
+                if !new.is_empty() {
+                    self.offer(new, cx);
+                }
             }
             PortalEvent::Bound { triggers } => {
-                let answered = self.pending.take();
-                if answered == Some(Pending::Rebind) && !any_bound(&triggers) {
-                    // Le bureau avait oublié les raccourcis, et sa fenêtre
-                    // est refusée : plus de lien à chaque lancement, sinon
-                    // elle reviendrait toujours. `offered` reste : rien ne
-                    // se rouvre de soi-même, le bouton de la ligne reste.
-                    self.forget_bound(cx);
-                } else {
-                    self.note_bound(&triggers, cx);
+                self.pending = None;
+                for (action, trigger) in &triggers {
+                    let on = trigger.is_some();
+                    self.here[*action as usize] = on;
+                    // Retirée de la réponse : comme une proposition refusée,
+                    // elle ne revient pas d'elle-même.
+                    self.set_bound(*action, on, cx);
+                    if !on {
+                        self.mark_offered(*action, cx);
+                    }
                 }
                 self.set_triggers(triggers);
-                if std::mem::take(&mut self.choose_next) {
-                    self.send_choose();
+                self.answered(cx);
+            }
+            PortalEvent::Refused => {
+                // Toute la demande annulée : ses actions qui n'étaient pas
+                // déjà liées dans la session restent sans raccourci, et ne
+                // sont plus ni reliées ni proposées d'elles-mêmes (sinon la
+                // fenêtre reviendrait à chaque lancement). Le bouton de la
+                // ligne reste.
+                let asked = self.pending.take().map(|(_, a)| a).unwrap_or_default();
+                for action in asked {
+                    if !self.here[action as usize] {
+                        self.slot_mut(action).state = ShortcutState::Portal { trigger: None };
+                        self.set_bound(action, false, cx);
+                        self.mark_offered(action, cx);
+                    }
                 }
+                self.answered(cx);
+            }
+            PortalEvent::Changed { triggers } => {
+                for (action, trigger) in &triggers {
+                    self.here[*action as usize] = trigger.is_some();
+                    if trigger.is_some() {
+                        self.set_bound(*action, true, cx);
+                    }
+                }
+                self.set_triggers(triggers);
             }
             PortalEvent::Activated(action) => self.activated(action, cx),
             PortalEvent::Failed(reason) => {
@@ -471,7 +508,8 @@ impl ShortcutService {
                 );
                 self.commands = None;
                 self.pending = None;
-                self.choose_next = false;
+                self.queued.clear();
+                self.here = [false; 3];
                 if self.grabber.is_some() {
                     // Une session X11 : la prise directe prend le relais.
                     for slot in &mut self.slots {
@@ -489,17 +527,47 @@ impl ShortcutService {
         cx.notify();
     }
 
-    fn send_choose(&mut self) {
-        self.send(PortalCommand::Choose {
-            preferred: self.preferred(),
-        });
+    /// La réponse est arrivée : les propositions en attente suivent.
+    fn answered(&mut self, cx: &mut Context<Self>) {
+        let queued = std::mem::take(&mut self.queued);
+        if !queued.is_empty() {
+            self.offer(queued, cx);
+        }
     }
 
-    /// Les combinaisons des réglages, proposées au bureau.
-    fn preferred(&self) -> Preferred {
-        Action::ALL
+    /// La fenêtre du bureau pour `targets`. La demande porte aussi les
+    /// raccourcis déjà liés dans la session : un `BindShortcuts` peut
+    /// remplacer la liste de la session (KDE), et une fenêtre fermée n'en
+    /// délie aucun. Pendant un `Rebind`, elle suit sa réponse ; pendant une
+    /// fenêtre ouverte, rien (Ruling 9).
+    fn offer(&mut self, targets: Vec<Action>, cx: &mut Context<Self>) {
+        if let Some((kind, _)) = &self.pending {
+            if *kind == Pending::Rebind {
+                for action in targets {
+                    if !self.queued.contains(&action) {
+                        self.queued.push(action);
+                    }
+                }
+            }
+            return;
+        }
+        let asked: Vec<Action> = Action::ALL
             .into_iter()
-            .map(|action| (action, self.slot(action).combo))
+            .filter(|a| self.here[*a as usize] || targets.contains(a))
+            .collect();
+        let preferred = self.preferred(&asked);
+        if self.send(Pending::Choose, asked, PortalCommand::Choose { preferred }) {
+            for action in targets {
+                self.mark_offered(action, cx);
+            }
+        }
+    }
+
+    /// Les combinaisons des réglages de `actions`, proposées au bureau.
+    fn preferred(&self, actions: &[Action]) -> Preferred {
+        actions
+            .iter()
+            .map(|&action| (action, self.slot(action).combo))
             .collect()
     }
 
@@ -510,59 +578,43 @@ impl ShortcutService {
         }
     }
 
-    /// Une demande au portail, une à la fois (Ruling 9) : un lien
+    /// Une demande au portail, sans autre en attente (Ruling 9) : un lien
     /// silencieux peut, lui aussi, ouvrir une fenêtre (KDE < 6.4, ou un
-    /// raccourci oublié par le bureau). Un `Choose` pendant un `Rebind`
-    /// suit sa réponse ; pendant une fenêtre ouverte, il ne fait rien.
-    fn send(&mut self, command: PortalCommand) {
-        let kind = match command {
-            PortalCommand::Choose { .. } => Pending::Choose,
-            PortalCommand::Rebind { .. } => Pending::Rebind,
-        };
-        if let Some(pending) = self.pending {
-            if pending == Pending::Rebind && kind == Pending::Choose {
-                self.choose_next = true;
-            }
-            return;
+    /// raccourci oublié par le bureau). Vrai si elle est partie.
+    fn send(&mut self, kind: Pending, actions: Vec<Action>, command: PortalCommand) -> bool {
+        if self.pending.is_some() {
+            return false;
         }
-        if let Some(commands) = &self.commands {
-            if commands.try_send(command).is_ok() {
-                self.pending = Some(kind);
-            }
+        let sent = self
+            .commands
+            .as_ref()
+            .is_some_and(|commands| commands.try_send(command).is_ok());
+        if sent {
+            self.pending = Some((kind, actions));
         }
+        sent
     }
 
-    /// Plus aucun raccourci n'est accepté : `dictation_shortcut_bound`
-    /// repasse à faux.
-    fn forget_bound(&mut self, cx: &mut Context<Self>) {
-        if !self.bound {
+    /// Le raccourci de `action` accepté (ou plus) par le portail, enregistré
+    /// s'il change : un raccourci accepté est relié à chaque lancement.
+    fn set_bound(&mut self, action: Action, on: bool, cx: &mut Context<Self>) {
+        let i = action as usize;
+        if self.bound[i] == on {
             return;
         }
-        self.bound = false;
-        self.save(
-            SettingsPatch {
-                dictation_shortcut_bound: Some(false),
-                ..Default::default()
-            },
-            cx,
-        );
+        self.bound[i] = on;
+        self.save(action.bound_patch(on), cx);
     }
 
-    /// Un raccourci lié par le bureau, vu pour la première fois :
-    /// `dictation_shortcut_bound` enregistré, pour relier les trois à
-    /// chaque lancement.
-    fn note_bound(&mut self, triggers: &Triggers, cx: &mut Context<Self>) {
-        if !any_bound(triggers) || self.bound {
+    /// Le raccourci de `action` proposé une fois, enregistré : il ne l'est
+    /// plus d'office.
+    fn mark_offered(&mut self, action: Action, cx: &mut Context<Self>) {
+        let i = action as usize;
+        if self.offered[i] {
             return;
         }
-        self.bound = true;
-        self.save(
-            SettingsPatch {
-                dictation_shortcut_bound: Some(true),
-                ..Default::default()
-            },
-            cx,
-        );
+        self.offered[i] = true;
+        self.save(action.offered_patch(true), cx);
     }
 
     /// Enregistre `patch` sans attendre ; un refus d'écrire va sur la
@@ -629,11 +681,6 @@ impl ShortcutService {
             perform(this, op, cx).await;
         }));
     }
-}
-
-/// Le bureau a-t-il lié au moins un des raccourcis ?
-fn any_bound(triggers: &Triggers) -> bool {
-    triggers.iter().any(|(_, trigger)| trigger.is_some())
 }
 
 /// Le genre d'une prise refusée, pour la ligne. Le détail d'une panne va

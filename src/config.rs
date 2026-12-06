@@ -58,6 +58,16 @@ pub struct AppConfig {
     /// Le raccourci global qui affiche ou masque le lecteur (app de bureau,
     /// Linux et Windows), écrit `Ctrl+Alt+S`.
     pub reader_shortcut: String,
+    /// Comme `dictation_shortcut_offered`, pour le raccourci de la lecture
+    /// de la sélection : le portail l'a déjà proposé une fois.
+    pub read_shortcut_offered: bool,
+    /// Comme `dictation_shortcut_bound` : le portail a déjà accepté le
+    /// raccourci de la lecture de la sélection une fois.
+    pub read_shortcut_bound: bool,
+    /// Le portail a déjà proposé le raccourci du lecteur une fois.
+    pub reader_shortcut_offered: bool,
+    /// Le portail a déjà accepté le raccourci du lecteur une fois.
+    pub reader_shortcut_bound: bool,
     /// Le modèle de dictée de l'app de bureau (Linux et Windows), par
     /// l'identifiant de son paquet ; vide (un fichier d'avant ce réglage) :
     /// Parakeet v3 int8. L'app Mac ne le lit pas.
@@ -82,6 +92,10 @@ impl Default for AppConfig {
             dictation_shortcut_bound: false,
             read_shortcut: "Ctrl+Alt+Space".to_string(),
             reader_shortcut: "Ctrl+Alt+S".to_string(),
+            read_shortcut_offered: false,
+            read_shortcut_bound: false,
+            reader_shortcut_offered: false,
+            reader_shortcut_bound: false,
             dictation_model: String::new(),
             theme: Theme::System,
             ui_language: String::new(),
@@ -441,6 +455,14 @@ mod tests {
         let parsed: Config = toml::from_str("[app]\ndictation_shortcut = \"Ctrl+Alt+D\"\n").unwrap();
         assert_eq!(parsed.app.read_shortcut, "Ctrl+Alt+Space");
         assert_eq!(parsed.app.reader_shortcut, "Ctrl+Alt+S");
+        assert!(!parsed.app.read_shortcut_offered && !parsed.app.read_shortcut_bound);
+        assert!(!parsed.app.reader_shortcut_offered && !parsed.app.reader_shortcut_bound);
+        let mut config = Config::default();
+        config.app.read_shortcut_offered = true;
+        config.app.read_shortcut_bound = true;
+        config.app.reader_shortcut_offered = true;
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
     }
 
     #[test]

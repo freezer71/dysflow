@@ -761,8 +761,8 @@ fn the_portal_window_opens_once_in_the_config_life(cx: &mut TestAppContext) {
     // ouverte ne fait rien (Ruling 9).
     portal.choose_gives(Some("Ctrl+Alt+D"));
     second.service.update(cx, |s, cx| {
-        s.choose(cx);
-        s.choose(cx);
+        s.choose(Action::Dictate, cx);
+        s.choose(Action::Dictate, cx);
     });
     cx.run_until_parked();
     assert_eq!(portal.chosen(), 2);
@@ -885,7 +885,9 @@ fn a_forgotten_shortcut_refused_again_is_not_bound_at_the_next_launch(cx: &mut T
 
     // Le bouton de la ligne rouvre la fenêtre.
     portal.choose_gives(Some("Ctrl+Alt+D"));
-    third.service.update(cx, |s, cx| s.choose(cx));
+    third
+        .service
+        .update(cx, |s, cx| s.choose(Action::Dictate, cx));
     cx.run_until_parked();
     assert_eq!((portal.chosen(), portal.binds()), (2, 3));
     assert!(third.settings().dictation_shortcut_bound);
@@ -901,8 +903,8 @@ fn a_choose_during_the_rebind_follows_it(cx: &mut TestAppContext) {
     portal.hold();
     let rig = rig(cx, silent_session(), None, &portal);
     rig.service.update(cx, |s, cx| {
-        s.choose(cx);
-        s.choose(cx);
+        s.choose(Action::Dictate, cx);
+        s.choose(Action::Dictate, cx);
     });
     cx.run_until_parked();
     assert_eq!((portal.chosen(), portal.binds()), (0, 0), "le lien attend");
@@ -928,8 +930,13 @@ fn a_portal_press_toggles_the_dictation(cx: &mut TestAppContext) {
             trigger: Some("Ctrl+Alt+D".into())
         }
     );
-    assert_eq!(portal.chosen(), 0, "déjà lié : aucune fenêtre");
-    assert_eq!(portal.binds(), 1, "mais relié dans cette session");
+    // Déjà lié : relié seul dans cette session, sans fenêtre ; puis la
+    // fenêtre propose une fois les deux nouveaux.
+    assert_eq!(
+        portal.bound_ids(),
+        vec![vec!["dicter"], vec!["dicter", "lire", "lecteur"]]
+    );
+    assert_eq!(portal.chosen(), 1);
     portal.press();
     cx.run_until_parked();
     assert_eq!(rig.got(), vec![DictationRequest::Toggle]);
@@ -1137,26 +1144,90 @@ fn the_three_shortcuts_go_through_the_portal(cx: &mut TestAppContext) {
 }
 
 /// Une config d'une version précédente : « dicter » déjà proposé et
-/// accepté. Au lancement, aucune fenêtre de Dysflow : le lien silencieux
-/// porte les trois identifiants (le bureau décide seul s'il lui faut une
-/// fenêtre pour les deux nouveaux), et « dicter » garde son déclencheur.
+/// accepté. Au lancement, « dicter » est relié seul, sans fenêtre ; puis
+/// « lire » et « lecteur » sont proposés une fois. La fenêtre fermée : la
+/// dictée reste active, et au lancement suivant ni fenêtre ni nouvelle
+/// proposition.
 #[cfg(not(windows))]
 #[gpui::test]
-fn an_earlier_bound_dictation_is_bound_again_with_the_two_new_ones(cx: &mut TestAppContext) {
-    let session = session_with(SettingsPatch {
-        dictation_shortcut_offered: Some(true),
-        dictation_shortcut_bound: Some(true),
-        ..Default::default()
-    });
+fn an_earlier_bound_dictation_comes_back_and_the_new_ones_are_offered_once(
+    cx: &mut TestAppContext,
+) {
+    let scratch = Scratch::new("portal-upgrade");
+    let config = scratch.0.join("config.toml");
+    std::fs::write(
+        &config,
+        "[app]\ndictation_shortcut_offered = true\ndictation_shortcut_bound = true\n",
+    )
+    .expect("config.toml écrite");
     let portal = FakePortal::with_trigger(Some("Ctrl+Alt+K"));
-    let rig = rig(cx, session, None, &portal);
-    assert_eq!(portal.chosen(), 0, "aucune fenêtre demandée");
-    assert_eq!(portal.bound_ids(), vec![vec!["dicter", "lire", "lecteur"]]);
+    portal.choose_gives(None);
+
+    let first = rig(cx, launch_on(config.clone()), None, &portal);
     assert_eq!(
-        rig.state(cx),
+        portal.bound_ids(),
+        vec![vec!["dicter"], vec!["dicter", "lire", "lecteur"]],
+        "le lien de la dictée seule, puis la proposition des deux nouveaux"
+    );
+    assert_eq!(portal.windows(), 1, "la seule fenêtre : la proposition");
+    assert_eq!(
+        first.state(cx),
         ShortcutState::Portal {
             trigger: Some("Ctrl+Alt+K".into())
         }
+    );
+    for action in [Action::ReadSelection, Action::ToggleReader] {
+        assert_eq!(
+            first.state_of(action, cx),
+            ShortcutState::Portal { trigger: None }
+        );
+    }
+    portal.press();
+    cx.run_until_parked();
+    assert_eq!(first.got(), vec![DictationRequest::Toggle], "la dictée vit");
+    let settings = first.settings();
+    assert!(settings.dictation_shortcut_bound);
+    assert!(settings.read_shortcut_offered && !settings.read_shortcut_bound);
+    assert!(settings.reader_shortcut_offered && !settings.reader_shortcut_bound);
+    drop(first);
+    cx.run_until_parked();
+
+    let second = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!(portal.binds(), 3, "le seul lien de la dictée");
+    assert_eq!(portal.bound_ids()[2], vec!["dicter"]);
+    assert_eq!((portal.windows(), portal.chosen()), (1, 1));
+    portal.press();
+    cx.run_until_parked();
+    assert_eq!(second.got(), vec![DictationRequest::Toggle]);
+}
+
+/// Le bouton de la ligne « lire », pas encore liée : un `BindShortcuts`
+/// (qui garde la dictée déjà liée), pas `configure_shortcuts`. Une fois
+/// liée, le même bouton ouvre la configuration.
+#[cfg(not(windows))]
+#[gpui::test]
+fn the_button_of_an_unbound_line_binds_it(cx: &mut TestAppContext) {
+    let session = session_with(SettingsPatch {
+        dictation_shortcut_offered: Some(true),
+        dictation_shortcut_bound: Some(true),
+        read_shortcut_offered: Some(true),
+        reader_shortcut_offered: Some(true),
+        ..Default::default()
+    });
+    let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
+    let rig = rig(cx, session, None, &portal);
+    assert_eq!(portal.bound_ids(), vec![vec!["dicter"]]);
+    assert_eq!(
+        rig.state_of(Action::ReadSelection, cx),
+        ShortcutState::Portal { trigger: None }
+    );
+    rig.service
+        .update(cx, |s, cx| s.choose(Action::ReadSelection, cx));
+    cx.run_until_parked();
+    assert_eq!(portal.configured(), 0, "pas de configuration");
+    assert_eq!(
+        portal.bound_ids(),
+        vec![vec!["dicter"], vec!["dicter", "lire"]]
     );
     assert_eq!(
         rig.state_of(Action::ReadSelection, cx),
@@ -1164,9 +1235,49 @@ fn an_earlier_bound_dictation_is_bound_again_with_the_two_new_ones(cx: &mut Test
             trigger: Some("Ctrl+Alt+Space".into())
         }
     );
+    assert!(rig.settings().read_shortcut_bound);
     portal.activate(Action::ReadSelection);
     cx.run_until_parked();
     assert_eq!(rig.actions(), vec![Action::ReadSelection]);
+    // Liée : le bouton la configure.
+    rig.service
+        .update(cx, |s, cx| s.choose(Action::ReadSelection, cx));
+    cx.run_until_parked();
+    assert_eq!(portal.configured(), 1);
+    assert_eq!(portal.binds(), 2);
+}
+
+/// Un lien du lancement annulé (le bureau avait oublié la dictée, sa
+/// fenêtre fermée) : la ligne dit « rien de lié », et au lancement
+/// suivant, ni lien ni fenêtre, même si le bureau la liste encore.
+#[cfg(not(windows))]
+#[gpui::test]
+fn a_cancelled_rebind_leaves_the_line_unbound_without_a_loop(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("portal-rebind-cancelled");
+    let config = scratch.0.join("config.toml");
+    std::fs::write(
+        &config,
+        "[app]\ndictation_shortcut_offered = true\ndictation_shortcut_bound = true\n\
+         read_shortcut_offered = true\nreader_shortcut_offered = true\n",
+    )
+    .expect("config.toml écrite");
+    // Le bureau ne connaît plus la dictée : son lien ouvre sa fenêtre,
+    // fermée.
+    let portal = FakePortal::with_trigger(None);
+    portal.choose_gives(None);
+    let first = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!(portal.bound_ids(), vec![vec!["dicter"]]);
+    assert_eq!(first.state(cx), ShortcutState::Portal { trigger: None });
+    assert!(!first.settings().dictation_shortcut_bound);
+    drop(first);
+    cx.run_until_parked();
+
+    // Le bureau la liste de nouveau (gardée d'avant, inactive) : rien ne
+    // part de soi-même, et la ligne ne montre pas un raccourci inactif.
+    let listed = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
+    let second = rig(cx, launch_on(config.clone()), None, &listed);
+    assert_eq!((listed.binds(), listed.windows()), (0, 0));
+    assert_eq!(second.state(cx), ShortcutState::Portal { trigger: None });
 }
 
 /// Sous Hyprland : une ligne par action, la même forme, l'identifiant de

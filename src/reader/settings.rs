@@ -58,6 +58,14 @@ pub struct SettingsView {
     pub read_shortcut: String,
     /// Le raccourci global qui affiche ou masque le lecteur.
     pub reader_shortcut: String,
+    /// Le portail a déjà proposé le raccourci de la lecture de la sélection.
+    pub read_shortcut_offered: bool,
+    /// Le portail a déjà accepté le raccourci de la lecture de la sélection.
+    pub read_shortcut_bound: bool,
+    /// Le portail a déjà proposé le raccourci du lecteur.
+    pub reader_shortcut_offered: bool,
+    /// Le portail a déjà accepté le raccourci du lecteur.
+    pub reader_shortcut_bound: bool,
     /// Le modèle de dictée choisi ; vide : Parakeet v3 int8.
     pub dictation_model: String,
     /// `[voice.per_language]` : la voix de chaque langue (Kokoro).
@@ -102,6 +110,10 @@ impl SettingsView {
             dictation_shortcut_bound: c.app.dictation_shortcut_bound,
             read_shortcut: c.app.read_shortcut.clone(),
             reader_shortcut: c.app.reader_shortcut.clone(),
+            read_shortcut_offered: c.app.read_shortcut_offered,
+            read_shortcut_bound: c.app.read_shortcut_bound,
+            reader_shortcut_offered: c.app.reader_shortcut_offered,
+            reader_shortcut_bound: c.app.reader_shortcut_bound,
             dictation_model: c.app.dictation_model.clone(),
             voices_by_language: c.voice.per_language.clone(),
             reading_font: c.reading.font.clone(),
@@ -142,6 +154,10 @@ pub struct SettingsPatch {
     pub dictation_shortcut_bound: Option<bool>,
     pub read_shortcut: Option<String>,
     pub reader_shortcut: Option<String>,
+    pub read_shortcut_offered: Option<bool>,
+    pub read_shortcut_bound: Option<bool>,
+    pub reader_shortcut_offered: Option<bool>,
+    pub reader_shortcut_bound: Option<bool>,
     pub dictation_model: Option<String>,
     /// La voix d'une langue : `("en", "am_fenrir")`.
     pub voice_for_language: Option<(String, String)>,
@@ -186,6 +202,10 @@ impl SettingsPatch {
         set(&mut c.app.dictation_shortcut_bound, &self.dictation_shortcut_bound);
         set(&mut c.app.read_shortcut, &self.read_shortcut);
         set(&mut c.app.reader_shortcut, &self.reader_shortcut);
+        set(&mut c.app.read_shortcut_offered, &self.read_shortcut_offered);
+        set(&mut c.app.read_shortcut_bound, &self.read_shortcut_bound);
+        set(&mut c.app.reader_shortcut_offered, &self.reader_shortcut_offered);
+        set(&mut c.app.reader_shortcut_bound, &self.reader_shortcut_bound);
         set(&mut c.app.dictation_model, &self.dictation_model);
         set(&mut c.reading.font, &self.reading_font);
         set(&mut c.reading.size, &self.reading_size);
@@ -1039,6 +1059,10 @@ mod tests {
             dictation_shortcut_bound: None,
             read_shortcut: None,
             reader_shortcut: None,
+            read_shortcut_offered: None,
+            read_shortcut_bound: None,
+            reader_shortcut_offered: None,
+            reader_shortcut_bound: None,
             dictation_model: Some("whisper_small_int8".into()),
             voice_for_language: Some(("en".into(), "am_fenrir".into())),
             family_voice: None,
@@ -1074,6 +1098,10 @@ mod tests {
             dictation_shortcut_bound: false,
             read_shortcut: "Ctrl+Alt+Space".into(),
             reader_shortcut: "Ctrl+Alt+S".into(),
+            read_shortcut_offered: false,
+            read_shortcut_bound: false,
+            reader_shortcut_offered: false,
+            reader_shortcut_bound: false,
             dictation_model: "whisper_small_int8".into(),
             voices_by_language: BTreeMap::from([("en".to_string(), "am_fenrir".to_string())]),
             reading_font: "atkinson".into(),
@@ -1155,6 +1183,20 @@ mod tests {
             }),
             SettingsEffect::Display
         );
+    }
+
+    #[test]
+    fn the_portal_flags_of_the_reader_shortcuts_patch_alone() {
+        let mut r = reader();
+        let v = r.settings();
+        assert!(!v.read_shortcut_offered && !v.read_shortcut_bound && !v.reader_shortcut_offered && !v.reader_shortcut_bound);
+        let patch = SettingsPatch { read_shortcut_offered: Some(true), reader_shortcut_bound: Some(true), ..Default::default() };
+        let applied = r.apply_patch(&patch, Instant::now());
+        assert!(applied.read_shortcut_offered && !applied.read_shortcut_bound);
+        assert!(!applied.reader_shortcut_offered && applied.reader_shortcut_bound);
+        assert!(r.config().app.read_shortcut_offered && r.config().app.reader_shortcut_bound);
+        assert!(!applied.dictation_shortcut_offered && !applied.dictation_shortcut_bound, "la dictée ne bouge pas");
+        assert_eq!(effect_of(|c| c.app.read_shortcut_bound = true), SettingsEffect::Display);
     }
 
     #[test]

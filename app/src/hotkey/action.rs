@@ -63,6 +63,64 @@ impl Action {
         }
     }
 
+    /// Le portail a-t-il déjà proposé le raccourci de cette action ?
+    pub fn offered(self, view: &SettingsView) -> bool {
+        match self {
+            Action::Dictate => view.dictation_shortcut_offered,
+            Action::ReadSelection => view.read_shortcut_offered,
+            Action::ToggleReader => view.reader_shortcut_offered,
+        }
+    }
+
+    /// Le portail a-t-il déjà accepté le raccourci de cette action ?
+    pub fn bound(self, view: &SettingsView) -> bool {
+        match self {
+            Action::Dictate => view.dictation_shortcut_bound,
+            Action::ReadSelection => view.read_shortcut_bound,
+            Action::ToggleReader => view.reader_shortcut_bound,
+        }
+    }
+
+    /// Le changement de réglage qui note le raccourci de cette action
+    /// proposé par le portail (ou non).
+    pub fn offered_patch(self, on: bool) -> SettingsPatch {
+        let on = Some(on);
+        match self {
+            Action::Dictate => SettingsPatch {
+                dictation_shortcut_offered: on,
+                ..Default::default()
+            },
+            Action::ReadSelection => SettingsPatch {
+                read_shortcut_offered: on,
+                ..Default::default()
+            },
+            Action::ToggleReader => SettingsPatch {
+                reader_shortcut_offered: on,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Le changement de réglage qui note le raccourci de cette action
+    /// accepté par le portail (ou non).
+    pub fn bound_patch(self, on: bool) -> SettingsPatch {
+        let on = Some(on);
+        match self {
+            Action::Dictate => SettingsPatch {
+                dictation_shortcut_bound: on,
+                ..Default::default()
+            },
+            Action::ReadSelection => SettingsPatch {
+                read_shortcut_bound: on,
+                ..Default::default()
+            },
+            Action::ToggleReader => SettingsPatch {
+                reader_shortcut_bound: on,
+                ..Default::default()
+            },
+        }
+    }
+
     /// Le changement de réglage qui écrit `combo` pour cette action.
     pub fn patch(self, combo: &Hotkey) -> SettingsPatch {
         let text = Some(combo.to_string());
@@ -123,5 +181,26 @@ mod tests {
             Some("Ctrl+Alt+R")
         );
         assert_eq!(Action::ToggleReader.patch(&combo).read_shortcut, None);
+    }
+
+    #[test]
+    fn each_action_has_its_own_portal_flags() {
+        let mut view = SettingsView::of(&Config::default());
+        view.read_shortcut_offered = true;
+        view.reader_shortcut_bound = true;
+        assert_eq!(Action::ALL.map(|a| a.offered(&view)), [false, true, false]);
+        assert_eq!(Action::ALL.map(|a| a.bound(&view)), [false, false, true]);
+        let offered = Action::ReadSelection.offered_patch(true);
+        assert_eq!(offered.read_shortcut_offered, Some(true));
+        assert_eq!(offered.dictation_shortcut_offered, None);
+        let bound = Action::Dictate.bound_patch(false);
+        assert_eq!(bound.dictation_shortcut_bound, Some(false));
+        assert_eq!(bound.reader_shortcut_bound, None);
+        assert_eq!(
+            Action::ToggleReader
+                .offered_patch(true)
+                .reader_shortcut_offered,
+            Some(true)
+        );
     }
 }

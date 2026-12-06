@@ -10,11 +10,13 @@
 //! session en cours : xdg-desktop-portal-kde ≥ 6.7.4 l'exige (bogues KDE
 //! 523063, 498575), alors que `ListShortcuts` rend encore les raccourcis
 //! gardés d'un lancement à l'autre ; Hyprland ne liste que ceux de la
-//! session. D'où `Rebind`, à chaque session dès qu'un raccourci a été
-//! accepté une fois. Les trois raccourcis (`Action`) vivent dans la même
-//! session : chaque `BindShortcuts` porte leurs trois identifiants. L'API ne dit pas si un `BindShortcuts` ouvrira une
-//! fenêtre : KDE ≥ 6.4 et GNOME 48 n'en ouvrent pas pour un raccourci déjà
-//! connu, KDE plus ancien peut rouvrir la sienne à chaque lancement.
+//! session. D'où `Rebind`, à chaque session, des seuls raccourcis déjà
+//! acceptés une fois. Les trois raccourcis (`Action`) vivent dans la même
+//! session. L'API ne dit pas si un `BindShortcuts` ouvrira une fenêtre :
+//! KDE ≥ 6.4 et GNOME 48 n'en ouvrent pas pour un raccourci déjà connu, mais
+//! un raccourci nouveau peut l'ouvrir, et KDE plus ancien peut rouvrir la
+//! sienne à chaque lancement. Fermée, elle annule toute la demande : rien de
+//! ce qu'elle portait n'est lié (`PortalEvent::Refused`).
 //!
 //! Hyprland (xdg-desktop-portal-hyprland) n'ouvre aucune fenêtre et ignore
 //! le déclencheur proposé : le raccourci y est déclaré comme ailleurs, mais
@@ -34,9 +36,8 @@ pub const APP_ID: &str = "org.koumalabs.Dysflow";
 /// `futures::future::BoxFuture<'static, T>`), déjà dans les dépendances.
 pub type BoxFuture<T> = futures_lite::future::Boxed<T>;
 
-/// Les déclencheurs des trois raccourcis, dans l'ordre d'`Action::ALL` :
-/// le `trigger_description` du bureau (« Ctrl+Alt+D »), `None` si rien
-/// n'est lié.
+/// Des déclencheurs par action : le `trigger_description` du bureau
+/// (« Ctrl+Alt+D »), `None` si rien n'est lié.
 pub type Triggers = Vec<(Action, Option<String>)>;
 
 /// Les combinaisons proposées au bureau, une par action.
@@ -45,27 +46,36 @@ pub type Preferred = Vec<(Action, Hotkey)>;
 /// Ce que le portail dit au service.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum PortalEvent {
-    /// La session est prête, avec ce que le bureau liste.
+    /// La session est prête, avec ce que le bureau liste pour les trois
+    /// actions (gardé d'un lancement à l'autre, pas forcément actif).
     Ready { triggers: Triggers },
-    /// Les raccourcis ont changé (fenêtre du bureau, réglages du bureau) ;
-    /// une fenêtre refusée rend les anciens.
+    /// La réponse acceptée d'une demande, pour ses seules actions : chacune
+    /// est liée dans la session, ou `None` si le bureau l'a refusée dans sa
+    /// réponse.
     Bound { triggers: Triggers },
+    /// La demande entière annulée (fenêtre fermée) ou en échec : rien de ce
+    /// qu'elle portait n'est lié par elle ; ce qui l'était avant le reste.
+    Refused,
+    /// Le bureau a changé les raccourcis de la session (ses réglages, ou la
+    /// fenêtre de `configure_shortcuts`), pour les trois actions.
+    Changed { triggers: Triggers },
     /// Un appui sur le raccourci de l'action.
     Activated(Action),
     /// Le portail ne sert plus ; `run` rend la main juste après.
     Failed(String),
 }
 
-/// Ce que le service demande au portail.
+/// Ce que le service demande au portail ; chaque demande a sa réponse
+/// (`Bound` ou `Refused`).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum PortalCommand {
-    /// Ouvrir la fenêtre du bureau qui lie (ou change) les trois
-    /// raccourcis, avec `preferred` comme proposition.
+    /// La fenêtre du bureau pour les actions de `preferred`, leurs
+    /// combinaisons proposées : `BindShortcuts`, ou `configure_shortcuts`
+    /// (version ≥ 2) si toutes sont déjà liées dans la session.
     Choose { preferred: Preferred },
     /// Relier, au début d'une session, les raccourcis déjà acceptés une
-    /// fois (`BindShortcuts` avec les trois identifiants et `preferred`) :
-    /// sans fenêtre sur les bureaux récents pour ceux qu'il connaît, il les
-    /// rend actifs dans cette session.
+    /// fois, et eux seuls (`BindShortcuts`) : sans fenêtre sur les bureaux
+    /// récents, il les rend actifs dans cette session (KDE ≥ 6.7.4).
     Rebind { preferred: Preferred },
 }
 
@@ -110,11 +120,11 @@ pub fn trigger_of<'a>(
         .map(str::to_owned)
 }
 
-/// Les déclencheurs des trois actions parmi les raccourcis du bureau.
-pub fn triggers_of(shortcuts: &[(&str, &str)]) -> Triggers {
-    Action::ALL
-        .into_iter()
-        .map(|action| {
+/// Les déclencheurs de `actions` parmi les raccourcis du bureau.
+pub fn triggers_of(actions: &[Action], shortcuts: &[(&str, &str)]) -> Triggers {
+    actions
+        .iter()
+        .map(|&action| {
             let trigger = trigger_of(action.portal_id(), shortcuts.iter().copied());
             (action, trigger)
         })
@@ -138,13 +148,22 @@ pub fn gone_message() -> String {
 #[derive(Default)]
 struct FakeState {
     absent: bool,
-    /// Le déclencheur gardé de chaque action, dans l'ordre d'`Action::ALL`.
+    /// Le déclencheur gardé par le bureau pour chaque action, dans l'ordre
+    /// d'`Action::ALL`.
     triggers: [Option<String>; 3],
     /// Ce que rendra la fenêtre : `None` = pas dit (le bureau prend les
-    /// combinaisons proposées), `Some(None)` = refusée, `Some(Some(t))` =
-    /// acceptée, la dictée sur `t`, les deux autres sur leur proposition.
+    /// combinaisons proposées), `Some(None)` = fermée (toute la demande
+    /// annulée), `Some(Some(t))` = acceptée, la dictée sur `t`.
     gives: Option<Option<String>>,
+    /// Les actions que la fenêtre acceptée laisse sans raccourci.
+    refuses: [bool; 3],
+    /// Les `Choose` reçus (fenêtres demandées par le service).
     chosen: usize,
+    /// Les fenêtres montrées : un `Choose`, ou un `BindShortcuts` qui porte
+    /// un raccourci inconnu du bureau.
+    windows: usize,
+    /// Les `Choose` servis par `configure_shortcuts`.
+    configured: usize,
     /// Les identifiants de chaque `BindShortcuts` reçu : fenêtres et liens
     /// silencieux.
     binds: Vec<Vec<&'static str>>,
@@ -225,11 +244,18 @@ impl FakePortal {
         lock(&self.state).gate = None;
     }
 
-    /// Ce que rendront les prochaines fenêtres du bureau : `None` = refusée
-    /// (les anciens raccourcis restent), `Some(t)` = acceptée, la dictée
-    /// sur `t`. Sans cet appel, le bureau prend les combinaisons proposées.
+    /// Ce que rendront les prochaines fenêtres du bureau : `None` = fermée,
+    /// toute la demande annulée (rien n'en est lié) ; `Some(t)` = acceptée,
+    /// la dictée sur `t`. Sans cet appel, le bureau prend les combinaisons
+    /// proposées.
     pub fn choose_gives(&self, trigger: Option<&str>) {
         lock(&self.state).gives = Some(trigger.map(str::to_owned));
+    }
+
+    /// Les prochaines fenêtres acceptées laissent `action` sans raccourci
+    /// (la personne l'a retiré de la liste) : sa réponse dit `None`.
+    pub fn refuse(&self, action: Action) {
+        lock(&self.state).refuses[action as usize] = true;
     }
 
     /// Un appui sur le raccourci de la dictée.
@@ -266,9 +292,20 @@ impl FakePortal {
         }
     }
 
-    /// Les fenêtres du bureau ouvertes (une par `Choose`).
+    /// Les `Choose` reçus : les fenêtres que le service a demandées.
     pub fn chosen(&self) -> usize {
         lock(&self.state).chosen
+    }
+
+    /// Les fenêtres que le bureau a montrées : chaque `Choose`, et chaque
+    /// `BindShortcuts` qui portait un raccourci qu'il ne connaissait pas.
+    pub fn windows(&self) -> usize {
+        lock(&self.state).windows
+    }
+
+    /// Les `Choose` servis par `configure_shortcuts` (tout était lié).
+    pub fn configured(&self) -> usize {
+        lock(&self.state).configured
     }
 
     /// Les `BindShortcuts` reçus, fenêtres (`Choose`) et liens silencieux
@@ -311,7 +348,7 @@ impl ShortcutPortal for FakePortal {
                 if s.lists_session_only {
                     Action::ALL.into_iter().map(|a| (a, None)).collect()
                 } else {
-                    fake_triggers(&s)
+                    fake_triggers(&s, &Action::ALL)
                 }
             };
             fake_session(&state, &events, &commands, &stopped, triggers).await;
@@ -322,21 +359,62 @@ impl ShortcutPortal for FakePortal {
     }
 }
 
-/// Les déclencheurs gardés de la doublure.
-fn fake_triggers(s: &FakeState) -> Triggers {
-    Action::ALL
-        .into_iter()
-        .map(|a| (a, s.triggers[a as usize].clone()))
+/// Les déclencheurs gardés de la doublure pour `actions`.
+fn fake_triggers(s: &FakeState, actions: &[Action]) -> Triggers {
+    actions
+        .iter()
+        .map(|&a| (a, s.triggers[a as usize].clone()))
         .collect()
 }
 
-/// Ce que la fenêtre de la doublure rend pour `action` : `None` refusée.
-fn fake_given(s: &FakeState, action: Action, preferred: Hotkey) -> Option<String> {
-    match (&s.gives, action) {
-        (Some(None), _) => None,
-        (Some(Some(given)), Action::Dictate) => Some(given.clone()),
-        _ => Some(preferred.to_string()),
+/// La réponse de la doublure à une demande, comme le vrai portail : une
+/// fenêtre fermée annule toute la demande (`Refused`, rien de lié) ; une
+/// réponse acceptée lie chaque action, sauf celles que la personne a
+/// retirées (`refuse`).
+fn fake_answer(s: &mut FakeState, command: PortalCommand) -> PortalEvent {
+    let (preferred, choose) = match command {
+        PortalCommand::Choose { preferred } => (preferred, true),
+        PortalCommand::Rebind { preferred } => (preferred, false),
+    };
+    let actions: Vec<Action> = preferred.iter().map(|(a, _)| *a).collect();
+    s.chosen += usize::from(choose);
+    if choose && actions.iter().all(|&a| s.bound_here[a as usize]) {
+        // `configure_shortcuts` : pas de réponse, l'ancien reste d'ici un
+        // `ShortcutsChanged`.
+        s.configured += 1;
+        s.windows += 1;
+        return PortalEvent::Bound {
+            triggers: fake_triggers(s, &actions),
+        };
     }
+    s.binds
+        .push(actions.iter().map(|a| a.portal_id()).collect());
+    // Un raccourci que le bureau ne connaît pas (oublié, ou nouveau) passe
+    // par sa fenêtre, même dans un lien silencieux (GNOME 48, KDE ≥ 6.4).
+    let window = choose || actions.iter().any(|&a| s.triggers[a as usize].is_none());
+    s.windows += usize::from(window);
+    if window && matches!(s.gives, Some(None)) {
+        return PortalEvent::Refused;
+    }
+    let mut triggers = Vec::new();
+    for (action, combo) in preferred {
+        let i = action as usize;
+        if window && s.refuses[i] {
+            triggers.push((action, None));
+            continue;
+        }
+        // La fenêtre prend ce qu'elle rend ; le lien silencieux rend le
+        // raccourci gardé tel quel.
+        if choose || s.triggers[i].is_none() {
+            s.triggers[i] = Some(match (&s.gives, action) {
+                (Some(Some(given)), Action::Dictate) => given.clone(),
+                _ => combo.to_string(),
+            });
+        }
+        s.bound_here[i] = true;
+        triggers.push((action, s.triggers[i].clone()));
+    }
+    PortalEvent::Bound { triggers }
 }
 
 async fn fake_session(
@@ -364,35 +442,8 @@ async fn fake_session(
         if let Some(gate) = gate {
             let _ = gate.recv().await;
         }
-        let triggers = {
-            let mut s = lock(state);
-            let (preferred, window) = match command {
-                PortalCommand::Choose { preferred } => (preferred, true),
-                PortalCommand::Rebind { preferred } => (preferred, false),
-            };
-            s.binds
-                .push(preferred.iter().map(|(a, _)| a.portal_id()).collect());
-            s.chosen += usize::from(window);
-            for (action, combo) in preferred {
-                let i = action as usize;
-                // La fenêtre prend ce qu'elle rend ; le lien silencieux rend
-                // le raccourci gardé tel quel, et seul un raccourci inconnu
-                // (oublié, ou nouveau) passe par la fenêtre (GNOME 48,
-                // KDE ≥ 6.4). Refusée : l'ancien reste, lié ou non dans la
-                // session.
-                if window || s.triggers[i].is_none() {
-                    if let Some(given) = fake_given(&s, action, combo) {
-                        s.triggers[i] = Some(given);
-                        s.bound_here[i] = true;
-                    }
-                }
-                if !window {
-                    s.bound_here[i] |= s.triggers[i].is_some();
-                }
-            }
-            fake_triggers(&s)
-        };
-        if events.send(PortalEvent::Bound { triggers }).await.is_err() {
+        let answer = fake_answer(&mut lock(state), command);
+        if events.send(answer).await.is_err() {
             return;
         }
     }
@@ -475,6 +526,7 @@ mod linux {
         action_of, gone_message, register_retrying, triggers_of, Attempt, BoxFuture, HyprSyntax,
         PortalCommand, PortalEvent, Preferred, ShortcutPortal, Triggers, APP_ID, REGISTER_DELAY,
     };
+    use crate::hotkey::Action;
 
     const DESKTOP_DESTINATION: &str = "org.freedesktop.portal.Desktop";
     const DESKTOP_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -576,12 +628,13 @@ mod linux {
             .map_err(zbus::fdo::Error::from)
     }
 
-    fn triggers_in(shortcuts: &[Shortcut]) -> Triggers {
+    /// Les déclencheurs de `actions` parmi les raccourcis du bureau.
+    fn triggers_in(actions: &[Action], shortcuts: &[Shortcut]) -> Triggers {
         let listed: Vec<(&str, &str)> = shortcuts
             .iter()
             .map(|s| (s.id(), s.trigger_description()))
             .collect();
-        triggers_of(&listed)
+        triggers_of(actions, &listed)
     }
 
     /// Ce qui réveille la boucle de la session. Chaque flux finit par sa
@@ -664,10 +717,13 @@ mod linux {
             .await
             .and_then(|request| request.response())
             .map_err(failed)?;
-        let mut current = triggers_in(listed.shortcuts());
+        // Ce qui est lié dans cette session, par action : rien encore (ce
+        // que le bureau liste peut être gardé d'un lancement précédent sans
+        // être actif).
+        let mut here: [Option<String>; 3] = Default::default();
         if events
             .send(PortalEvent::Ready {
-                triggers: current.clone(),
+                triggers: triggers_in(&Action::ALL, listed.shortcuts()),
             })
             .await
             .is_err()
@@ -680,7 +736,7 @@ mod linux {
             .map(|a| Signal::Activated(a.shortcut_id().to_owned()))
             .chain(ended(Signal::Gone));
         let changed = changed
-            .map(|c| Signal::Changed(triggers_in(c.shortcuts())))
+            .map(|c| Signal::Changed(triggers_in(&Action::ALL, c.shortcuts())))
             .chain(ended(Signal::Gone));
         // Le portail quitte le bus (propriétaire du nom perdu) ou ferme la
         // session : les flux de signaux, eux, ne finissent qu'avec la
@@ -713,10 +769,10 @@ mod linux {
                     None => continue,
                 },
                 Signal::Changed(triggers) => {
-                    current = triggers;
-                    PortalEvent::Bound {
-                        triggers: current.clone(),
+                    for (action, trigger) in &triggers {
+                        here[*action as usize] = trigger.clone();
                     }
+                    PortalEvent::Changed { triggers }
                 }
                 Signal::Command(command) => {
                     // La réponse de la fenêtre (ou du lien silencieux), ou
@@ -726,10 +782,10 @@ mod linux {
                         async {
                             Some(match command {
                                 PortalCommand::Choose { preferred } => {
-                                    choose(&portal, &session, preferred, current.clone()).await
+                                    choose(&portal, &session, preferred, &here).await
                                 }
                                 PortalCommand::Rebind { preferred } => {
-                                    bind(&portal, &session, preferred, current.clone()).await
+                                    bind(&portal, &session, preferred).await
                                 }
                             })
                         },
@@ -745,19 +801,29 @@ mod linux {
                     .await;
                     match answer {
                         None => return Err(gone_message()),
-                        Some(Ok(triggers)) => current = triggers,
+                        Some(Ok(triggers)) => {
+                            for (action, trigger) in &triggers {
+                                here[*action as usize] = trigger.clone();
+                            }
+                            PortalEvent::Bound { triggers }
+                        }
+                        // Toute la demande annulée : rien n'en est lié, ce
+                        // qui l'était avant le reste.
+                        Some(Err(Error::Response(ResponseError::Cancelled))) => {
+                            PortalEvent::Refused
+                        }
                         // Le portail reste : les anciens raccourcis aussi.
-                        Some(Err(err)) => eprintln!(
-                            "{}",
-                            dysflow::tr!(
-                                en = "dysflow: the desktop didn't bind the shortcut ({})",
-                                fr = "dysflow: le bureau n'a pas lié le raccourci ({})",
-                                err
-                            )
-                        ),
-                    }
-                    PortalEvent::Bound {
-                        triggers: current.clone(),
+                        Some(Err(err)) => {
+                            eprintln!(
+                                "{}",
+                                dysflow::tr!(
+                                    en = "dysflow: the desktop didn't bind the shortcut ({})",
+                                    fr = "dysflow: le bureau n'a pas lié le raccourci ({})",
+                                    err
+                                )
+                            );
+                            PortalEvent::Refused
+                        }
                     }
                 }
                 Signal::CommandsClosed if events.is_closed() => return Ok(()),
@@ -770,38 +836,43 @@ mod linux {
         }
     }
 
-    /// La fenêtre du bureau : `bind_shortcuts` la première fois ;
-    /// `configure_shortcuts` (version ≥ 2) quand un raccourci de la session
-    /// est déjà lié. Rend les raccourcis liés ; une fenêtre refusée rend
-    /// `current`.
+    /// La fenêtre du bureau pour les actions de `preferred` :
+    /// `configure_shortcuts` (version ≥ 2) seulement si toutes sont déjà
+    /// liées dans la session (`here`), sinon `bind_shortcuts`, qui seul
+    /// peut lier une action nouvelle.
     async fn choose(
         portal: &GlobalShortcuts,
         session: &Session<GlobalShortcuts>,
         preferred: Preferred,
-        current: Triggers,
+        here: &[Option<String>; 3],
     ) -> Result<Triggers, Error> {
-        if portal.version() >= 2 && current.iter().any(|(_, t)| t.is_some()) {
+        let all_here = preferred.iter().all(|(a, _)| here[*a as usize].is_some());
+        if portal.version() >= 2 && all_here {
             // Pas de réponse : le nouveau raccourci arrive par
             // `ShortcutsChanged`. D'ici là, l'ancien reste.
             portal
                 .configure_shortcuts(session, None, ConfigureShortcutsOptions::default())
                 .await?;
-            return Ok(current);
+            return Ok(preferred
+                .iter()
+                .map(|(a, _)| (*a, here[*a as usize].clone()))
+                .collect());
         }
-        bind(portal, session, preferred, current).await
+        bind(portal, session, preferred).await
     }
 
-    /// Un seul `BindShortcuts` pour les trois raccourcis, `preferred`
-    /// proposé : la fenêtre la première fois ; les raccourcis déjà connus
-    /// sont reliés sans fenêtre (KDE ≥ 6.4, GNOME 48 ; KDE plus ancien peut
-    /// la rouvrir), un nouveau peut l'ouvrir. Rend les raccourcis liés ; une
-    /// fenêtre refusée rend `current`.
+    /// Un seul `BindShortcuts` pour les actions de `preferred`, leurs
+    /// combinaisons proposées : les raccourcis déjà connus sont reliés sans
+    /// fenêtre (KDE ≥ 6.4, GNOME 48 ; KDE plus ancien peut la rouvrir), un
+    /// nouveau peut l'ouvrir. Rend le déclencheur de chaque action de la
+    /// demande (`None` : retirée de la réponse) ; une fenêtre fermée rend
+    /// `ResponseError::Cancelled`.
     async fn bind(
         portal: &GlobalShortcuts,
         session: &Session<GlobalShortcuts>,
         preferred: Preferred,
-        current: Triggers,
     ) -> Result<Triggers, Error> {
+        let actions: Vec<Action> = preferred.iter().map(|(a, _)| *a).collect();
         let shortcuts: Vec<NewShortcut> = preferred
             .iter()
             .map(|(action, combo)| {
@@ -813,11 +884,7 @@ mod linux {
             .bind_shortcuts(session, &shortcuts, None, BindShortcutsOptions::default())
             .await
             .and_then(|request| request.response());
-        match answer {
-            Ok(bound) => Ok(triggers_in(bound.shortcuts())),
-            Err(Error::Response(ResponseError::Cancelled)) => Ok(current),
-            Err(err) => Err(err),
-        }
+        answer.map(|bound| triggers_in(&actions, bound.shortcuts()))
     }
 
     #[cfg(test)]
@@ -939,6 +1006,12 @@ mod tests {
             .collect()
     }
 
+    /// La dictée seule, proposée sur `combo` (un lien de la dictée déjà
+    /// acceptée).
+    fn dictate_only(combo: &str) -> Vec<(Action, Hotkey)> {
+        vec![(Action::Dictate, Hotkey::parse(combo).unwrap())]
+    }
+
     /// Les déclencheurs des trois raccourcis, dans l'ordre d'`Action::ALL`.
     fn triggers(
         dictate: Option<&str>,
@@ -1033,27 +1106,110 @@ mod tests {
         );
     }
 
+    /// Comme le vrai portail : une fenêtre fermée annule toute la demande.
+    /// Rien n'en est lié ; ce qui l'était avant dans la session le reste.
     #[test]
-    fn a_refused_window_keeps_the_previous_trigger() {
+    fn a_closed_window_cancels_the_whole_request() {
         let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
-        portal.choose_gives(None);
         let (events, received) = async_channel::unbounded();
-        let (commands, waiting) = async_channel::unbounded();
+        let (commands, waiting) = async_channel::unbounded::<PortalCommand>();
+        let running = portal.clone();
+        let thread = std::thread::spawn(move || block_on(running.run(events, waiting)));
+        received.recv_blocking().unwrap();
         commands
-            .try_send(PortalCommand::Choose {
-                preferred: preferred("Ctrl+Alt+F7"),
+            .try_send(PortalCommand::Rebind {
+                preferred: dictate_only("Ctrl+Alt+D"),
             })
             .unwrap();
-        drop(commands);
-        block_on(portal.run(events, waiting));
-        received.try_recv().unwrap();
         assert_eq!(
-            received.try_recv().unwrap(),
+            received.recv_blocking().unwrap(),
             PortalEvent::Bound {
-                triggers: triggers(Some("Ctrl+Alt+D"), None, None)
+                triggers: vec![(Action::Dictate, Some("Ctrl+Alt+D".into()))]
             }
         );
-        assert_eq!(portal.chosen(), 1);
+        assert_eq!(portal.windows(), 0, "un raccourci connu : sans fenêtre");
+        portal.choose_gives(None);
+        commands
+            .try_send(PortalCommand::Choose {
+                preferred: preferred("Ctrl+Alt+D"),
+            })
+            .unwrap();
+        assert_eq!(received.recv_blocking().unwrap(), PortalEvent::Refused);
+        assert_eq!(portal.windows(), 1);
+        // « lire » n'est pas lié ; la dictée l'est toujours.
+        portal.activate(Action::ReadSelection);
+        portal.press();
+        assert_eq!(
+            received.recv_blocking().unwrap(),
+            PortalEvent::Activated(Action::Dictate)
+        );
+        drop(commands);
+        thread.join().unwrap();
+        assert!(received.try_recv().is_err());
+    }
+
+    /// Une fenêtre acceptée dont la personne a retiré un raccourci : sa
+    /// réponse le dit `None`, les autres sont liés.
+    #[test]
+    fn an_accepted_window_can_leave_one_shortcut_out() {
+        let portal = FakePortal::with_trigger(None);
+        portal.refuse(Action::ReadSelection);
+        let (events, received) = async_channel::unbounded();
+        let (commands, waiting) = async_channel::unbounded::<PortalCommand>();
+        let running = portal.clone();
+        let thread = std::thread::spawn(move || block_on(running.run(events, waiting)));
+        received.recv_blocking().unwrap();
+        commands
+            .try_send(PortalCommand::Choose {
+                preferred: preferred("Ctrl+Alt+D"),
+            })
+            .unwrap();
+        assert_eq!(
+            received.recv_blocking().unwrap(),
+            PortalEvent::Bound {
+                triggers: triggers(Some("Ctrl+Alt+D"), None, Some("Ctrl+Alt+S"))
+            }
+        );
+        portal.activate(Action::ReadSelection);
+        portal.activate(Action::ToggleReader);
+        assert_eq!(
+            received.recv_blocking().unwrap(),
+            PortalEvent::Activated(Action::ToggleReader)
+        );
+        drop(commands);
+        thread.join().unwrap();
+        assert!(received.try_recv().is_err());
+    }
+
+    /// Le bouton d'un raccourci déjà lié dans la session ouvre
+    /// `configure_shortcuts` ; s'il porte un raccourci non lié, c'est un
+    /// `BindShortcuts`.
+    #[test]
+    fn only_bound_shortcuts_are_configured() {
+        let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
+        let (events, received) = async_channel::unbounded();
+        let (commands, waiting) = async_channel::unbounded();
+        for command in [
+            PortalCommand::Rebind {
+                preferred: dictate_only("Ctrl+Alt+D"),
+            },
+            PortalCommand::Choose {
+                preferred: dictate_only("Ctrl+Alt+D"),
+            },
+            PortalCommand::Choose {
+                preferred: preferred("Ctrl+Alt+D"),
+            },
+        ] {
+            commands.try_send(command).unwrap();
+        }
+        drop(commands);
+        block_on(portal.run(events, waiting));
+        assert_eq!(portal.configured(), 1);
+        assert_eq!(
+            portal.bound_ids(),
+            vec![vec!["dicter"], vec!["dicter", "lire", "lecteur"]]
+        );
+        assert_eq!(received.len(), 4);
     }
 
     #[test]
@@ -1092,7 +1248,7 @@ mod tests {
         ));
         commands
             .try_send(PortalCommand::Rebind {
-                preferred: preferred("Ctrl+Alt+D"),
+                preferred: dictate_only("Ctrl+Alt+D"),
             })
             .unwrap();
         assert!(matches!(
@@ -1158,28 +1314,24 @@ mod tests {
             let (commands, waiting) = async_channel::unbounded::<PortalCommand>();
             let running = portal.clone();
             let thread = std::thread::spawn(move || block_on(running.run(events, waiting)));
-            let listed = if session == 1 {
-                triggers(Some("Ctrl+Alt+D"), None, None)
-            } else {
-                bound_defaults("Ctrl+Alt+D")
-            };
             assert_eq!(
                 received.recv_blocking().unwrap(),
-                PortalEvent::Ready { triggers: listed }
+                PortalEvent::Ready {
+                    triggers: triggers(Some("Ctrl+Alt+D"), None, None)
+                }
             );
             // Listé, pas encore lié : l'appui ne va nulle part.
             portal.press();
             commands
                 .try_send(PortalCommand::Rebind {
-                    preferred: preferred("Ctrl+Alt+F7"),
+                    preferred: dictate_only("Ctrl+Alt+F7"),
                 })
                 .unwrap();
-            // Le raccourci gardé revient, pas la proposition ; les deux
-            // nouveaux prennent la leur.
+            // Le raccourci gardé revient, pas la proposition.
             assert_eq!(
                 received.recv_blocking().unwrap(),
                 PortalEvent::Bound {
-                    triggers: bound_defaults("Ctrl+Alt+D")
+                    triggers: vec![(Action::Dictate, Some("Ctrl+Alt+D".into()))]
                 }
             );
             portal.press();
@@ -1192,7 +1344,11 @@ mod tests {
             assert!(received.try_recv().is_err());
             assert_eq!(portal.binds(), session);
         }
-        assert_eq!(portal.chosen(), 0, "aucune fenêtre");
+        assert_eq!(
+            (portal.chosen(), portal.windows()),
+            (0, 0),
+            "aucune fenêtre"
+        );
     }
 
     /// Hyprland : `ListShortcuts` ne rend que les raccourcis de la session.
@@ -1203,7 +1359,7 @@ mod tests {
         let (commands, waiting) = async_channel::unbounded();
         commands
             .try_send(PortalCommand::Rebind {
-                preferred: preferred("Ctrl+Alt+D"),
+                preferred: dictate_only("Ctrl+Alt+D"),
             })
             .unwrap();
         drop(commands);
@@ -1217,7 +1373,7 @@ mod tests {
         assert_eq!(
             received.try_recv().unwrap(),
             PortalEvent::Bound {
-                triggers: bound_defaults("Ctrl+Alt+D")
+                triggers: vec![(Action::Dictate, Some("Ctrl+Alt+D".into()))]
             }
         );
     }
@@ -1263,10 +1419,14 @@ mod tests {
         // Un raccourci sans touche liée : rien n'est lié.
         assert_eq!(trigger_of("dicter", [("dicter", "")]), None);
         assert_eq!(trigger_of("dicter", []), None);
-        // Les trois, dans l'ordre d'`Action::ALL`.
+        // Les actions demandées, dans leur ordre.
         assert_eq!(
-            triggers_of(&listed),
+            triggers_of(&Action::ALL, &listed),
             triggers(Some("Ctrl+Alt+D"), Some("Ctrl+Alt+Space"), None)
+        );
+        assert_eq!(
+            triggers_of(&[Action::ReadSelection], &listed),
+            vec![(Action::ReadSelection, Some("Ctrl+Alt+Space".into()))]
         );
     }
 
