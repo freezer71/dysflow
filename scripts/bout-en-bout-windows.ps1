@@ -579,11 +579,33 @@ try {
 
     # Au repos : le processeur de l'app sur 10 s (une boucle se verrait ici).
     if (-not $dysflow.HasExited) {
+        # Seconde par seconde, sur 30 s : un calcul qui finit décroît, une
+        # boucle reste plate. La vérification porte sur les 10 premières.
+        $seenIdle = @(Journal-Lines).Count
         $dysflow.Refresh()
         $cpu = $dysflow.TotalProcessorTime
-        Start-Sleep -Seconds 10
-        $dysflow.Refresh()
-        $spent = ($dysflow.TotalProcessorTime - $cpu).TotalMilliseconds
+        $threads = @{}
+        foreach ($t in $dysflow.Threads) { $threads[$t.Id] = $t.TotalProcessorTime.TotalMilliseconds }
+        $series = New-Object System.Collections.Generic.List[string]
+        $last = $cpu
+        $spent = $null
+        for ($second = 1; $second -le 30; $second++) {
+            Start-Sleep -Seconds 1
+            $dysflow.Refresh()
+            $now = $dysflow.TotalProcessorTime
+            $series.Add(('{0:N0}' -f ($now - $last).TotalMilliseconds))
+            $last = $now
+            if ($second -eq 10) { $spent = ($now - $cpu).TotalMilliseconds }
+        }
+        Say ('au repos : ms de processeur par seconde : {0}' -f ($series -join ' '))
+        $busy = foreach ($t in $dysflow.Threads) {
+            $before = if ($threads.ContainsKey($t.Id)) { $threads[$t.Id] } else { 0 }
+            [pscustomobject]@{ Id = $t.Id; Ms = $t.TotalProcessorTime.TotalMilliseconds - $before; State = $t.ThreadState; Start = ('0x{0:X}' -f [int64]$t.StartAddress) }
+        }
+        foreach ($t in ($busy | Sort-Object Ms -Descending | Select-Object -First 5)) {
+            Say ('au repos : fil {0} : {1:N0} ms en 30 s ({2}, départ {3})' -f $t.Id, $t.Ms, $t.State, $t.Start)
+        }
+        foreach ($logged in @(Journal-Since $seenIdle '.')) { Say "journal au repos : $logged" }
         Check 'au repos : l''app ne travaille pas' ($spent -lt 1000) ('({0:N0} ms de processeur en 10 s)' -f $spent)
     }
 } catch {
