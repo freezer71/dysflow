@@ -641,7 +641,7 @@ impl ShortcutService {
             return;
         }
         self.bound[i] = on;
-        self.save(action.bound_patch(on), cx);
+        self.save(action, action.bound_patch(on), cx);
     }
 
     /// Le raccourci de `action` proposé une fois, enregistré : il ne l'est
@@ -658,12 +658,13 @@ impl ShortcutService {
             return;
         }
         self.offered[i] = on;
-        self.save(action.offered_patch(on), cx);
+        self.save(action, action.offered_patch(on), cx);
     }
 
-    /// Enregistre `patch` sans attendre ; un refus d'écrire va sur la
-    /// sortie d'erreur.
-    fn save(&self, patch: SettingsPatch, cx: &mut Context<Self>) {
+    /// Enregistre `patch`, le réglage de `action`, sans attendre ; un refus
+    /// d'écrire va sur la sortie d'erreur, avec le nom de l'action.
+    fn save(&self, action: Action, patch: SettingsPatch, cx: &mut Context<Self>) {
+        let title = action.title();
         let reply = self.session.post(move |reader| {
             reader
                 .update_settings(&patch, Instant::now())
@@ -675,8 +676,9 @@ impl ShortcutService {
                 eprintln!(
                     "{}",
                     dysflow::tr!(
-                        en = "dysflow: the dictation shortcut wasn't saved ({})",
-                        fr = "dysflow : le raccourci de la dictée n'a pas été enregistré ({})",
+                        en = "dysflow: the “{}” shortcut wasn't saved ({})",
+                        fr = "dysflow : le raccourci « {} » n'a pas été enregistré ({})",
+                        title,
                         e
                     )
                 );
@@ -901,7 +903,7 @@ async fn perform_one(
                 slot.combo = combo;
                 slot.state = ShortcutState::Grab { combo, error: None };
                 if setting {
-                    s.save(action.patch(&combo), cx);
+                    s.save(action, action.patch(&combo), cx);
                 }
                 false
             }
