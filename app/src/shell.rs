@@ -181,6 +181,9 @@ pub struct AppShell {
     /// Réduit la fenêtre du lecteur (`toggle_reader`) ; les essais la
     /// remplacent, la plateforme de test de GPUI ne sachant pas réduire.
     minimize: Minimize,
+    /// Le lecteur se réduit-il ici (`can_minimize`) ? Sinon, le raccourci
+    /// « Afficher / masquer » ne fait qu'afficher.
+    can_minimize: bool,
     /// Le dernier menu envoyé à l'icône.
     menu: Option<Vec<TrayItem>>,
     quit_requested: bool,
@@ -247,6 +250,7 @@ impl AppShell {
             focus_seen: None,
             _focus_wait: None,
             minimize: Box::new(|window| window.minimize_window()),
+            can_minimize: true,
             menu: None,
             quit_requested: false,
             login,
@@ -339,6 +343,12 @@ impl AppShell {
     /// Remplace la réduction de la fenêtre du lecteur (les essais).
     pub fn set_minimize(&mut self, minimize: impl Fn(&mut Window) + 'static) {
         self.minimize = Box::new(minimize);
+    }
+
+    /// Le système sait-il réduire le lecteur (`can_minimize`) ? Décidé au
+    /// lancement ; vrai par défaut.
+    pub fn set_can_minimize(&mut self, on: bool) {
+        self.can_minimize = on;
     }
 
     /// Une capture de la sélection est en cours.
@@ -476,7 +486,9 @@ impl AppShell {
     }
 
     /// « Afficher ou masquer le lecteur » : devant, il se met en pause et se
-    /// réduit ; sinon il revient (ou s'ouvre).
+    /// réduit ; sinon il revient (ou s'ouvre). Là où la réduction n'est pas
+    /// suivie (`can_minimize`), le raccourci ne fait qu'afficher : devant,
+    /// rien, pas même la pause.
     pub fn toggle_reader(&mut self, cx: &mut Context<Self>) -> Answer {
         let active = self.reader.as_ref().is_some_and(|(handle, _)| {
             handle
@@ -487,6 +499,9 @@ impl AppShell {
             let answer = answer_of(self.show_reader(None, cx));
             self.evaluate(cx);
             return answer;
+        }
+        if !self.can_minimize {
+            return Answer::Ok;
         }
         self.session.send(Request::Command(Command::Pause));
         if let Some((handle, _)) = &self.reader {
@@ -726,6 +741,14 @@ impl AppShell {
         self._waiting = None;
         cx.quit();
     }
+}
+
+/// La réduction d'une fenêtre est-elle suivie ici ? Pas sous Wayland avec
+/// Hyprland (`HYPRLAND_INSTANCE_SIGNATURE` posé), qui ignore la demande de
+/// GPUI ; partout ailleurs, oui. `env` lit une variable d'environnement.
+pub fn can_minimize(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let set = |name: &str| env(name).is_some_and(|v| !v.is_empty());
+    !(set("WAYLAND_DISPLAY") && set("HYPRLAND_INSTANCE_SIGNATURE"))
 }
 
 /// La sélection primaire de GPUI, que le compositeur Wayland ne donne qu'à

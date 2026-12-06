@@ -463,6 +463,10 @@ pub fn run(launch: Launch) {
                         cx,
                     );
                 }
+                // Hyprland ignore la réduction : « Afficher / masquer le
+                // lecteur » n'y fait qu'afficher.
+                #[cfg(target_os = "linux")]
+                shell.set_can_minimize(crate::shell::can_minimize(|name| std::env::var_os(name)));
                 // « Lire la sélection » sous Windows : UI Automation d'abord,
                 // Ctrl+C simulé en repli. Ici seulement : les essais passent
                 // des doublures.

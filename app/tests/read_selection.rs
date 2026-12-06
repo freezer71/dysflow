@@ -314,6 +314,65 @@ fn toggle_hides_an_active_reader_and_pauses(cx: &mut TestAppContext) {
     assert!(shell.read_with(cx, |s, _| s.reader().is_some()));
 }
 
+/// Un compositeur qui ignore la réduction (Hyprland) : le raccourci ne
+/// fait qu'afficher. Sur un lecteur devant, rien : ni pause, ni réduction.
+#[gpui::test]
+fn toggle_without_minimize_leaves_an_active_reader_alone(cx: &mut TestAppContext) {
+    let session = session();
+    let shell = shell_with(cx, Arc::clone(&session), TrayStatus::Shown);
+    let minimized = Rc::new(Cell::new(0));
+    let counted = Rc::clone(&minimized);
+    shell.update(cx, |s, _| {
+        s.set_minimize(move |_| counted.set(counted.get() + 1));
+        s.set_can_minimize(false);
+    });
+    session.send(Request::OpenText {
+        markdown: "Une phrase. Une autre. Une troisième.".into(),
+        source: "test".into(),
+    });
+    session.send(Request::Command(Command::Play));
+    wait_for(&session, "la lecture", |s| s.playing);
+    shell.update(cx, |s, cx| s.show_reader(None, cx)).unwrap();
+    shell.update(cx, |s, cx| s.show_reader(None, cx)).unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(shell.update(cx, |s, cx| s.toggle_reader(cx)), Answer::Ok);
+    cx.run_until_parked();
+    // Posée après le raccourci dans la file du lecteur : une pause envoyée
+    // serait déjà faite.
+    let playing = session.ask(|r| dysflow::reader::view::snapshot(r).playing);
+    assert_eq!(playing, Some(true), "aucune pause");
+    assert_eq!(minimized.get(), 0, "aucune réduction demandée");
+    assert_eq!(cx.windows().len(), 1);
+}
+
+#[test]
+fn only_hyprland_under_wayland_cannot_minimize() {
+    use dysflow_app::shell::can_minimize;
+    let env = |pairs: &'static [(&'static str, &'static str)]| {
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| std::ffi::OsString::from(v))
+        }
+    };
+    assert!(!can_minimize(env(&[
+        ("WAYLAND_DISPLAY", "wayland-1"),
+        ("HYPRLAND_INSTANCE_SIGNATURE", "abc_1"),
+    ])));
+    assert!(can_minimize(env(&[("WAYLAND_DISPLAY", "wayland-1")])));
+    assert!(can_minimize(env(&[
+        ("DISPLAY", ":0"),
+        ("HYPRLAND_INSTANCE_SIGNATURE", "abc_1"),
+    ])));
+    assert!(can_minimize(env(&[
+        ("WAYLAND_DISPLAY", "wayland-1"),
+        ("HYPRLAND_INSTANCE_SIGNATURE", ""),
+    ])));
+    assert!(can_minimize(env(&[])));
+}
+
 /// Doublure : une source qui panique, et compte ses appels.
 struct Broken {
     calls: AtomicUsize,
