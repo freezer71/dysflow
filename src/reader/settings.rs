@@ -182,14 +182,8 @@ impl SettingsPatch {
         set(&mut c.app.input_device, &self.input_device);
         set(&mut c.app.dictation_stats, &self.dictation_stats);
         set(&mut c.app.dictation_shortcut, &self.dictation_shortcut);
-        set(
-            &mut c.app.dictation_shortcut_offered,
-            &self.dictation_shortcut_offered,
-        );
-        set(
-            &mut c.app.dictation_shortcut_bound,
-            &self.dictation_shortcut_bound,
-        );
+        set(&mut c.app.dictation_shortcut_offered, &self.dictation_shortcut_offered);
+        set(&mut c.app.dictation_shortcut_bound, &self.dictation_shortcut_bound);
         set(&mut c.app.read_shortcut, &self.read_shortcut);
         set(&mut c.app.reader_shortcut, &self.reader_shortcut);
         set(&mut c.app.dictation_model, &self.dictation_model);
@@ -202,9 +196,7 @@ impl SettingsPatch {
         }
         if let Some(voice) = &self.family_voice {
             for language in ["fr", "en"] {
-                c.voice
-                    .per_language
-                    .insert(language.to_string(), voice.clone());
+                c.voice.per_language.insert(language.to_string(), voice.clone());
             }
         }
     }
@@ -374,11 +366,7 @@ fn system_voice_row(active: bool) -> VoiceModel {
         summary: summary.into(),
         family: "system".into(),
         precision: String::new(),
-        languages_label: crate::tr!(
-            "Depends on the installed voices",
-            "Selon les voix installées"
-        )
-        .into(),
+        languages_label: crate::tr!("Depends on the installed voices", "Selon les voix installées").into(),
         languages: vec!["fr".into(), "en".into()],
         pace: crate::tr!("Instant", "Immédiate").into(),
         voices_label: String::new(),
@@ -516,9 +504,7 @@ impl Reader {
         if let Some(app) = self.session.as_ref() {
             let playing = app.player.is_playing() && !app.is_finished();
             let place = Place::of(app.doc(), app.current_sentence());
-            let Some(text) = self.text.clone() else {
-                return;
-            };
+            let Some(text) = self.text.clone() else { return };
             let identity = text.identity;
             self.open(text, now);
             if let Some(app) = self.session.as_mut() {
@@ -537,23 +523,11 @@ impl Reader {
             self.revision += 1;
             return;
         }
-        let (Some(at), Some(text)) = (self.resting_at, self.text.as_ref()) else {
-            return;
-        };
-        let place = self.resting_doc.as_ref().map_or(
-            Place {
-                rank: 0,
-                code: None,
-            },
-            |doc| Place::of(doc, at),
-        );
+        let (Some(at), Some(text)) = (self.resting_at, self.text.as_ref()) else { return };
+        let place = self.resting_doc.as_ref().map_or(Place { rank: 0, code: None }, |doc| Place::of(doc, at));
         let text = text.clone();
         let language = self.language_of(&text.markdown, &text.source);
-        let doc = crate::doc::builder::parse_document_in(
-            &text.markdown,
-            self.config.code_policy(),
-            &language.effective,
-        );
+        let doc = crate::doc::builder::parse_document_in(&text.markdown, self.config.code_policy(), &language.effective);
         self.language = Some(language);
         self.resting_at = Some(place.find(&doc));
         self.resting_doc = Some(doc);
@@ -565,11 +539,7 @@ impl Reader {
         let system = config.engine_preference() == crate::tts::EnginePreference::System;
         let active = config.engine.model_path.clone();
         std::iter::once(system_voice_row(system))
-            .chain(
-                models::available_with(self.mlx)
-                    .into_iter()
-                    .map(|p| voice_model(p, &active, system)),
-            )
+            .chain(models::available_with(self.mlx).into_iter().map(|p| voice_model(p, &active, system)))
             .collect()
     }
 
@@ -594,20 +564,10 @@ impl Reader {
         ModelCapabilities {
             voices: models::voices_for_family(&family)
                 .iter()
-                .map(|v| VoiceChoice {
-                    id: v.id.to_string(),
-                    label: v.label.get().to_string(),
-                    language: v.language.to_string(),
-                })
+                .map(|v| VoiceChoice { id: v.id.to_string(), label: v.label.get().to_string(), language: v.language.to_string() })
                 .collect(),
-            languages: models::languages_for_family(&family)
-                .into_iter()
-                .map(String::from)
-                .collect(),
-            honoured: models::honoured_options(&family)
-                .iter()
-                .map(|o| o.to_string())
-                .collect(),
+            languages: models::languages_for_family(&family).into_iter().map(String::from).collect(),
+            honoured: models::honoured_options(&family).iter().map(|o| o.to_string()).collect(),
             family,
         }
     }
@@ -619,16 +579,11 @@ impl Reader {
         }
         let package = self.package(id)?;
         if self.download.as_ref().is_some_and(|d| !d.is_finished()) {
-            return Err(anyhow!(crate::tr!(
-                "download already in progress",
-                "téléchargement déjà en cours"
-            )));
+            return Err(anyhow!(crate::tr!("download already in progress", "téléchargement déjà en cours")));
         }
         // Mieux vaut refuser tout de suite que remplir le disque à moitié.
         if let Some(free) = (self.free_space)() {
-            let missing = package
-                .total_bytes()
-                .saturating_sub(models::installed_bytes(package));
+            let missing = package.total_bytes().saturating_sub(models::installed_bytes(package));
             if free < missing {
                 return Err(anyhow!(crate::tr!(
                     en = "{} more disk space is needed for {}",
@@ -676,12 +631,7 @@ impl Reader {
         }
         let path = models::install_path(package)
             .filter(|_| models::is_installed(package))
-            .ok_or_else(|| {
-                anyhow!(crate::tr!(
-                    en = "voice not installed: {id}",
-                    fr = "voix non installée : {id}"
-                ))
-            })?;
+            .ok_or_else(|| anyhow!(crate::tr!(en = "voice not installed: {id}", fr = "voix non installée : {id}")))?;
         self.sync_config();
         // Déjà la voix active : rien à recharger.
         if models::is_active_path(&self.config.engine.model_path, &path)
@@ -722,12 +672,7 @@ impl Reader {
             // « annulé » n'est pas traduit : l'app y reconnaît l'annulation.
             Progress::Cancelled => (0, d.package.total_bytes(), Some("annulé".into())),
         };
-        Some(DownloadView {
-            id: d.package.id.to_string(),
-            received,
-            total,
-            failed,
-        })
+        Some(DownloadView { id: d.package.id.to_string(), received, total, failed })
     }
 
     /// Appelé à chaque tour : un téléchargement terminé disparaît, et devient
@@ -736,9 +681,7 @@ impl Reader {
     pub(super) fn poll_download(&mut self, now: Instant) {
         // Rien n'est copié tant que le téléchargement court, ni pour un échec
         // déjà traité : seulement à une issue qui change quelque chose.
-        let Some(d) = self.download.as_ref() else {
-            return;
-        };
+        let Some(d) = self.download.as_ref() else { return };
         if !d.is_finished() {
             return;
         }
@@ -752,11 +695,7 @@ impl Reader {
         }
         let id = package.id.to_string();
         self.download = None;
-        if self
-            .switch_when_downloaded
-            .as_ref()
-            .is_some_and(|(pending, _)| *pending == id)
-        {
+        if self.switch_when_downloaded.as_ref().is_some_and(|(pending, _)| *pending == id) {
             self.finish_migration(&id, now);
             return;
         }
@@ -769,10 +708,7 @@ impl Reader {
 
     /// La configuration que le texte ouvert a pu modifier (vitesse…).
     pub(super) fn current_config(&self) -> &Config {
-        self.session
-            .as_ref()
-            .map(|a| &a.config)
-            .unwrap_or(&self.config)
+        self.session.as_ref().map(|a| &a.config).unwrap_or(&self.config)
     }
 
     pub(super) fn sync_config(&mut self) {
@@ -783,8 +719,7 @@ impl Reader {
 }
 
 fn in_code(doc: &Document, block: usize) -> bool {
-    doc.block(block)
-        .is_some_and(|b| matches!(b.kind, BlockKind::Code { .. }))
+    doc.block(block).is_some_and(|b| matches!(b.kind, BlockKind::Code { .. }))
 }
 
 /// Où en est la lecture, d'une manière qui survit à un changement de la
@@ -806,21 +741,17 @@ impl Place {
             .take(sentence)
             .filter(|s| !in_code(doc, s.block_id))
             .count();
-        let code = doc
-            .sentences
-            .get(sentence)
-            .filter(|s| in_code(doc, s.block_id))
-            .map(|s| {
-                let mut blocks: Vec<usize> = doc
-                    .sentences
-                    .iter()
-                    .filter(|x| in_code(doc, x.block_id))
-                    .map(|x| x.block_id)
-                    .collect();
-                blocks.dedup();
-                // Rang du bloc parmi les blocs de code du document actuel.
-                blocks.iter().position(|b| *b == s.block_id).unwrap_or(0)
-            });
+        let code = doc.sentences.get(sentence).filter(|s| in_code(doc, s.block_id)).map(|s| {
+            let mut blocks: Vec<usize> = doc
+                .sentences
+                .iter()
+                .filter(|x| in_code(doc, x.block_id))
+                .map(|x| x.block_id)
+                .collect();
+            blocks.dedup();
+            // Rang du bloc parmi les blocs de code du document actuel.
+            blocks.iter().position(|b| *b == s.block_id).unwrap_or(0)
+        });
         Self { rank, code }
     }
 
@@ -868,13 +799,7 @@ mod tests {
             }
             #[cfg(not(target_os = "macos"))]
             {
-                for mac in [
-                    "macOS",
-                    "Mac",
-                    "Apple",
-                    "Réglages Système",
-                    "System Settings",
-                ] {
+                for mac in ["macOS", "Mac", "Apple", "Réglages Système", "System Settings"] {
                     assert!(!all.contains(mac), "{mac} : {all}");
                 }
                 assert!(row.summary.contains("espeak-ng"), "{all}");
@@ -884,10 +809,7 @@ mod tests {
             #[cfg(windows)]
             {
                 assert!(row.summary.contains("PATH"), "{all}");
-                assert!(
-                    !all.contains("paquets") && !all.contains("packages"),
-                    "{all}"
-                );
+                assert!(!all.contains("paquets") && !all.contains("packages"), "{all}");
             }
             assert!(row.system && row.installed && row.active);
         }
@@ -915,11 +837,7 @@ mod tests {
     #[test]
     fn one_voice_for_every_language() {
         let mut c = Config::default();
-        SettingsPatch {
-            family_voice: Some("am_fenrir".into()),
-            ..Default::default()
-        }
-        .write_into(&mut c);
+        SettingsPatch { family_voice: Some("am_fenrir".into()), ..Default::default() }.write_into(&mut c);
         assert_eq!(c.voice.per_language["fr"], "am_fenrir");
         assert_eq!(c.voice.per_language["en"], "am_fenrir");
     }
@@ -943,10 +861,7 @@ mod tests {
     fn a_dictation_model_cannot_become_the_voice() {
         let mut r = reader_on("");
         r.set_mlx_compute(true);
-        let err = r
-            .use_voice("parakeet_tdt_v3", Instant::now())
-            .unwrap_err()
-            .to_string();
+        let err = r.use_voice("parakeet_tdt_v3", Instant::now()).unwrap_err().to_string();
         assert!(err.contains("dictée"), "{err}");
     }
 
@@ -999,24 +914,18 @@ mod tests {
         assert_eq!(caps.family, "system");
         assert_eq!(caps.honoured, ["voice"]);
         assert_eq!(caps.languages, ["fr", "en"]);
-        assert!(caps
-            .voices
-            .iter()
-            .all(|v| matches!(v.language.as_str(), "fr" | "en")));
+        assert!(caps.voices.iter().all(|v| matches!(v.language.as_str(), "fr" | "en")));
     }
 
     #[test]
     fn kokoro_lists_its_voices_with_their_language() {
         let caps = reader_on("kokoro").capabilities();
         assert_eq!(caps.voices.len(), 30);
-        assert_eq!(
-            caps.voices[0],
-            VoiceChoice {
-                id: "p-fenrir60".into(),
-                label: "p-fenrir60 · française, recommandée".into(),
-                language: "fr".into(),
-            }
-        );
+        assert_eq!(caps.voices[0], VoiceChoice {
+            id: "p-fenrir60".into(),
+            label: "p-fenrir60 · française, recommandée".into(),
+            language: "fr".into(),
+        });
         assert_eq!(caps.honoured, ["voice", "language"]);
         assert_eq!(caps.languages, ["fr", "en"]);
     }
@@ -1025,22 +934,11 @@ mod tests {
     fn the_mlx_package_is_offered_only_once_the_app_provides_the_compute() {
         let mut r = reader();
         // Sans l'app, seulement si le binaire calcule MLX (feature `mlx`).
-        let rust_mlx = cfg!(all(
-            feature = "mlx",
-            target_os = "macos",
-            target_arch = "aarch64"
-        ));
-        assert_eq!(
-            r.voices().iter().any(|v| v.id == "kokoro_82m_mlx"),
-            rust_mlx
-        );
+        let rust_mlx = cfg!(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"));
+        assert_eq!(r.voices().iter().any(|v| v.id == "kokoro_82m_mlx"), rust_mlx);
         assert_eq!(r.package("kokoro_82m_mlx").is_ok(), rust_mlx);
         r.set_mlx_compute(true);
-        let mlx = r
-            .voices()
-            .into_iter()
-            .find(|v| v.id == "kokoro_82m_mlx")
-            .expect("proposé");
+        let mlx = r.voices().into_iter().find(|v| v.id == "kokoro_82m_mlx").expect("proposé");
         assert!(mlx.recommended);
         assert_eq!(mlx.bytes, crate::models::CATALOG[0].total_bytes());
         assert!(mlx.licenses.contains("GPL-3.0"));
@@ -1103,11 +1001,7 @@ mod tests {
 
     /// Un nombre de fils sûrement différent du défaut (qui suit les cœurs).
     fn other_threads() -> u32 {
-        if Config::default().engine.threads == 1 {
-            2
-        } else {
-            1
-        }
+        if Config::default().engine.threads == 1 { 2 } else { 1 }
     }
 
     fn effect_of(change: impl FnOnce(&mut Config)) -> SettingsEffect {
@@ -1194,13 +1088,7 @@ mod tests {
     #[test]
     fn the_microphone_and_stats_patch_like_the_output_device() {
         let mut r = reader();
-        assert_eq!(
-            (
-                r.settings().input_device.as_str(),
-                r.settings().dictation_stats
-            ),
-            ("", false)
-        );
+        assert_eq!((r.settings().input_device.as_str(), r.settings().dictation_stats), ("", false));
         let patch = SettingsPatch {
             input_device: Some("Micro USB".into()),
             dictation_stats: Some(true),
@@ -1212,15 +1100,9 @@ mod tests {
         assert_eq!(r.config().app.input_device, "Micro USB");
         assert!(r.config().app.dictation_stats);
         // Un patch qui ne les nomme pas les laisse.
-        let other = SettingsPatch {
-            output_device: Some("Casque".into()),
-            ..Default::default()
-        };
+        let other = SettingsPatch { output_device: Some("Casque".into()), ..Default::default() };
         let kept = r.apply_patch(&other, Instant::now());
-        assert_eq!(
-            (kept.input_device.as_str(), kept.dictation_stats),
-            ("Micro USB", true)
-        );
+        assert_eq!((kept.input_device.as_str(), kept.dictation_stats), ("Micro USB", true));
         // Ni l'un ni l'autre ne recharge la voix ni ne relit le texte.
         assert_eq!(
             effect_of(|c| {
@@ -1235,37 +1117,22 @@ mod tests {
     fn the_dictation_model_patches_like_the_input_device() {
         let mut r = reader();
         assert_eq!(r.settings().dictation_model, "", "vide : Parakeet v3 int8");
-        let patch = SettingsPatch {
-            dictation_model: Some("whisper_small_int8".into()),
-            ..Default::default()
-        };
+        let patch = SettingsPatch { dictation_model: Some("whisper_small_int8".into()), ..Default::default() };
         let applied = r.apply_patch(&patch, Instant::now());
         assert_eq!(applied.dictation_model, "whisper_small_int8");
         assert_eq!(r.config().app.dictation_model, "whisper_small_int8");
         // Un patch qui ne le nomme pas le laisse.
-        let other = SettingsPatch {
-            input_device: Some("USB".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            r.apply_patch(&other, Instant::now()).dictation_model,
-            "whisper_small_int8"
-        );
+        let other = SettingsPatch { input_device: Some("USB".into()), ..Default::default() };
+        assert_eq!(r.apply_patch(&other, Instant::now()).dictation_model, "whisper_small_int8");
         // La dictée ne recharge pas la voix ni ne relit le texte.
-        assert_eq!(
-            effect_of(|c| c.app.dictation_model = "whisper_small_int8".into()),
-            SettingsEffect::Display
-        );
+        assert_eq!(effect_of(|c| c.app.dictation_model = "whisper_small_int8".into()), SettingsEffect::Display);
     }
 
     #[test]
     fn the_dictation_shortcut_patches_like_the_input_device() {
         let mut r = reader();
         let v = r.settings();
-        assert_eq!(
-            (v.dictation_shortcut.as_str(), v.dictation_shortcut_offered),
-            ("Ctrl+Alt+D", false)
-        );
+        assert_eq!((v.dictation_shortcut.as_str(), v.dictation_shortcut_offered), ("Ctrl+Alt+D", false));
         let patch = SettingsPatch {
             dictation_shortcut: Some("Ctrl+Shift+Space".into()),
             dictation_shortcut_offered: Some(true),
@@ -1277,18 +1144,9 @@ mod tests {
         assert_eq!(r.config().app.dictation_shortcut, "Ctrl+Shift+Space");
         assert!(r.config().app.dictation_shortcut_offered);
         // Un patch qui ne les nomme pas les laisse.
-        let other = SettingsPatch {
-            output_device: Some("Casque".into()),
-            ..Default::default()
-        };
+        let other = SettingsPatch { output_device: Some("Casque".into()), ..Default::default() };
         let kept = r.apply_patch(&other, Instant::now());
-        assert_eq!(
-            (
-                kept.dictation_shortcut.as_str(),
-                kept.dictation_shortcut_offered
-            ),
-            ("Ctrl+Shift+Space", true)
-        );
+        assert_eq!((kept.dictation_shortcut.as_str(), kept.dictation_shortcut_offered), ("Ctrl+Shift+Space", true));
         // Ni l'un ni l'autre ne recharge la voix ni ne relit le texte.
         assert_eq!(
             effect_of(|c| {
@@ -1312,20 +1170,14 @@ mod tests {
         assert!(r.config().app.dictation_shortcut_bound);
         // Les deux autres champs du raccourci ne bougent pas.
         assert_eq!(
-            (
-                applied.dictation_shortcut.as_str(),
-                applied.dictation_shortcut_offered
-            ),
+            (applied.dictation_shortcut.as_str(), applied.dictation_shortcut_offered),
             ("Ctrl+Alt+D", false)
         );
         let other = SettingsPatch {
             dictation_shortcut_offered: Some(true),
             ..Default::default()
         };
-        assert!(
-            r.apply_patch(&other, Instant::now())
-                .dictation_shortcut_bound
-        );
+        assert!(r.apply_patch(&other, Instant::now()).dictation_shortcut_bound);
         assert_eq!(
             effect_of(|c| c.app.dictation_shortcut_bound = true),
             SettingsEffect::Display
@@ -1359,52 +1211,22 @@ mod tests {
         assert_eq!(effect_of(|c| c.reading.seek_step = 9), Display);
         assert_eq!(effect_of(|c| c.reading.autoplay = false), Display);
         assert_eq!(effect_of(|c| c.app.keep_voice_minutes = 2), Display);
-        assert_eq!(
-            effect_of(|c| c.reading.font = "atkinson".into()),
-            Display,
-            "la police ne touche pas la voix"
-        );
+        assert_eq!(effect_of(|c| c.reading.font = "atkinson".into()), Display, "la police ne touche pas la voix");
         assert_eq!(effect_of(|c| c.reading.size = 30.0), Display);
         assert_eq!(effect_of(|c| c.voice.volume = 0.5), Immediate);
-        assert_eq!(
-            effect_of(|c| c.voice.speed = 1.5),
-            Immediate,
-            "la vitesse s'applique au son"
-        );
+        assert_eq!(effect_of(|c| c.voice.speed = 1.5), Immediate, "la vitesse s'applique au son");
         assert_eq!(effect_of(|c| c.voice.voice = "F1".into()), Resynthesize);
-        assert_eq!(
-            effect_of(|c| c.voice.language = "en".into()),
-            Reparse,
-            "la normalisation suit la langue"
-        );
+        assert_eq!(effect_of(|c| c.voice.language = "en".into()), Reparse, "la normalisation suit la langue");
         assert_eq!(effect_of(|c| c.voice.pitch = 0.5), Resynthesize);
-        assert_eq!(
-            effect_of(|c| c.reading.code_blocks = "skip".into()),
-            Reparse
-        );
+        assert_eq!(effect_of(|c| c.reading.code_blocks = "skip".into()), Reparse);
         assert_eq!(effect_of(|c| c.engine.engine = "system".into()), Reload);
         assert_eq!(effect_of(|c| c.engine.threads = other_threads()), Reload);
         assert_eq!(effect_of(|c| c.engine.sessions = 3), Reload);
         assert_eq!(effect_of(|c| c.engine.prefetch = 9), Reload);
-        assert_eq!(
-            effect_of(|c| c.engine.model_path = "/m.gguf".into()),
-            Reload
-        );
+        assert_eq!(effect_of(|c| c.engine.model_path = "/m.gguf".into()), Reload);
         // Le plus fort l'emporte.
-        assert_eq!(
-            effect_of(|c| {
-                c.voice.volume = 0.5;
-                c.reading.code_blocks = "read".into();
-            }),
-            Reparse
-        );
-        assert_eq!(
-            effect_of(|c| {
-                c.voice.voice = "F1".into();
-                c.engine.threads = other_threads();
-            }),
-            Reload
-        );
+        assert_eq!(effect_of(|c| { c.voice.volume = 0.5; c.reading.code_blocks = "read".into(); }), Reparse);
+        assert_eq!(effect_of(|c| { c.voice.voice = "F1".into(); c.engine.threads = other_threads(); }), Reload);
     }
 
     #[test]
@@ -1423,13 +1245,7 @@ mod tests {
         let before = r.settings();
         r.apply_patch(&SettingsPatch::default(), Instant::now());
         assert_eq!(r.settings(), before, "un patch vide ne touche à rien");
-        r.apply_patch(
-            &SettingsPatch {
-                line_spacing: Some(2),
-                ..Default::default()
-            },
-            Instant::now(),
-        );
+        r.apply_patch(&SettingsPatch { line_spacing: Some(2), ..Default::default() }, Instant::now());
         let after = r.settings();
         assert_eq!(after.code_blocks, "lire");
         assert_eq!(after.language, "ja");
@@ -1468,42 +1284,24 @@ mod tests {
         let mut r = reader();
         let t0 = Instant::now();
         r.open_text("Un. Deux.", "a", t0);
-        let ready = |r: &Reader| {
-            r.session()
-                .is_some_and(|a| a.synth.get(0).is_some() && a.synth.get(1).is_some())
-        };
+        let ready = |r: &Reader| r.session().is_some_and(|a| a.synth.get(0).is_some() && a.synth.get(1).is_some());
         let deadline = Instant::now() + std::time::Duration::from_secs(2);
         while !ready(&r) {
             assert!(Instant::now() < deadline, "synthèse jamais prête");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        r.apply_patch(
-            &SettingsPatch {
-                speed: Some(2.2),
-                ..Default::default()
-            },
-            t0,
-        );
+        r.apply_patch(&SettingsPatch { speed: Some(2.2), ..Default::default() }, t0);
         let app = r.session().unwrap();
         assert_eq!(app.player.speed(), 2.2);
         assert_eq!(app.config.voice.speed, 2.2);
-        assert!(
-            app.synth.get(0).is_some() && app.synth.get(1).is_some(),
-            "le cache est resté"
-        );
+        assert!(app.synth.get(0).is_some() && app.synth.get(1).is_some(), "le cache est resté");
     }
 
     #[test]
     fn the_volume_changes_without_resynthesis() {
         let mut r = reader();
         r.open_text("Un. Deux.", "a", Instant::now());
-        r.apply_patch(
-            &SettingsPatch {
-                volume: Some(0.5),
-                ..Default::default()
-            },
-            Instant::now(),
-        );
+        r.apply_patch(&SettingsPatch { volume: Some(0.5), ..Default::default() }, Instant::now());
         let app = r.session().unwrap();
         assert_eq!(app.player.volume(), 0.5);
         assert_eq!(app.config.voice.volume, 0.5);
@@ -1518,13 +1316,7 @@ mod tests {
             app.seek_sentences(1);
             app.toggle_play();
         });
-        r.apply_patch(
-            &SettingsPatch {
-                threads: Some(other_threads()),
-                ..Default::default()
-            },
-            t0,
-        );
+        r.apply_patch(&SettingsPatch { threads: Some(other_threads()), ..Default::default() }, t0);
         assert_eq!(loads.load(Ordering::SeqCst), 2, "une nouvelle voix");
         let app = r.session().expect("texte rouvert");
         assert_eq!(app.current_sentence(), 1);
@@ -1538,18 +1330,8 @@ mod tests {
         let t0 = Instant::now();
         r.open_text("Un. Deux.", "a", t0);
         r.rest();
-        r.apply_patch(
-            &SettingsPatch {
-                threads: Some(other_threads()),
-                ..Default::default()
-            },
-            t0,
-        );
-        assert_eq!(
-            loads.load(Ordering::SeqCst),
-            1,
-            "rien ne se charge au repos"
-        );
+        r.apply_patch(&SettingsPatch { threads: Some(other_threads()), ..Default::default() }, t0);
+        assert_eq!(loads.load(Ordering::SeqCst), 1, "rien ne se charge au repos");
         assert!(r.is_resting());
         assert_eq!(r.config().engine.threads, other_threads());
     }
@@ -1558,13 +1340,7 @@ mod tests {
     fn a_prepared_voice_is_reloaded_at_once() {
         let (mut r, loads) = counting_reader();
         r.prepare_voice(Instant::now());
-        r.apply_patch(
-            &SettingsPatch {
-                prefetch: Some(8),
-                ..Default::default()
-            },
-            Instant::now(),
-        );
+        r.apply_patch(&SettingsPatch { prefetch: Some(8), ..Default::default() }, Instant::now());
         assert_eq!(loads.load(Ordering::SeqCst), 2);
         assert!(r.voice_loaded());
     }
@@ -1579,20 +1355,11 @@ mod tests {
         // Annoncé : Avant. · Bloc de code. · Après un. · Après deux.
         r.with_session(t0, |app| app.seek_to(3));
         let revision = r.revision();
-        r.apply_patch(
-            &SettingsPatch {
-                code_blocks: Some("skip".into()),
-                ..Default::default()
-            },
-            t0,
-        );
+        r.apply_patch(&SettingsPatch { code_blocks: Some("skip".into()), ..Default::default() }, t0);
         let app = r.session().unwrap();
         let current = app.current_sentence();
         assert_eq!(app.doc().sentences[current].written(), "Après deux.");
-        assert_eq!(
-            current, 2,
-            "l'annonce du code retirée : le numéro a bougé, pas la phrase"
-        );
+        assert_eq!(current, 2, "l'annonce du code retirée : le numéro a bougé, pas la phrase");
         assert_eq!(r.revision(), revision + 1, "le document est republié");
     }
 
@@ -1602,18 +1369,9 @@ mod tests {
         let t0 = Instant::now();
         r.open_text(WITH_CODE, "a", t0);
         r.with_session(t0, |app| app.seek_to(3));
-        r.apply_patch(
-            &SettingsPatch {
-                code_blocks: Some("read".into()),
-                ..Default::default()
-            },
-            t0,
-        );
+        r.apply_patch(&SettingsPatch { code_blocks: Some("read".into()), ..Default::default() }, t0);
         let app = r.session().unwrap();
-        assert_eq!(
-            app.doc().sentences[app.current_sentence()].written(),
-            "Après deux."
-        );
+        assert_eq!(app.doc().sentences[app.current_sentence()].written(), "Après deux.");
     }
 
     #[test]
@@ -1622,35 +1380,15 @@ mod tests {
         let t0 = Instant::now();
         r.open_text(WITH_CODE, "a", t0);
         r.with_session(t0, |app| app.seek_to(1)); // l'annonce du bloc
-        r.apply_patch(
-            &SettingsPatch {
-                code_blocks: Some("read".into()),
-                ..Default::default()
-            },
-            t0,
-        );
+        r.apply_patch(&SettingsPatch { code_blocks: Some("read".into()), ..Default::default() }, t0);
         {
             let app = r.session().unwrap();
-            assert_eq!(
-                app.current_sentence(),
-                1,
-                "le bloc existe encore : son début"
-            );
+            assert_eq!(app.current_sentence(), 1, "le bloc existe encore : son début");
             assert!(app.doc().sentences[1].written().starts_with("x = 1"));
         }
-        r.apply_patch(
-            &SettingsPatch {
-                code_blocks: Some("skip".into()),
-                ..Default::default()
-            },
-            t0,
-        );
+        r.apply_patch(&SettingsPatch { code_blocks: Some("skip".into()), ..Default::default() }, t0);
         let app = r.session().unwrap();
-        assert_eq!(
-            app.doc().sentences[app.current_sentence()].written(),
-            "Après un.",
-            "bloc disparu : la prose qui suit"
-        );
+        assert_eq!(app.doc().sentences[app.current_sentence()].written(), "Après un.", "bloc disparu : la prose qui suit");
     }
 
     #[test]
@@ -1664,19 +1402,10 @@ mod tests {
         r.open_file(&file, t0).unwrap();
         r.with_session(t0, |app| app.seek_to(2));
         assert!(r.session().unwrap().place_to_remember().is_some());
-        r.apply_patch(
-            &SettingsPatch {
-                code_blocks: Some("skip".into()),
-                ..Default::default()
-            },
-            t0,
-        );
+        r.apply_patch(&SettingsPatch { code_blocks: Some("skip".into()), ..Default::default() }, t0);
         let remembered = r.session().unwrap().place_to_remember();
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            remembered.is_some(),
-            "la position reste retenue après la remise en forme"
-        );
+        assert!(remembered.is_some(), "la position reste retenue après la remise en forme");
     }
 
     #[test]
@@ -1699,13 +1428,7 @@ mod tests {
         r.open_text(WITH_CODE, "a", t0);
         r.with_session(t0, |app| app.seek_to(3));
         r.rest();
-        r.apply_patch(
-            &SettingsPatch {
-                code_blocks: Some("skip".into()),
-                ..Default::default()
-            },
-            t0,
-        );
+        r.apply_patch(&SettingsPatch { code_blocks: Some("skip".into()), ..Default::default() }, t0);
         // Sauté : Avant. · Après un. · Après deux.
         assert_eq!(crate::reader::view::snapshot(&r).sentence, 2);
         assert_eq!(crate::reader::view::document(&r).sentence_count, 3);
@@ -1717,10 +1440,7 @@ mod tests {
         let mut r = reader();
         r.set_persistent(false);
         let id = crate::models::CATALOG[0].id;
-        assert_eq!(
-            r.install_voice(id).unwrap_err().to_string(),
-            crate::reader::data::TRIAL.get()
-        );
+        assert_eq!(r.install_voice(id).unwrap_err().to_string(), crate::reader::data::TRIAL.get());
         assert!(r.download().is_none());
     }
 
@@ -1733,13 +1453,7 @@ mod tests {
         r.set_config_unreadable(true);
         assert!(!r.writes_config(), "rien n'est écrit par-dessus le fichier");
         let applied = r
-            .update_settings(
-                &SettingsPatch {
-                    keep_voice_minutes: Some(7),
-                    ..Default::default()
-                },
-                Instant::now(),
-            )
+            .update_settings(&SettingsPatch { keep_voice_minutes: Some(7), ..Default::default() }, Instant::now())
             .expect("appliqué sans écriture");
         assert_eq!(applied.keep_voice_minutes, 7);
         assert!(r.config_unreadable(), "toujours signalée");
@@ -1765,14 +1479,8 @@ mod tests {
         let mut r = reader();
         r.set_config_path(Some(path.clone()));
         r.set_config_unreadable(true);
-        r.update_settings(
-            &SettingsPatch {
-                keep_voice_minutes: Some(9),
-                ..Default::default()
-            },
-            Instant::now(),
-        )
-        .unwrap();
+        r.update_settings(&SettingsPatch { keep_voice_minutes: Some(9), ..Default::default() }, Instant::now())
+            .unwrap();
         r.replace_unreadable_config().expect("remplacé");
         let older = std::fs::read_to_string(dir.join("config.toml.illisible")).unwrap();
         let kept = std::fs::read_to_string(dir.join("config.toml.illisible-2")).unwrap();
@@ -1798,13 +1506,7 @@ mod tests {
         let mut r = reader();
         r.set_persistent(false);
         let applied = r
-            .update_settings(
-                &SettingsPatch {
-                    keep_voice_minutes: Some(5),
-                    ..Default::default()
-                },
-                Instant::now(),
-            )
+            .update_settings(&SettingsPatch { keep_voice_minutes: Some(5), ..Default::default() }, Instant::now())
             .expect("rien à écrire");
         assert_eq!(applied.keep_voice_minutes, 5);
     }
@@ -1816,11 +1518,7 @@ mod tests {
         let mut ids: Vec<_> = voices.iter().map(|v| v.id.clone()).collect();
         ids.dedup();
         assert_eq!(ids.len(), voices.len());
-        assert_eq!(
-            voices.len(),
-            crate::models::available().len() + 1,
-            "le catalogue et la ligne du système"
-        );
+        assert_eq!(voices.len(), crate::models::available().len() + 1, "le catalogue et la ligne du système");
     }
 
     #[test]
@@ -1873,11 +1571,7 @@ mod tests {
         r.with_session(t0, |app| app.toggle_play());
         let revision = r.revision();
         r.apply_patch(
-            &SettingsPatch {
-                reading_font: Some("atkinson".into()),
-                reading_size: Some(30.0),
-                ..Default::default()
-            },
+            &SettingsPatch { reading_font: Some("atkinson".into()), reading_size: Some(30.0), ..Default::default() },
             t0,
         );
         assert_eq!(loads.load(Ordering::SeqCst), 1, "aucune voix rechargée");
@@ -1898,11 +1592,7 @@ mod tests {
         r.set_config_path(Some(path.clone()));
         let applied = r
             .update_settings(
-                &SettingsPatch {
-                    reading_font: Some("openDyslexic".into()),
-                    reading_size: Some(18.0),
-                    ..Default::default()
-                },
+                &SettingsPatch { reading_font: Some("openDyslexic".into()), reading_size: Some(18.0), ..Default::default() },
                 Instant::now(),
             )
             .unwrap();
@@ -1928,13 +1618,7 @@ mod tests {
         assert_eq!(applied.theme, Theme::Dark);
         assert_eq!(applied.ui_language, "en");
         assert_eq!(r.settings(), applied);
-        let unknown = r.apply_patch(
-            &SettingsPatch {
-                ui_language: Some("de".into()),
-                ..Default::default()
-            },
-            Instant::now(),
-        );
+        let unknown = r.apply_patch(&SettingsPatch { ui_language: Some("de".into()), ..Default::default() }, Instant::now());
         assert_eq!(unknown.ui_language, "");
     }
 }
