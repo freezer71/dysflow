@@ -5,6 +5,8 @@ use crate::app::App;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     TogglePlay,
+    /// Lance la voix si elle est arrêtée ; sans effet si elle lit déjà.
+    Play,
     Pause,
     Words(isize),
     Sentences(isize),
@@ -29,6 +31,11 @@ impl Command {
     pub fn apply(self, app: &mut App) {
         match self {
             Command::TogglePlay => app.toggle_play(),
+            Command::Play => {
+                if !app.player.is_playing() {
+                    app.toggle_play();
+                }
+            }
             Command::Pause => {
                 if app.player.is_playing() {
                     app.toggle_play();

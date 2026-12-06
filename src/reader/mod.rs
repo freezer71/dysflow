@@ -811,6 +811,17 @@ mod tests {
     }
 
     #[test]
+    fn play_starts_a_stopped_voice_and_leaves_a_playing_one() {
+        let (mut r, _, t0) = reader(10);
+        r.open_text("Un. Deux.", "a", t0);
+        assert!(!r.session().unwrap().player.is_playing(), "ouvrir ne lance pas la voix");
+        r.apply(command::Command::Play, t0);
+        assert!(r.session().unwrap().player.is_playing());
+        r.apply(command::Command::Play, t0);
+        assert!(r.session().unwrap().player.is_playing(), "un second Play ne bascule pas");
+    }
+
+    #[test]
     fn pausing_without_a_text_does_nothing() {
         let (mut r, loads, t0) = reader(10);
         r.apply(command::Command::Pause, t0);

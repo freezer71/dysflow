@@ -8,12 +8,15 @@ use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dysflow::reader::command::Command;
+use dysflow::reader::handle::Request;
 use gpui::{
     AnyWindowHandle, App, AppContext, ClipboardItem, Context, Entity, Global, QuitMode, Styled,
-    Subscription, Task,
+    Subscription, Task, Window,
 };
 
 use crate::autostart::{self, LoginItem};
+use crate::capture::{read_step, CaptureChain, CaptureOutcome, ReadStep};
 use crate::dictation::controller::{DictationController, PillPlatform};
 use crate::dictation::engine::DictationEngine;
 use crate::dictation::mic::Microphone;
@@ -99,6 +102,7 @@ pub fn relay(order: Order, inputs: &async_channel::Sender<ShellInput>, wait: Dur
 }
 
 type ReaderHook = Box<dyn Fn(&Entity<MainWindow>, &mut App)>;
+type Minimize = Box<dyn Fn(&mut Window)>;
 
 /// L'`AppShell` de l'app, gardé pour toute sa vie : GPUI détruit une entité
 /// dès que sa dernière référence forte part, et la tâche qui vide le canal
@@ -153,6 +157,14 @@ pub struct AppShell {
     /// le Mac.
     shortcut: Option<Entity<ShortcutService>>,
     on_reader_opened: Option<ReaderHook>,
+    /// Les sources de « Lire la sélection » (`set_capture`) ; `None` : le
+    /// presse-papiers seul.
+    capture: Option<Arc<CaptureChain>>,
+    /// Une capture court : un second appui est ignoré.
+    capturing: bool,
+    /// Réduit la fenêtre du lecteur (`toggle_reader`) ; les essais la
+    /// remplacent, la plateforme de test de GPUI ne sachant pas réduire.
+    minimize: Minimize,
     /// Le dernier menu envoyé à l'icône.
     menu: Option<Vec<TrayItem>>,
     quit_requested: bool,
@@ -212,6 +224,9 @@ impl AppShell {
             controller: None,
             shortcut: None,
             on_reader_opened: None,
+            capture: None,
+            capturing: false,
+            minimize: Box::new(|window| window.minimize_window()),
             menu: None,
             quit_requested: false,
             login,
@@ -266,6 +281,97 @@ impl AppShell {
     /// Appelé à chaque ouverture du lecteur (pas à son simple retour devant).
     pub fn set_on_reader_opened(&mut self, hook: impl Fn(&Entity<MainWindow>, &mut App) + 'static) {
         self.on_reader_opened = Some(Box::new(hook));
+    }
+
+    /// Les sources de « Lire la sélection » de ce système (`run`), ou leurs
+    /// doublures.
+    pub fn set_capture(&mut self, chain: Arc<CaptureChain>) {
+        self.capture = Some(chain);
+    }
+
+    /// Remplace la réduction de la fenêtre du lecteur (les essais).
+    pub fn set_minimize(&mut self, minimize: impl Fn(&mut Window) + 'static) {
+        self.minimize = Box::new(minimize);
+    }
+
+    /// Une capture de la sélection est en cours.
+    pub fn capture_busy(&self) -> bool {
+        self.capturing
+    }
+
+    /// « Lire la sélection » : la chaîne de capture tourne sur l'exécuteur
+    /// d'arrière-plan (elle bloque), puis le lecteur s'ouvre sur le texte,
+    /// sur le presse-papiers, ou dit pourquoi rien n'est lu. Un appui
+    /// pendant une capture est ignoré.
+    pub fn read_selection(&mut self, cx: &mut Context<Self>) -> Answer {
+        if self.capturing {
+            return Answer::Ok;
+        }
+        self.capturing = true;
+        let chain = self.capture.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    match chain {
+                        Some(chain) => chain.capture(),
+                        None => CaptureOutcome::Unsupported,
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.capturing = false;
+                this.captured(read_step(outcome), cx);
+            });
+        })
+        .detach();
+        Answer::Ok
+    }
+
+    fn captured(&mut self, step: ReadStep, cx: &mut Context<Self>) {
+        match step {
+            ReadStep::Open(text) => {
+                self.session.send(Request::OpenText {
+                    markdown: text,
+                    source: "selection".into(),
+                });
+                self.session.send(Request::Command(Command::Play));
+                // Personne à qui répondre : l'erreur ne peut que se perdre.
+                let _ = self.show_reader(None, cx);
+            }
+            ReadStep::Clipboard => {
+                if let Ok(main) = self.show_reader(None, cx) {
+                    main.update(cx, |m, cx| m.read_clipboard_then(cx));
+                }
+            }
+            ReadStep::Say(message) => {
+                if let Ok(main) = self.show_reader(None, cx) {
+                    main.update(cx, |m, cx| m.say(message, cx));
+                }
+            }
+        }
+        self.evaluate(cx);
+    }
+
+    /// « Afficher ou masquer le lecteur » : devant, il se met en pause et se
+    /// réduit ; sinon il revient (ou s'ouvre).
+    pub fn toggle_reader(&mut self, cx: &mut Context<Self>) -> Answer {
+        let active = self.reader.as_ref().is_some_and(|(handle, _)| {
+            handle
+                .update(cx, |_, window, _| window.is_window_active())
+                .unwrap_or(false)
+        });
+        if !active {
+            let answer = answer_of(self.show_reader(None, cx));
+            self.evaluate(cx);
+            return answer;
+        }
+        self.session.send(Request::Command(Command::Pause));
+        if let Some((handle, _)) = &self.reader {
+            let minimize = &self.minimize;
+            let _ = handle.update(cx, |_, window, _| minimize(window));
+        }
+        Answer::Ok
     }
 
     pub fn input(&mut self, input: ShellInput, cx: &mut Context<Self>) {

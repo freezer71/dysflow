@@ -40,6 +40,7 @@ use gpui::{
 use gpui_component::Sizable;
 use gpui_kit_assets::IconName;
 
+use crate::capture::nothing_text;
 use crate::contents::{ContentsEvent, ContentsPanel};
 use crate::editor::{ask_draft, play_if_paused, EditorEvent, Outcome, TextEditor};
 use crate::frame::{self, BOTTOM_PAD, HEADER_TOP, PANEL_PAD, PANEL_RADIUS, STACK_GAP};
@@ -615,6 +616,17 @@ impl MainWindow {
 
     /// Lit le presse-papiers et l'ouvre, sur l'exécuteur d'arrière-plan.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
+        self.paste_then(false, cx);
+    }
+
+    /// « Lire la sélection » sans sélection : le presse-papiers s'ouvre et
+    /// se lit aussitôt (`Command::Play`). Vide, le lecteur dit quoi faire
+    /// (`nothing_text`) au lieu de « Le presse-papiers est vide ».
+    pub fn read_clipboard_then(&mut self, cx: &mut Context<Self>) {
+        self.paste_then(true, cx);
+    }
+
+    fn paste_then(&mut self, play: bool, cx: &mut Context<Self>) {
         self.apply_editing(cx);
         let session = Arc::clone(&self.session);
         let read = Arc::clone(&self.clipboard);
@@ -622,11 +634,29 @@ impl MainWindow {
             Some(dysflow::tr!("Reading the clipboard…", "Lecture du presse-papiers…").to_string());
         cx.notify();
         self._opening = cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, empty) = cx
                 .background_executor()
-                .spawn(async move { paste_with(&session, || read()) })
+                .spawn(async move {
+                    let mut empty = false;
+                    let result = paste_with(&session, || {
+                        let text = read();
+                        empty = matches!(&text, Ok(t) if t.trim().is_empty());
+                        text
+                    });
+                    if play && result.is_ok() {
+                        session.send(Request::Command(Command::Play));
+                    }
+                    (result, empty)
+                })
                 .await;
-            let _ = this.update(cx, |this, cx| this.opened(result, cx));
+            let _ = this.update(cx, |this, cx| {
+                if play && empty {
+                    this.opened(Ok(()), cx);
+                    this.say(nothing_text(), cx);
+                } else {
+                    this.opened(result, cx);
+                }
+            });
         });
     }
 
@@ -649,7 +679,8 @@ impl MainWindow {
         .detach();
     }
 
-    fn say(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+    /// Un message passager dans les lignes d'état (`MESSAGE`).
+    pub fn say(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.message = Some(message.into());
         cx.notify();
         self._message = cx.spawn(async move |this, cx| {
