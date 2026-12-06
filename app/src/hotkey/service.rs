@@ -4,7 +4,8 @@
 //! action (`Action`), et émet l'action à chaque appui ; la dictée bascule
 //! aussi d'elle-même. Échap n'est pris que pendant une dictée, puis rendu
 //! aux autres apps. Le réglage (`set_combo`, `suspend`, `resume`, `choose`)
-//! passe par lui. Le portail ne porte encore que la dictée.
+//! passe par lui. Le portail porte les trois raccourcis dans une seule
+//! session.
 //!
 //! Rien ici ne bloque l'interface : les réglages se lisent, les prises se
 //! font et les écritures s'attendent sur l'exécuteur d'arrière-plan
@@ -20,7 +21,7 @@ use gpui::{
 };
 
 use super::hyprland::{hyprland_line, HyprSyntax};
-use super::portal::{PortalCommand, PortalEvent, ShortcutPortal};
+use super::portal::{PortalCommand, PortalEvent, Preferred, ShortcutPortal, Triggers};
 use super::{taken_text, Action, Grab, GrabError, Grabber, Hotkey};
 use crate::dictation::{DictationRequest, DictationRequests};
 use crate::session::Session;
@@ -175,11 +176,14 @@ pub struct ShortcutService {
     slots: [Slot; 3],
     /// Le bureau est Hyprland : la syntaxe de sa config (`portal.hyprland`).
     hyprland: Option<HyprSyntax>,
-    /// La fenêtre du portail a déjà été proposée une fois (la première
-    /// proposition, jamais refaite d'elle-même).
+    /// La fenêtre du portail a déjà été proposée une fois pour les
+    /// raccourcis de la session (la première proposition, jamais refaite
+    /// d'elle-même) : `dictation_shortcut_offered`, gardé tel quel d'une
+    /// version qui ne portait que la dictée.
     offered: bool,
-    /// Le portail a déjà accepté le raccourci une fois : chaque session le
-    /// relie sans fenêtre (`PortalCommand::Rebind`).
+    /// Le portail a déjà accepté au moins un raccourci de la session : chaque
+    /// session relie les trois sans fenêtre de Dysflow
+    /// (`PortalCommand::Rebind`) ; `dictation_shortcut_bound`.
     bound: bool,
     /// L'enregistreur est ouvert : les prises sont lâchées.
     suspended: bool,
@@ -290,11 +294,11 @@ impl ShortcutService {
         let syntax = self.hyprland?;
         let slot = self.slot(action);
         matches!(slot.state, ShortcutState::Portal { .. })
-            .then(|| hyprland_line(&slot.combo, syntax == HyprSyntax::Lua))
+            .then(|| hyprland_line(action, &slot.combo, syntax == HyprSyntax::Lua))
     }
 
     /// Le bouton de la ligne, avec le portail : la fenêtre du bureau, une à
-    /// la fois.
+    /// la fois, pour les trois raccourcis de la session.
     pub fn choose(&mut self, _cx: &mut Context<Self>) {
         if matches!(self.state(Action::Dictate), ShortcutState::Portal { .. }) {
             self.send_choose();
@@ -322,16 +326,17 @@ impl ShortcutService {
     }
 
     /// Un appui de la prise directe : Échap annule la dictée ; une
-    /// combinaison tenue émet son action.
+    /// combinaison tenue émet l'action de la ligne qui la tient (une config
+    /// écrite à la main peut la donner à deux lignes).
     fn pressed(&mut self, combo: Hotkey, cx: &mut Context<Self>) {
         if combo == Hotkey::escape() {
             self.request(DictationRequest::Cancel, cx);
             return;
         }
-        if let Some(action) = Action::ALL
-            .into_iter()
-            .find(|&a| self.slot(a).combo == combo)
-        {
+        if let Some(action) = Action::ALL.into_iter().find(|&a| {
+            let slot = self.slot(a);
+            slot.combo == combo && slot.held.is_some()
+        }) {
             self.activated(action, cx);
         }
     }
@@ -374,10 +379,7 @@ impl ShortcutService {
         match means {
             Means::Grab => self.schedule(Op::Take, cx),
             Means::Portal => {
-                // Le portail ne porte encore que la dictée : les deux autres
-                // gardent leur commande.
-                self.set_states(ShortcutState::Command);
-                self.slot_mut(Action::Dictate).state = ShortcutState::Portal { trigger: None };
+                self.set_states(ShortcutState::Portal { trigger: None });
                 self.start_portal(cx);
             }
             Means::Command => self.set_states(ShortcutState::Command),
@@ -412,14 +414,18 @@ impl ShortcutService {
 
     fn portal_event(&mut self, event: PortalEvent, cx: &mut Context<Self>) {
         match event {
-            PortalEvent::Ready { trigger } => {
-                if trigger.is_some() || self.bound {
+            PortalEvent::Ready { triggers } => {
+                if any_bound(&triggers) || self.bound {
                     // Déjà accepté une fois (listé par le bureau, ou dit
                     // par la config quand le bureau ne liste que la
-                    // session) : relié sans fenêtre, sinon KDE ≥ 6.7.4 le
-                    // garde inactif dans cette session.
+                    // session) : les trois reliés sans fenêtre de Dysflow,
+                    // sinon KDE ≥ 6.7.4 les garde inactifs dans cette
+                    // session. Un raccourci que le bureau ne connaît pas
+                    // encore (« lire » et « lecteur » après une version qui
+                    // ne portait que la dictée) peut y ouvrir la sienne :
+                    // c'est le bureau qui l'exige.
                     self.send(PortalCommand::Rebind {
-                        preferred: self.slot(Action::Dictate).combo,
+                        preferred: self.preferred(),
                     });
                 } else if !self.offered {
                     // Rien de lié, et jamais proposé : la fenêtre du
@@ -434,26 +440,26 @@ impl ShortcutService {
                         cx,
                     );
                 }
-                self.note_bound(&trigger, cx);
-                self.slot_mut(Action::Dictate).state = ShortcutState::Portal { trigger };
+                self.note_bound(&triggers, cx);
+                self.set_triggers(triggers);
             }
-            PortalEvent::Bound { trigger } => {
+            PortalEvent::Bound { triggers } => {
                 let answered = self.pending.take();
-                if answered == Some(Pending::Rebind) && trigger.is_none() {
-                    // Le bureau avait oublié le raccourci, et sa fenêtre
+                if answered == Some(Pending::Rebind) && !any_bound(&triggers) {
+                    // Le bureau avait oublié les raccourcis, et sa fenêtre
                     // est refusée : plus de lien à chaque lancement, sinon
                     // elle reviendrait toujours. `offered` reste : rien ne
                     // se rouvre de soi-même, le bouton de la ligne reste.
                     self.forget_bound(cx);
                 } else {
-                    self.note_bound(&trigger, cx);
+                    self.note_bound(&triggers, cx);
                 }
-                self.slot_mut(Action::Dictate).state = ShortcutState::Portal { trigger };
+                self.set_triggers(triggers);
                 if std::mem::take(&mut self.choose_next) {
                     self.send_choose();
                 }
             }
-            PortalEvent::Pressed => self.activated(Action::Dictate, cx),
+            PortalEvent::Activated(action) => self.activated(action, cx),
             PortalEvent::Failed(reason) => {
                 eprintln!(
                     "{}",
@@ -485,8 +491,23 @@ impl ShortcutService {
 
     fn send_choose(&mut self) {
         self.send(PortalCommand::Choose {
-            preferred: self.slot(Action::Dictate).combo,
+            preferred: self.preferred(),
         });
+    }
+
+    /// Les combinaisons des réglages, proposées au bureau.
+    fn preferred(&self) -> Preferred {
+        Action::ALL
+            .into_iter()
+            .map(|action| (action, self.slot(action).combo))
+            .collect()
+    }
+
+    /// Ce que le bureau dit de chaque raccourci, sur sa ligne.
+    fn set_triggers(&mut self, triggers: Triggers) {
+        for (action, trigger) in triggers {
+            self.slot_mut(action).state = ShortcutState::Portal { trigger };
+        }
     }
 
     /// Une demande au portail, une à la fois (Ruling 9) : un lien
@@ -511,8 +532,8 @@ impl ShortcutService {
         }
     }
 
-    /// Le raccourci n'est plus accepté : `dictation_shortcut_bound` repasse
-    /// à faux.
+    /// Plus aucun raccourci n'est accepté : `dictation_shortcut_bound`
+    /// repasse à faux.
     fn forget_bound(&mut self, cx: &mut Context<Self>) {
         if !self.bound {
             return;
@@ -528,10 +549,10 @@ impl ShortcutService {
     }
 
     /// Un raccourci lié par le bureau, vu pour la première fois :
-    /// `dictation_shortcut_bound` enregistré, pour le relier à chaque
-    /// lancement.
-    fn note_bound(&mut self, trigger: &Option<String>, cx: &mut Context<Self>) {
-        if trigger.is_none() || self.bound {
+    /// `dictation_shortcut_bound` enregistré, pour relier les trois à
+    /// chaque lancement.
+    fn note_bound(&mut self, triggers: &Triggers, cx: &mut Context<Self>) {
+        if !any_bound(triggers) || self.bound {
             return;
         }
         self.bound = true;
@@ -608,6 +629,11 @@ impl ShortcutService {
             perform(this, op, cx).await;
         }));
     }
+}
+
+/// Le bureau a-t-il lié au moins un des raccourcis ?
+fn any_bound(triggers: &Triggers) -> bool {
+    triggers.iter().any(|(_, trigger)| trigger.is_some())
 }
 
 /// Le genre d'une prise refusée, pour la ligne. Le détail d'une panne va

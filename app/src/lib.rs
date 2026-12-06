@@ -447,12 +447,14 @@ pub fn run(launch: Launch) {
                         cx,
                     );
                 }
-                // Le raccourci global (le portail du bureau, la prise
-                // directe de Windows et de X11) : ici seulement, les essais
-                // passent des doublures ; le Mac ne change pas. Sans la
-                // feature `dictation` (un build sans moteur), rien n'est
-                // pris ni écrit dans la config : pas de Ctrl+Alt+D volé,
-                // pas de fenêtre du bureau consommée pour rien.
+                // Les trois raccourcis globaux (dicter, lire la sélection,
+                // afficher ou masquer le lecteur), par le portail du bureau
+                // ou la prise directe de Windows et de X11 : ici seulement,
+                // les essais passent des doublures ; le Mac ne change pas.
+                // Sans la feature `dictation` (un build sans moteur), rien
+                // n'est pris ni écrit dans la config : aucune des trois
+                // combinaisons volée, pas de fenêtre du bureau consommée
+                // pour rien.
                 #[cfg(any(target_os = "linux", windows))]
                 if cfg!(feature = "dictation") {
                     shell.start_shortcut(

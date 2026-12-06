@@ -1092,3 +1092,173 @@ fn rig_absent_hyprland(cx: &mut TestAppContext) -> Rig {
     let portal = FakePortal::absent().on_hyprland(HyprSyntax::Classic);
     rig(cx, silent_session(), None, &portal)
 }
+
+/// Le service sur un lecteur muet dont les réglages ont reçu `patch` (une
+/// config écrite à la main, ou celle d'une version précédente).
+fn session_with(patch: SettingsPatch) -> Arc<Session> {
+    let session = silent_session();
+    session
+        .post(move |r| r.update_settings(&patch, Instant::now()).is_ok())
+        .wait();
+    session
+}
+
+/// Le portail porte les trois raccourcis dans une seule session : un seul
+/// `BindShortcuts`, une seule fenêtre, et chaque ligne dit son déclencheur.
+#[cfg(not(windows))]
+#[gpui::test]
+fn the_three_shortcuts_go_through_the_portal(cx: &mut TestAppContext) {
+    let portal = FakePortal::with_trigger(None);
+    let rig = rig(cx, silent_session(), None, &portal);
+    assert_eq!(portal.chosen(), 1);
+    assert_eq!(portal.bound_ids(), vec![vec!["dicter", "lire", "lecteur"]]);
+    for action in Action::ALL {
+        assert_eq!(
+            rig.state_of(action, cx),
+            ShortcutState::Portal {
+                trigger: Some(action.default_combo().to_string())
+            }
+        );
+    }
+    assert!(rig.settings().dictation_shortcut_bound);
+    // Un appui sur « lire » émet sa seule action ; la dictée ne bouge pas.
+    portal.activate(Action::ReadSelection);
+    cx.run_until_parked();
+    assert_eq!(rig.actions(), vec![Action::ReadSelection]);
+    assert!(rig.got().is_empty());
+    portal.activate(Action::ToggleReader);
+    portal.press();
+    cx.run_until_parked();
+    assert_eq!(
+        rig.actions(),
+        vec![Action::ReadSelection, Action::ToggleReader, Action::Dictate]
+    );
+    assert_eq!(rig.got(), vec![DictationRequest::Toggle]);
+}
+
+/// Une config d'une version précédente : « dicter » déjà proposé et
+/// accepté. Au lancement, aucune fenêtre de Dysflow : le lien silencieux
+/// porte les trois identifiants (le bureau décide seul s'il lui faut une
+/// fenêtre pour les deux nouveaux), et « dicter » garde son déclencheur.
+#[cfg(not(windows))]
+#[gpui::test]
+fn an_earlier_bound_dictation_is_bound_again_with_the_two_new_ones(cx: &mut TestAppContext) {
+    let session = session_with(SettingsPatch {
+        dictation_shortcut_offered: Some(true),
+        dictation_shortcut_bound: Some(true),
+        ..Default::default()
+    });
+    let portal = FakePortal::with_trigger(Some("Ctrl+Alt+K"));
+    let rig = rig(cx, session, None, &portal);
+    assert_eq!(portal.chosen(), 0, "aucune fenêtre demandée");
+    assert_eq!(portal.bound_ids(), vec![vec!["dicter", "lire", "lecteur"]]);
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Portal {
+            trigger: Some("Ctrl+Alt+K".into())
+        }
+    );
+    assert_eq!(
+        rig.state_of(Action::ReadSelection, cx),
+        ShortcutState::Portal {
+            trigger: Some("Ctrl+Alt+Space".into())
+        }
+    );
+    portal.activate(Action::ReadSelection);
+    cx.run_until_parked();
+    assert_eq!(rig.actions(), vec![Action::ReadSelection]);
+}
+
+/// Sous Hyprland : une ligne par action, la même forme, l'identifiant de
+/// l'action.
+#[cfg(not(windows))]
+#[gpui::test]
+fn under_hyprland_each_action_gets_its_line(cx: &mut TestAppContext) {
+    let portal = FakePortal::with_trigger(None)
+        .lists_session_only()
+        .on_hyprland(HyprSyntax::Classic);
+    let rig = rig(cx, silent_session(), None, &portal);
+    let line = |action| rig.service.read_with(cx, |s, _| s.hyprland_line(action));
+    assert_eq!(
+        line(Action::ReadSelection),
+        Some("bind = CTRL ALT, SPACE, global, org.koumalabs.Dysflow:lire".into())
+    );
+    assert_eq!(
+        line(Action::ToggleReader),
+        Some("bind = CTRL ALT, S, global, org.koumalabs.Dysflow:lecteur".into())
+    );
+    assert_eq!(
+        line(Action::Dictate),
+        Some("bind = CTRL ALT, D, global, org.koumalabs.Dysflow:dicter".into())
+    );
+}
+
+/// Une config écrite à la main : « lire » sur la combinaison de la dictée.
+/// La dictée la tient, « lire » dit le doublon ; la combinaison n'est tenue
+/// qu'une fois.
+#[gpui::test]
+fn a_duplicate_written_by_hand_is_refused_at_launch(cx: &mut TestAppContext) {
+    let session = session_with(SettingsPatch {
+        read_shortcut: Some("Ctrl+Alt+D".into()),
+        ..Default::default()
+    });
+    let grabber = FakeGrabber::new();
+    let rig = rig(cx, session, Some(&grabber), &FakePortal::absent());
+    assert_eq!(
+        rig.state_of(Action::ReadSelection, cx),
+        ShortcutState::Grab {
+            combo: ctrl_alt_d(),
+            error: Some(ShortcutError::Duplicate(Action::Dictate))
+        }
+    );
+    assert_eq!(grabber.active(), vec![ctrl_alt_d(), combo("Ctrl+Alt+S")]);
+    grabber.press(ctrl_alt_d());
+    cx.run_until_parked();
+    assert_eq!(rig.actions(), vec![Action::Dictate]);
+}
+
+/// La même combinaison écrite à la main pour la dictée et « lire » ; la
+/// dictée refusée (une autre app la tenait), « lire » la reprend ensuite :
+/// un appui va à la ligne qui tient la prise, pas à la dictée.
+#[gpui::test]
+fn a_press_goes_to_the_line_that_holds_the_grab(cx: &mut TestAppContext) {
+    let x = combo("Ctrl+Alt+J");
+    let session = session_with(SettingsPatch {
+        dictation_shortcut: Some(x.to_string()),
+        read_shortcut: Some(x.to_string()),
+        ..Default::default()
+    });
+    let grabber = FakeGrabber::new();
+    grabber.take(x);
+    let rig = rig(cx, session, Some(&grabber), &FakePortal::absent());
+    // La reprise : la dictée épuise ses essais (Ruling 6), puis l'autre app
+    // rend la combinaison pendant ceux de « lire ».
+    rig.service.update(cx, |s, cx| s.resume(cx));
+    cx.run_until_parked();
+    for _ in 0..3 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    grabber.give_back(x);
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Grab {
+            combo: x,
+            error: Some(ShortcutError::Taken)
+        }
+    );
+    assert_eq!(
+        rig.state_of(Action::ReadSelection, cx),
+        ShortcutState::Grab {
+            combo: x,
+            error: None
+        }
+    );
+    assert_eq!(grabber.active(), vec![combo("Ctrl+Alt+S"), x]);
+    grabber.press(x);
+    cx.run_until_parked();
+    assert_eq!(rig.actions(), vec![Action::ReadSelection]);
+    assert!(rig.got().is_empty(), "aucune bascule de la dictée");
+}

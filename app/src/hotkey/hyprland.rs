@@ -1,15 +1,15 @@
 //! Hyprland : son portail (xdg-desktop-portal-hyprland) n'ouvre aucune
 //! fenêtre et ignore le déclencheur proposé ; une touche ne déclenche le
 //! raccourci de l'app que par une liaison `global` dans la config de
-//! Hyprland, de nom `<app id>:<id du raccourci>`. L'app ne l'écrit jamais :
-//! la ligne « Dicter » des réglages la montre, à copier. Du code pur, sans
-//! `cfg` : essayé sur tous les systèmes.
+//! Hyprland, de nom `<app id>:<id du raccourci>`, une par action. L'app ne
+//! l'écrit jamais : la ligne de chaque action des réglages la montre, à
+//! copier. Du code pur, sans `cfg` : essayé sur tous les systèmes.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::portal::{APP_ID, SHORTCUT_ID};
-use super::{Hotkey, Key};
+use super::portal::APP_ID;
+use super::{Action, Hotkey, Key};
 
 /// La syntaxe de la config de Hyprland présente.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,9 +70,9 @@ pub fn system_syntax() -> Option<HyprSyntax> {
     detect(|k| std::env::var_os(k), std::env::home_dir(), Path::exists)
 }
 
-/// La ligne à ajouter à la config pour `combo`, dans la syntaxe Lua ou
-/// classique.
-pub fn hyprland_line(combo: &Hotkey, lua: bool) -> String {
+/// La ligne à ajouter à la config pour que `combo` déclenche `action`, dans
+/// la syntaxe Lua ou classique.
+pub fn hyprland_line(action: Action, combo: &Hotkey, lua: bool) -> String {
     let mut parts: Vec<String> = [
         (combo.ctrl, "CTRL"),
         (combo.alt, "ALT"),
@@ -90,7 +90,7 @@ pub fn hyprland_line(combo: &Hotkey, lua: bool) -> String {
         Key::Space => "SPACE".to_string(),
         Key::Escape => "ESCAPE".to_string(),
     };
-    let name = format!("{APP_ID}:{SHORTCUT_ID}");
+    let name = format!("{APP_ID}:{}", action.portal_id());
     if lua {
         parts.push(key);
         format!(
@@ -121,7 +121,7 @@ mod tests {
 
     #[test]
     fn the_classic_line_uses_hyprland_key_names() {
-        let line = |text: &str| hyprland_line(&combo(text), false);
+        let line = |text: &str| hyprland_line(Action::Dictate, &combo(text), false);
         assert_eq!(
             line("Ctrl+Alt+D"),
             "bind = CTRL ALT, D, global, org.koumalabs.Dysflow:dicter"
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn the_lua_line_joins_with_plus() {
-        let line = |text: &str| hyprland_line(&combo(text), true);
+        let line = |text: &str| hyprland_line(Action::Dictate, &combo(text), true);
         assert_eq!(
             line("Ctrl+Alt+D"),
             r#"hl.bind("CTRL + ALT + D", hl.dsp.global("org.koumalabs.Dysflow:dicter"))"#
@@ -166,6 +166,25 @@ mod tests {
         assert_eq!(
             line("Ctrl+Space"),
             r#"hl.bind("CTRL + SPACE", hl.dsp.global("org.koumalabs.Dysflow:dicter"))"#
+        );
+    }
+
+    /// La même forme que la ligne de la dictée, l'identifiant de l'action
+    /// changé.
+    #[test]
+    fn hyprland_gets_one_line_per_action() {
+        let space = combo("Ctrl+Alt+Space");
+        assert_eq!(
+            hyprland_line(Action::ReadSelection, &space, false),
+            "bind = CTRL ALT, SPACE, global, org.koumalabs.Dysflow:lire"
+        );
+        assert_eq!(
+            hyprland_line(Action::ToggleReader, &combo("Ctrl+Alt+S"), false),
+            "bind = CTRL ALT, S, global, org.koumalabs.Dysflow:lecteur"
+        );
+        assert_eq!(
+            hyprland_line(Action::ReadSelection, &space, true),
+            r#"hl.bind("CTRL + ALT + SPACE", hl.dsp.global("org.koumalabs.Dysflow:lire"))"#
         );
     }
 
