@@ -302,13 +302,14 @@ pub struct SettingsPage {
     dictation_engine: Option<Arc<dyn crate::dictation::engine::DictationEngine>>,
     /// L'autorisation du micro que Windows donne à l'app.
     consent: Consent,
-    /// Le raccourci de la dictée (`None` : jamais donné ; `run` donne le
-    /// vrai, les essais une doublure). La ligne « Dicter » le suit.
+    /// Les trois raccourcis (`None` : jamais donné ; `run` donne le vrai,
+    /// les essais une doublure). Les lignes des raccourcis le suivent.
     shortcut: Option<Entity<ShortcutService>>,
-    /// Le champ enregistreur de la ligne « Dicter ».
-    shortcut_focus: FocusHandle,
-    /// L'enregistreur est ouvert : la frappe suivante est la combinaison.
-    recording: bool,
+    /// Le champ enregistreur de chaque ligne, dans l'ordre d'`Action::ALL`.
+    shortcut_focus: [FocusHandle; 3],
+    /// L'enregistreur ouvert, celui d'une seule ligne : la frappe suivante
+    /// est la combinaison de son action.
+    recording: Option<Action>,
     /// La dernière frappe refusée par l'enregistreur.
     combo_error: Option<ComboError>,
     /// Le banc de captures montre la dictée active sans le moteur.
@@ -409,8 +410,12 @@ impl SettingsPage {
             dictation_engine: None,
             consent: Consent::Unknown,
             shortcut: None,
-            shortcut_focus: cx.focus_handle().tab_stop(true),
-            recording: false,
+            shortcut_focus: [
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+            ],
+            recording: None,
             combo_error: None,
             dictation_live_fixture: false,
             _shortcut: None,
@@ -534,8 +539,8 @@ impl SettingsPage {
         self.dictation_live_fixture = on;
     }
 
-    /// La ligne « Dicter » suit `service` : ici seulement (`run`, par
-    /// l'`AppShell`), les essais donnent une doublure.
+    /// Les lignes des raccourcis suivent `service` : ici seulement (`run`,
+    /// par l'`AppShell`), les essais donnent une doublure.
     pub fn set_shortcut_service(
         &mut self,
         service: Entity<ShortcutService>,
@@ -547,91 +552,114 @@ impl SettingsPage {
         cx.notify();
     }
 
-    /// Ce que la ligne « Dicter » montre : `None`, la ligne d'aujourd'hui
-    /// (sans le moteur, sans service, ou avec la commande).
-    pub(crate) fn shortcut_state(&self, cx: &App) -> Option<ShortcutState> {
-        if !self.dictation_live() {
+    /// La ligne de `action` est active : celle de la dictée avec son moteur
+    /// (`dictation_live`), celles du lecteur hors du Mac, sans lui. Sinon
+    /// la ligne reste grisée.
+    pub(crate) fn shortcut_live(&self, action: Action) -> bool {
+        match action {
+            Action::Dictate => self.dictation_live(),
+            Action::ReadSelection | Action::ToggleReader => self.system == System::Other,
+        }
+    }
+
+    /// Ce que la ligne de `action` montre : `None`, la commande (ligne
+    /// active sans service, ou avec la commande), ou la ligne grisée.
+    pub(crate) fn shortcut_state(&self, action: Action, cx: &App) -> Option<ShortcutState> {
+        if !self.shortcut_live(action) {
             return None;
         }
-        match self.shortcut.as_ref()?.read(cx).state(Action::Dictate) {
+        match self.shortcut.as_ref()?.read(cx).state(action) {
             ShortcutState::Starting | ShortcutState::Command => None,
             state => Some(state.clone()),
         }
     }
 
-    /// Sous Hyprland, avec le portail : la liaison que la ligne « Dicter »
+    /// Sous Hyprland, avec le portail : la liaison que la ligne de `action`
     /// montre, à ajouter à la config de Hyprland.
-    pub(crate) fn shortcut_hyprland_line(&self, cx: &App) -> Option<String> {
-        if !matches!(self.shortcut_state(cx), Some(ShortcutState::Portal { .. })) {
+    pub(crate) fn shortcut_hyprland_line(&self, action: Action, cx: &App) -> Option<String> {
+        if !matches!(
+            self.shortcut_state(action, cx),
+            Some(ShortcutState::Portal { .. })
+        ) {
             return None;
         }
-        self.shortcut
-            .as_ref()?
-            .read(cx)
-            .hyprland_line(Action::Dictate)
+        self.shortcut.as_ref()?.read(cx).hyprland_line(action)
     }
 
-    /// Le texte du champ de la ligne « Dicter ».
-    pub fn shortcut_field_text(&self, cx: &App) -> String {
-        if let Some(line) = self.shortcut_hyprland_line(cx) {
+    /// Le texte du champ de la ligne de `action`.
+    pub fn shortcut_field_text(&self, action: Action, cx: &App) -> String {
+        if let Some(line) = self.shortcut_hyprland_line(action, cx) {
             return line;
         }
-        match self.shortcut_state(cx) {
-            Some(ShortcutState::Grab { .. }) if self.recording => {
+        match self.shortcut_state(action, cx) {
+            Some(ShortcutState::Grab { .. }) if self.recording == Some(action) => {
                 tr!("Type the shortcut…", "Tapez le raccourci…").into()
             }
             Some(ShortcutState::Grab { combo, .. }) => combo.to_string(),
             Some(ShortcutState::Portal { trigger }) => {
                 trigger.unwrap_or_else(|| tr!("None", "Aucun").into())
             }
-            _ if self.dictation_live() => view::texts::DICTATION_COMMAND.into(),
-            _ => view::texts::dictation_shortcut(self.system).into(),
+            _ if self.shortcut_live(action) => view::texts::command(action),
+            _ => view::texts::shortcut(action, self.system).into(),
         }
     }
 
-    /// L'erreur sous la ligne « Dicter », dans la langue du moment : la
-    /// frappe refusée pendant l'enregistreur, sinon la prise refusée.
-    pub fn shortcut_error_text(&self, cx: &App) -> Option<String> {
-        let Some(ShortcutState::Grab { error, .. }) = self.shortcut_state(cx) else {
+    /// L'erreur sous la ligne de `action`, dans la langue du moment : la
+    /// frappe refusée pendant son enregistreur, sinon la prise refusée.
+    pub fn shortcut_error_text(&self, action: Action, cx: &App) -> Option<String> {
+        let Some(ShortcutState::Grab { error, .. }) = self.shortcut_state(action, cx) else {
             return None;
         };
-        if self.recording {
+        if self.recording == Some(action) {
             return self.combo_error.as_ref().map(|e| e.message().into());
         }
         error.map(|e| e.message())
     }
 
-    /// L'enregistreur de la ligne « Dicter » est ouvert.
+    /// Un enregistreur de raccourci est ouvert.
     pub fn recording_shortcut(&self) -> bool {
-        self.recording
+        self.recording.is_some()
     }
 
-    /// Le champ enregistreur (un arrêt de Tab).
-    pub fn shortcut_focus(&self) -> &FocusHandle {
-        &self.shortcut_focus
+    /// L'enregistreur de la ligne de `action` est ouvert.
+    pub(crate) fn recording_action(&self, action: Action) -> bool {
+        self.recording == Some(action)
     }
 
-    /// Ouvre l'enregistreur : la prise est lâchée le temps de la frappe
-    /// (sinon l'appui partirait au système, pas au champ).
-    pub(crate) fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.recording || !matches!(self.shortcut_state(cx), Some(ShortcutState::Grab { .. })) {
+    /// Le champ enregistreur de la ligne de `action` (un arrêt de Tab).
+    pub fn shortcut_focus(&self, action: Action) -> &FocusHandle {
+        &self.shortcut_focus[action as usize]
+    }
+
+    /// Ouvre l'enregistreur de `action` : les prises sont lâchées le temps
+    /// de la frappe (sinon l'appui partirait au système, pas au champ).
+    pub(crate) fn start_recording(
+        &mut self,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recording.is_some()
+            || !matches!(
+                self.shortcut_state(action, cx),
+                Some(ShortcutState::Grab { .. })
+            )
+        {
             return;
         }
         let Some(service) = self.shortcut.clone() else {
             return;
         };
-        self.recording = true;
+        self.recording = Some(action);
         self.combo_error = None;
         service.update(cx, |s, cx| s.suspend(cx));
-        self.shortcut_focus.focus(window, cx);
+        let focus = self.shortcut_focus(action).clone();
+        focus.focus(window, cx);
         // La perte du focus annule. Posée à chaque ouverture, dans la
         // fenêtre du moment : la page survit à sa fenêtre des réglages, et
         // l'écoute d'une fenêtre fermée ne verrait plus rien.
-        self._shortcut_blur = Some(cx.on_focus_out(
-            &self.shortcut_focus,
-            window,
-            |page, _, _, cx| page.stop_recording(cx),
-        ));
+        self._shortcut_blur =
+            Some(cx.on_focus_out(&focus, window, |page, _, _, cx| page.stop_recording(cx)));
         // La fenêtre quittée (Alt+Tab, clic dans une autre app) annule
         // aussi, sans attendre de rendu : la perte du focus qui la suit ne
         // se dit qu'au rendu suivant, qu'une fenêtre cachée peut ne jamais
@@ -645,25 +673,25 @@ impl SettingsPage {
     }
 
     /// Une frappe pendant l'enregistreur : Échap seul annule, une touche
-    /// avec Ctrl, Alt ou Super devient le raccourci, une autre est refusée
-    /// (l'enregistreur reste ouvert).
+    /// avec Ctrl, Alt ou Super devient le raccourci de son action, une
+    /// autre est refusée (l'enregistreur reste ouvert).
     pub(crate) fn record_keystroke(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) {
-        if !self.recording {
+        let Some(action) = self.recording else {
             return;
-        }
+        };
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
             self.stop_recording(cx);
             return;
         }
         match Hotkey::from_keystroke(keystroke) {
             Ok(combo) => {
-                self.recording = false;
+                self.recording = None;
                 self.combo_error = None;
                 if let Some(service) = self.shortcut.clone() {
                     // `resume` après : la prise revient si la nouvelle n'a
                     // pas tenu (une reprise sans effet sinon).
                     service.update(cx, |s, cx| {
-                        s.set_combo(Action::Dictate, combo, cx);
+                        s.set_combo(action, combo, cx);
                         s.resume(cx);
                     });
                 }
@@ -673,12 +701,11 @@ impl SettingsPage {
         cx.notify();
     }
 
-    /// Ferme l'enregistreur sans rien enregistrer : la prise revient.
+    /// Ferme l'enregistreur sans rien enregistrer : les prises reviennent.
     pub(crate) fn stop_recording(&mut self, cx: &mut Context<Self>) {
-        if !self.recording {
+        if self.recording.take().is_none() {
             return;
         }
-        self.recording = false;
         self.combo_error = None;
         if let Some(service) = self.shortcut.clone() {
             service.update(cx, |s, cx| s.resume(cx));
@@ -686,10 +713,11 @@ impl SettingsPage {
         cx.notify();
     }
 
-    /// « Choisir le raccourci… » : la fenêtre du bureau.
-    pub(crate) fn choose_shortcut(&mut self, cx: &mut Context<Self>) {
+    /// « Choisir le raccourci… » de la ligne de `action` : la fenêtre du
+    /// bureau.
+    pub(crate) fn choose_shortcut(&mut self, action: Action, cx: &mut Context<Self>) {
         if let Some(service) = self.shortcut.clone() {
-            service.update(cx, |s, cx| s.choose(Action::Dictate, cx));
+            service.update(cx, |s, cx| s.choose(action, cx));
         }
     }
 

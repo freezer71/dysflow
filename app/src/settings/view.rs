@@ -21,6 +21,7 @@ use super::{controls, models, sheets, Section, SettingsEvent, SettingsPage, Syst
 use crate::autostart::LoginSupport;
 use crate::fonts;
 use crate::hotkey::service::ShortcutState;
+use crate::hotkey::Action;
 use crate::kit;
 use crate::theme::Palette;
 
@@ -804,46 +805,50 @@ impl SettingsPage {
         vec![card.into_any_element()]
     }
 
-    /// « Dicter » : avec le moteur, selon le service du raccourci, le champ
-    /// enregistreur (la prise directe), le bouton de la fenêtre du bureau
-    /// (le portail), sinon la commande à associer à un raccourci du bureau
-    /// et son bouton pour la copier ; sans le moteur, le champ grisé.
-    fn dictation_shortcut_row(
+    /// La ligne du raccourci de `action` (les trois ont la même) : active,
+    /// selon le service, le champ enregistreur (la prise directe), le
+    /// bouton de la fenêtre du bureau (le portail), la liaison de Hyprland,
+    /// sinon la commande à associer à un raccourci du bureau et son bouton
+    /// pour la copier ; inactive (le Mac, la dictée sans moteur), le champ
+    /// grisé.
+    fn action_shortcut_row(
         &self,
+        action: Action,
         p: &'static Palette,
         first: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let ids = ShortcutIds::of(action);
         let system = self.system();
-        if let Some(line) = self.shortcut_hyprland_line(cx) {
-            return self.hyprland_row(line, p, first, cx);
+        if let Some(line) = self.shortcut_hyprland_line(action, cx) {
+            return self.hyprland_row(action, line, p, first, cx);
         }
-        match self.shortcut_state(cx) {
-            Some(ShortcutState::Grab { .. }) => return self.recorder_row(p, first, window, cx),
-            Some(ShortcutState::Portal { .. }) => return self.portal_row(p, first, cx),
+        match self.shortcut_state(action, cx) {
+            Some(ShortcutState::Grab { .. }) => {
+                return self.recorder_row(action, p, first, window, cx)
+            }
+            Some(ShortcutState::Portal { .. }) => return self.portal_row(action, p, first, cx),
             _ => {}
         }
-        if self.dictation_live() {
+        if self.shortcut_live(action) {
             // Le champ montre la commande courte ; « Copier » donne le chemin
             // complet du binaire en cours, que le bureau trouve même hors du
             // PATH (Ruling 16, M1).
-            let command = texts::DICTATION_COMMAND;
-            let copied = dictation_command(std::env::current_exe().ok().as_deref(), cfg!(windows));
-            let copy = kit::button(
-                "settings-shortcut-dictation-copy",
-                kit::Kind::Secondary,
-                true,
-                p,
-                cx,
-            )
-            .font_weight(controls::MEDIUM)
-            .label(tr!("Copy the command", "Copier la commande"))
-            .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()))
-            });
+            let command = texts::command(action);
+            let copied = action_command(
+                action,
+                std::env::current_exe().ok().as_deref(),
+                cfg!(windows),
+            );
+            let copy = kit::button(ids.copy, kit::Kind::Secondary, true, p, cx)
+                .font_weight(controls::MEDIUM)
+                .label(tr!("Copy the command", "Copier la commande"))
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()))
+                });
             let field = div()
-                .debug_selector(|| "settings-shortcut-dictation".to_string())
+                .debug_selector(move || ids.field.to_string())
                 .flex()
                 .flex_none()
                 .items_center()
@@ -857,11 +862,11 @@ impl SettingsPage {
             return setting_row(
                 p,
                 first,
-                tr!("Dictate", "Dicter"),
+                action.title(),
                 Some(texts::dictation_command_detail()),
                 div().flex().items_center().gap(px(8.0)).child(field).child(
                     div()
-                        .debug_selector(|| "settings-shortcut-dictation-copy".to_string())
+                        .debug_selector(move || ids.copy.to_string())
                         .child(copy),
                 ),
             );
@@ -869,45 +874,48 @@ impl SettingsPage {
         setting_row(
             p,
             first,
-            tr!("Dictate", "Dicter"),
-            Some(texts::dictation_shortcut_detail(system)),
+            action.title(),
+            Some(texts::shortcut_detail(action, system)),
             controls::unavailable(
-                "settings-shortcut-dictation-why",
+                ids.why,
                 controls::shortcut_field(
-                    "settings-shortcut-dictation",
-                    texts::dictation_shortcut(system).into(),
-                    tr!("Dictation shortcut", "Raccourci de la dictée"),
+                    ids.field,
+                    texts::shortcut(action, system).into(),
+                    ids.label(),
                     super::not_yet_available().into(),
                     p,
                 ),
                 super::not_yet_available(),
-            ),
+            )
+            .debug_selector(move || ids.why.to_string()),
         )
     }
 
-    /// « Dicter » avec la prise directe : le champ enregistreur, l'erreur
-    /// dessous. Un clic, Entrée ou Espace l'ouvre ; la frappe suivante y
-    /// reste (rien ne part aux touches des réglages).
+    /// La ligne de `action` avec la prise directe : le champ enregistreur,
+    /// l'erreur dessous. Un clic, Entrée ou Espace l'ouvre ; la frappe
+    /// suivante y reste (rien ne part aux touches des réglages).
     fn recorder_row(
         &self,
+        action: Action,
         p: &'static Palette,
         first: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let recording = self.recording_shortcut();
-        let text: SharedString = self.shortcut_field_text(cx).into();
+        let ids = ShortcutIds::of(action);
+        let recording = self.recording_action(action);
+        let text: SharedString = self.shortcut_field_text(action, cx).into();
         let field = controls::shortcut_recorder(
-            "settings-shortcut-dictation",
+            ids.field,
             text,
             recording,
-            tr!("Dictation shortcut", "Raccourci de la dictée"),
-            self.shortcut_focus(),
+            ids.label(),
+            self.shortcut_focus(action),
             p,
             window,
         )
-        .on_click(cx.listener(|page, _, window, cx| page.start_recording(window, cx)))
-        .on_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
+        .on_click(cx.listener(move |page, _, window, cx| page.start_recording(action, window, cx)))
+        .on_key_down(cx.listener(move |page, event: &KeyDownEvent, window, cx| {
             let keystroke = &event.keystroke;
             if page.recording_shortcut() {
                 // Tout reste au champ, même Échap (sinon la fenêtre se
@@ -920,22 +928,22 @@ impl SettingsPage {
                 && !keystroke.modifiers.modified()
             {
                 cx.stop_propagation();
-                page.start_recording(window, cx);
+                page.start_recording(action, window, cx);
             }
         }));
         let row = setting_row(
             p,
             first,
-            tr!("Dictate", "Dicter"),
-            Some(texts::dictation_recorder_detail()),
+            action.title(),
+            Some(texts::recorder_detail(action)),
             field,
         );
         div()
             .child(row)
-            .children(self.shortcut_error_text(cx).map(|e| {
+            .children(self.shortcut_error_text(action, cx).map(|e| {
                 div()
-                    .id("settings-shortcut-dictation-error")
-                    .debug_selector(|| "settings-shortcut-dictation-error".to_string())
+                    .id(ids.error)
+                    .debug_selector(move || ids.error.to_string())
                     // Une alerte : le lecteur d'écran la dit dès qu'elle
                     // paraît, sans que le focus quitte le champ.
                     .role(Role::Alert)
@@ -949,82 +957,74 @@ impl SettingsPage {
             }))
     }
 
-    /// « Dicter » avec le portail : le raccourci que le bureau garde (ou
-    /// « Aucun »), et le bouton qui ouvre sa fenêtre.
-    fn portal_row(&self, p: &'static Palette, first: bool, cx: &mut Context<Self>) -> gpui::Div {
-        let text: SharedString = self.shortcut_field_text(cx).into();
-        let choose = kit::button(
-            "settings-shortcut-dictation-choose",
-            kit::Kind::Secondary,
-            true,
-            p,
-            cx,
-        )
-        .font_weight(controls::MEDIUM)
-        .label(tr!("Choose the shortcut…", "Choisir le raccourci…"))
-        .on_click(cx.listener(|page, _, _, cx| page.choose_shortcut(cx)));
+    /// La ligne de `action` avec le portail : le raccourci que le bureau
+    /// garde (ou « Aucun »), et le bouton qui ouvre sa fenêtre.
+    fn portal_row(
+        &self,
+        action: Action,
+        p: &'static Palette,
+        first: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let ids = ShortcutIds::of(action);
+        let text: SharedString = self.shortcut_field_text(action, cx).into();
+        let choose = kit::button(ids.choose, kit::Kind::Secondary, true, p, cx)
+            .font_weight(controls::MEDIUM)
+            .label(tr!("Choose the shortcut…", "Choisir le raccourci…"))
+            .on_click(cx.listener(move |page, _, _, cx| page.choose_shortcut(action, cx)));
         setting_row(
             p,
             first,
-            tr!("Dictate", "Dicter"),
+            action.title(),
             Some(texts::dictation_portal_detail()),
             div()
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(controls::shortcut_value(
-                    "settings-shortcut-dictation",
-                    text,
-                    tr!("Dictation shortcut", "Raccourci de la dictée"),
-                    p,
-                ))
+                .child(controls::shortcut_value(ids.field, text, ids.label(), p))
                 .child(
                     div()
-                        .debug_selector(|| "settings-shortcut-dictation-choose".to_string())
+                        .debug_selector(move || ids.choose.to_string())
                         .child(choose),
                 ),
         )
     }
 
-    /// « Dicter » sous Hyprland : son portail n'ouvre aucune fenêtre et
-    /// ignore la combinaison proposée ; la ligne montre la liaison à ajouter
-    /// à sa config, pleine largeur sous la rangée (elle ne tient pas à
-    /// droite), et le bouton qui la copie, comme la commande.
+    /// La ligne de `action` sous Hyprland : son portail n'ouvre aucune
+    /// fenêtre et ignore la combinaison proposée ; la ligne montre la
+    /// liaison à ajouter à sa config, pleine largeur sous la rangée (elle ne
+    /// tient pas à droite), et le bouton qui la copie, comme la commande.
     fn hyprland_row(
         &self,
+        action: Action,
         line: String,
         p: &'static Palette,
         first: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let ids = ShortcutIds::of(action);
         let copied = line.clone();
-        let copy = kit::button(
-            "settings-shortcut-dictation-copy",
-            kit::Kind::Secondary,
-            true,
-            p,
-            cx,
-        )
-        .font_weight(controls::MEDIUM)
-        .label(tr!("Copy the line", "Copier la ligne"))
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()))
-        });
+        let copy = kit::button(ids.copy, kit::Kind::Secondary, true, p, cx)
+            .font_weight(controls::MEDIUM)
+            .label(tr!("Copy the line", "Copier la ligne"))
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()))
+            });
         let row = setting_row(
             p,
             first,
-            tr!("Dictate", "Dicter"),
+            action.title(),
             Some(texts::dictation_hyprland_detail()),
             div()
-                .debug_selector(|| "settings-shortcut-dictation-copy".to_string())
+                .debug_selector(move || ids.copy.to_string())
                 .child(copy),
         );
         let shown: SharedString = line.into();
         div().child(row).child(
             div().px(px(kit::INSET)).pb(px(14.0)).child(
                 div()
-                    .id("settings-shortcut-dictation")
-                    .debug_selector(|| "settings-shortcut-dictation".to_string())
+                    .id(ids.field)
+                    .debug_selector(move || ids.field.to_string())
                     .role(Role::Code)
                     .aria_label(tr!(
                         "Line to add to the Hyprland configuration",
@@ -1151,7 +1151,7 @@ impl SettingsPage {
                         page.open_sheet(sheets::SheetKind::Models, window, cx)
                     })),
             ))
-            .child(self.dictation_shortcut_row(p, false, window, cx))
+            .child(self.action_shortcut_row(Action::Dictate, p, false, window, cx))
             .child(setting_row(
                 p,
                 false,
@@ -1197,33 +1197,6 @@ impl SettingsPage {
         vec![card.into_any_element()]
     }
 
-    fn shortcut_row(
-        p: &'static Palette,
-        first: bool,
-        id: &'static str,
-        title: &'static str,
-        detail: &'static str,
-        shortcut: &'static str,
-    ) -> gpui::Div {
-        setting_row(
-            p,
-            first,
-            title,
-            Some(detail),
-            controls::unavailable(
-                (id, 1usize),
-                controls::shortcut_field(
-                    id,
-                    shortcut.into(),
-                    title,
-                    super::not_yet_available().into(),
-                    p,
-                ),
-                super::not_yet_available(),
-            ),
-        )
-    }
-
     fn shortcuts_section(
         &mut self,
         p: &'static Palette,
@@ -1231,26 +1204,9 @@ impl SettingsPage {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let card = group(p)
-            .child(Self::shortcut_row(
-                p,
-                true,
-                "settings-shortcut-read",
-                tr!("Read the selection", "Lire la sélection"),
-                tr!(
-                    "The selected text, or the clipboard if nothing is selected",
-                    "Le texte sélectionné, sinon le presse-papiers"
-                ),
-                texts::read_shortcut(self.system()),
-            ))
-            .child(Self::shortcut_row(
-                p,
-                false,
-                "settings-shortcut-reader",
-                tr!("Show / hide the reader", "Afficher / masquer le lecteur"),
-                tr!("At its last size", "Dans sa dernière taille"),
-                texts::reader_shortcut(self.system()),
-            ))
-            .child(self.dictation_shortcut_row(p, false, window, cx));
+            .child(self.action_shortcut_row(Action::ReadSelection, p, true, window, cx))
+            .child(self.action_shortcut_row(Action::ToggleReader, p, false, window, cx))
+            .child(self.action_shortcut_row(Action::Dictate, p, false, window, cx));
         let callout = texts::voiceover_callout(self.system())
             .map(|text| kit::callout(p, IconName::Info, text.into()).mt(px(14.0)));
         std::iter::once(card.into_any_element())
@@ -1879,16 +1835,79 @@ pub fn login_row(support: &LoginSupport, state: Option<bool>, system: System) ->
     }
 }
 
-/// La commande de la dictée qu'un raccourci du bureau lance : le chemin
-/// complet du binaire (`exe`), entre guillemets s'il le faut, puis
-/// `--dicter` ; sans chemin connu, `dysflow-app --dicter`. Sous Windows,
-/// des guillemets doubles autour d'un chemin qui a une espace ; ailleurs,
-/// des guillemets simples (POSIX, que lisent GNOME et KDE) autour d'un
-/// chemin qui a un caractère spécial au shell, ou `%` (un code de champ
-/// pour l'Exec= d'un fichier .desktop).
+/// Les identifiants des éléments de la ligne d'une action : ceux de la
+/// dictée (`settings-shortcut-dictation…`), de la lecture de la sélection
+/// (`settings-shortcut-read…`) et du lecteur (`settings-shortcut-reader…`).
+#[derive(Clone, Copy)]
+struct ShortcutIds {
+    action: Action,
+    field: &'static str,
+    copy: &'static str,
+    choose: &'static str,
+    error: &'static str,
+    why: &'static str,
+}
+
+impl ShortcutIds {
+    fn of(action: Action) -> Self {
+        let [field, copy, choose, error, why] = match action {
+            Action::Dictate => [
+                "settings-shortcut-dictation",
+                "settings-shortcut-dictation-copy",
+                "settings-shortcut-dictation-choose",
+                "settings-shortcut-dictation-error",
+                "settings-shortcut-dictation-why",
+            ],
+            Action::ReadSelection => [
+                "settings-shortcut-read",
+                "settings-shortcut-read-copy",
+                "settings-shortcut-read-choose",
+                "settings-shortcut-read-error",
+                "settings-shortcut-read-why",
+            ],
+            Action::ToggleReader => [
+                "settings-shortcut-reader",
+                "settings-shortcut-reader-copy",
+                "settings-shortcut-reader-choose",
+                "settings-shortcut-reader-error",
+                "settings-shortcut-reader-why",
+            ],
+        };
+        ShortcutIds {
+            action,
+            field,
+            copy,
+            choose,
+            error,
+            why,
+        }
+    }
+
+    /// Ce que le lecteur d'écran dit du champ.
+    fn label(self) -> &'static str {
+        match self.action {
+            Action::Dictate => tr!("Dictation shortcut", "Raccourci de la dictée"),
+            action => action.title(),
+        }
+    }
+}
+
+/// La commande de la dictée qu'un raccourci du bureau lance
+/// (`action_command` de `Action::Dictate`).
 pub fn dictation_command(exe: Option<&std::path::Path>, windows: bool) -> String {
+    action_command(Action::Dictate, exe, windows)
+}
+
+/// La commande de `action` qu'un raccourci du bureau lance : le chemin
+/// complet du binaire (`exe`), entre guillemets s'il le faut, puis son
+/// option (`--dicter`, `--lire`, `--lecteur`) ; sans chemin connu,
+/// `dysflow-app` et l'option. Sous Windows, des guillemets doubles autour
+/// d'un chemin qui a une espace ; ailleurs, des guillemets simples (POSIX,
+/// que lisent GNOME et KDE) autour d'un chemin qui a un caractère spécial
+/// au shell, ou `%` (un code de champ pour l'Exec= d'un fichier .desktop).
+pub fn action_command(action: Action, exe: Option<&std::path::Path>, windows: bool) -> String {
     let Some(exe) = exe.and_then(|p| p.to_str()) else {
-        return texts::DICTATION_COMMAND.to_string();
+        return texts::command(action);
     };
     let quoted = if windows {
         if exe.contains(char::is_whitespace) {
@@ -1904,7 +1923,7 @@ pub fn dictation_command(exe: Option<&std::path::Path>, windows: bool) -> String
     } else {
         format!("'{}'", exe.replace('\'', "'\\''"))
     };
-    format!("{quoted} --dicter")
+    format!("{quoted} {}", action.command())
 }
 
 /// Les textes qui changent avec le système : les touches du Mac (⌃⌥,
@@ -1915,6 +1934,7 @@ pub(crate) mod texts {
     use dysflow::tr;
 
     use super::System;
+    use crate::hotkey::Action;
 
     /// « Lire la sélection ».
     pub fn read_shortcut(system: System) -> &'static str {
@@ -1932,8 +1952,48 @@ pub(crate) mod texts {
         }
     }
 
-    /// La commande que le bureau associe à un raccourci.
-    pub const DICTATION_COMMAND: &str = "dysflow-app --dicter";
+    /// La commande courte de `action` que le bureau associe à un
+    /// raccourci : `dysflow-app --dicter`, `--lire` ou `--lecteur`.
+    pub fn command(action: Action) -> String {
+        format!("dysflow-app {}", action.command())
+    }
+
+    /// La combinaison de `action` écrite comme le système l'écrit (le
+    /// champ grisé).
+    pub fn shortcut(action: Action, system: System) -> &'static str {
+        match action {
+            Action::Dictate => dictation_shortcut(system),
+            Action::ReadSelection => read_shortcut(system),
+            Action::ToggleReader => reader_shortcut(system),
+        }
+    }
+
+    /// L'aide de la ligne grisée de `action`.
+    pub fn shortcut_detail(action: Action, system: System) -> &'static str {
+        match action {
+            Action::Dictate => dictation_shortcut_detail(system),
+            Action::ReadSelection => tr!(
+                "The selected text, or the clipboard if nothing is selected",
+                "Le texte sélectionné, sinon le presse-papiers"
+            ),
+            Action::ToggleReader => tr!("At its last size", "Dans sa dernière taille"),
+        }
+    }
+
+    /// L'aide de la ligne de `action` avec la prise directe.
+    pub fn recorder_detail(action: Action) -> &'static str {
+        match action {
+            Action::Dictate => dictation_recorder_detail(),
+            Action::ReadSelection => tr!(
+                "The selected text, or the clipboard if nothing is selected. Click the field, then type the shortcut",
+                "Le texte sélectionné, sinon le presse-papiers. Cliquez sur le champ, puis tapez le raccourci"
+            ),
+            Action::ToggleReader => tr!(
+                "At its last size. Click the field, then type the shortcut",
+                "Dans sa dernière taille. Cliquez sur le champ, puis tapez le raccourci"
+            ),
+        }
+    }
 
     /// L'aide de la ligne « Dicter » avec la prise directe.
     pub fn dictation_recorder_detail() -> &'static str {

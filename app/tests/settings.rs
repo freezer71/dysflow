@@ -31,7 +31,7 @@ use dysflow_app::fonts;
 use dysflow_app::hotkey::hyprland::HyprSyntax;
 use dysflow_app::hotkey::portal::FakePortal;
 use dysflow_app::hotkey::service::ShortcutService;
-use dysflow_app::hotkey::{FakeGrabber, Grabber, Hotkey};
+use dysflow_app::hotkey::{Action, FakeGrabber, Grabber, Hotkey};
 use dysflow_app::session::Session;
 use dysflow_app::settings::models::Table;
 use dysflow_app::settings::{not_yet_available, Section, SettingsMenu, SettingsPage, System};
@@ -1693,12 +1693,12 @@ fn open_dictation_with(
 }
 
 fn field_text(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> String {
-    page.read_with(cx, |p, cx| p.shortcut_field_text(cx))
+    page.read_with(cx, |p, cx| p.shortcut_field_text(Action::Dictate, cx))
 }
 
 #[cfg(feature = "dictation")]
 fn row_error(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> Option<String> {
-    page.read_with(cx, |p, cx| p.shortcut_error_text(cx))
+    page.read_with(cx, |p, cx| p.shortcut_error_text(Action::Dictate, cx))
 }
 
 fn recording(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> bool {
@@ -1839,7 +1839,7 @@ fn escape_cancels_the_recording(cx: &mut TestAppContext) {
     settle(&mut sw);
 
     // Tab atteint le champ, Entrée ouvre l'enregistreur.
-    let focus = page.read_with(&sw, |p, _| p.shortcut_focus().clone());
+    let focus = page.read_with(&sw, |p, _| p.shortcut_focus(Action::Dictate).clone());
     let mut reached = false;
     for _ in 0..40 {
         if sw.update(|window, _| focus.is_focused(window)) {
@@ -2120,4 +2120,234 @@ fn under_hyprland_the_row_shows_the_line_to_copy(cx: &mut TestAppContext) {
         SettingsPage::dictation_hyprland_detail(),
         "Hyprland binds keys in its configuration: add this line, then reload Hyprland."
     );
+}
+
+// Les lignes des deux raccourcis du lecteur : celle de la dictée,
+// paramétrée par l'action. Elles ne dépendent pas du moteur de la dictée.
+
+/// La section Raccourcis de `System::Other`, menée par `service` s'il est
+/// donné.
+fn open_shortcuts(
+    main: &Entity<MainWindow>,
+    service: Option<&Entity<ShortcutService>>,
+    cx: &mut VisualTestContext,
+) -> (Entity<SettingsPage>, VisualTestContext) {
+    let page = main.read_with(cx, |m, _| m.settings().clone());
+    page.update(cx, |p, cx| {
+        p.set_system(System::Other);
+        if let Some(service) = service {
+            p.set_shortcut_service(service.clone(), cx);
+        }
+    });
+    let (page, mut sw) = open_settings(main, cx);
+    page.update(cx, |p, cx| p.select(Section::Raccourcis, cx));
+    tall(&mut sw);
+    (page, sw)
+}
+
+fn action_text(page: &Entity<SettingsPage>, action: Action, cx: &mut VisualTestContext) -> String {
+    page.read_with(cx, |p, cx| p.shortcut_field_text(action, cx))
+}
+
+fn action_error(
+    page: &Entity<SettingsPage>,
+    action: Action,
+    cx: &mut VisualTestContext,
+) -> Option<String> {
+    page.read_with(cx, |p, cx| p.shortcut_error_text(action, cx))
+}
+
+#[gpui::test]
+fn the_read_row_records_a_new_combo(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let grabber = FakeGrabber::new();
+    let service = shortcut_service(&session, Some(&grabber), &FakePortal::absent(), cx);
+    let (page, mut sw) = open_shortcuts(&main, Some(&service), cx);
+    assert_eq!(
+        action_text(&page, Action::ReadSelection, &mut sw),
+        "Ctrl+Alt+Space"
+    );
+    assert_eq!(
+        action_text(&page, Action::ToggleReader, &mut sw),
+        "Ctrl+Alt+S"
+    );
+    assert!(sw.debug_bounds("settings-shortcut-read-copy").is_none());
+
+    click_on(&mut sw, "settings-shortcut-read");
+    assert!(recording(&page, &mut sw));
+    assert_eq!(
+        action_text(&page, Action::ReadSelection, &mut sw),
+        "Tapez le raccourci…"
+    );
+    // Les autres lignes ne s'ouvrent pas avec elle.
+    assert_eq!(
+        action_text(&page, Action::ToggleReader, &mut sw),
+        "Ctrl+Alt+S"
+    );
+    assert!(grabber.active().is_empty(), "les prises sont suspendues");
+
+    sw.simulate_keystrokes("ctrl-alt-l");
+    settle(&mut sw);
+    assert!(!recording(&page, &mut sw));
+    assert_eq!(
+        action_text(&page, Action::ReadSelection, &mut sw),
+        "Ctrl+Alt+L"
+    );
+    assert_eq!(action_error(&page, Action::ReadSelection, &mut sw), None);
+    assert_eq!(
+        session.ask(|r| r.settings().read_shortcut).as_deref(),
+        Some("Ctrl+Alt+L"),
+        "la config la garde"
+    );
+    let active = grabber.active();
+    assert_eq!(active.len(), 3, "les trois prises reviennent : {active:?}");
+    assert!(active.contains(&hotkey("Ctrl+Alt+L")));
+    assert!(!active.contains(&hotkey("Ctrl+Alt+Space")));
+    assert_eq!(
+        session.ask(|r| r.settings().dictation_shortcut).as_deref(),
+        Some("Ctrl+Alt+D"),
+        "la dictée garde la sienne"
+    );
+
+    // La ligne du lecteur s'enregistre de même.
+    click_on(&mut sw, "settings-shortcut-reader");
+    sw.simulate_keystrokes("ctrl-alt-r");
+    settle(&mut sw);
+    assert_eq!(
+        action_text(&page, Action::ToggleReader, &mut sw),
+        "Ctrl+Alt+R"
+    );
+    assert_eq!(
+        session.ask(|r| r.settings().reader_shortcut).as_deref(),
+        Some("Ctrl+Alt+R")
+    );
+    assert!(settings_open(&main, cx), "la frappe ne ferme rien");
+}
+
+#[gpui::test]
+fn a_duplicate_combo_is_said_on_its_row(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let grabber = FakeGrabber::new();
+    let service = shortcut_service(&session, Some(&grabber), &FakePortal::absent(), cx);
+    let (page, mut sw) = open_shortcuts(&main, Some(&service), cx);
+
+    // La combinaison de la dictée tapée dans « Lire la sélection » : refusée
+    // sur sa ligne, l'ancienne reste.
+    click_on(&mut sw, "settings-shortcut-read");
+    sw.simulate_keystrokes("ctrl-alt-d");
+    settle(&mut sw);
+    assert!(!recording(&page, &mut sw));
+    assert_eq!(
+        action_error(&page, Action::ReadSelection, &mut sw),
+        Some("Déjà pris par « Dicter » dans Dysflow".into())
+    );
+    assert!(sw.debug_bounds("settings-shortcut-read-error").is_some());
+    assert!(sw.debug_bounds("settings-shortcut-reader-error").is_none());
+    assert_eq!(action_error(&page, Action::Dictate, &mut sw), None);
+    assert_eq!(
+        action_text(&page, Action::ReadSelection, &mut sw),
+        "Ctrl+Alt+Space"
+    );
+    assert_eq!(
+        session.ask(|r| r.settings().read_shortcut).as_deref(),
+        Some("Ctrl+Alt+Space")
+    );
+    // Les trois prises reviennent (celle de la ligne refusée en dernier).
+    let active = grabber.active();
+    assert_eq!(active.len(), 3, "{active:?}");
+    assert!(
+        held("Ctrl+Alt+D").iter().all(|c| active.contains(c)),
+        "{active:?}"
+    );
+}
+
+/// Sous Windows et X11 (la prise directe), avec le portail ou la commande,
+/// aucune ligne de raccourci n'est grisée « pas encore disponible » ; sur le
+/// Mac, elles le restent. La dictée montrée active par la fixture (une
+/// version livrée a le moteur) ; les deux du lecteur n'en dépendent pas.
+#[gpui::test]
+fn no_shortcut_row_is_unavailable_outside_the_mac(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let whys = [
+        "settings-shortcut-dictation-why",
+        "settings-shortcut-read-why",
+        "settings-shortcut-reader-why",
+    ];
+    let page = main.read_with(cx, |m, _| m.settings().clone());
+    page.update(cx, |p, _| p.set_system(System::Mac));
+    let (page, mut sw) = open_settings(&main, cx);
+    page.update(&mut sw, |p, cx| p.select(Section::Raccourcis, cx));
+    tall(&mut sw);
+    settle(&mut sw);
+    for why in whys {
+        assert!(sw.debug_bounds(why).is_some(), "{why} grisée sur le Mac");
+    }
+    assert!(sw.simulate_close());
+    settle(cx);
+
+    page.update(cx, |p, _| p.set_dictation_live_fixture(true));
+    // Sans service : la commande de chaque action, à copier.
+    let (page, mut sw) = open_shortcuts(&main, None, cx);
+    settle(&mut sw);
+    for why in whys {
+        assert!(sw.debug_bounds(why).is_none(), "{why} sans service");
+    }
+    assert_eq!(
+        action_text(&page, Action::ReadSelection, &mut sw),
+        "dysflow-app --lire"
+    );
+    assert_eq!(
+        action_text(&page, Action::ToggleReader, &mut sw),
+        "dysflow-app --lecteur"
+    );
+    click_on(&mut sw, "settings-shortcut-reader-copy");
+    let copied = sw
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap();
+    let exe = std::env::current_exe().expect("le binaire de l'essai");
+    assert!(copied.ends_with(" --lecteur"), "{copied}");
+    assert!(copied.contains(&*exe.to_string_lossy()), "{copied}");
+    click_on(&mut sw, "settings-shortcut-read-copy");
+    let copied = sw
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap();
+    assert!(copied.ends_with(" --lire"), "{copied}");
+
+    // La prise directe (Windows, X11).
+    let grabber = FakeGrabber::new();
+    let service = shortcut_service(&session, Some(&grabber), &FakePortal::absent(), &mut sw);
+    page.update(&mut sw, |p, cx| p.set_shortcut_service(service, cx));
+    settle(&mut sw);
+    for why in whys {
+        assert!(sw.debug_bounds(why).is_none(), "{why} avec la prise");
+    }
+
+    // Le portail : un bouton par ligne, qui ouvre la fenêtre du bureau pour
+    // son action.
+    let portal = FakePortal::with_trigger(None);
+    portal.choose_gives(None);
+    let service = shortcut_service(&session, None, &portal, &mut sw);
+    page.update(&mut sw, |p, cx| p.set_shortcut_service(service, cx));
+    settle(&mut sw);
+    for why in whys {
+        assert!(sw.debug_bounds(why).is_none(), "{why} avec le portail");
+    }
+    assert_eq!(action_text(&page, Action::ReadSelection, &mut sw), "Aucun");
+    let before = portal.chosen();
+    click_on(&mut sw, "settings-shortcut-reader-choose");
+    assert_eq!(portal.chosen(), before + 1);
 }
