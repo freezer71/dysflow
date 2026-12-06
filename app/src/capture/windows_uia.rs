@@ -15,8 +15,8 @@ use crate::capture::{CaptureOutcome, Veto};
 pub struct Focused {
     /// L'élément est à Dysflow.
     pub own_process: bool,
-    /// Un champ de mot de passe.
-    pub password: bool,
+    /// Un champ de mot de passe ; `None` : on n'a pas pu le savoir.
+    pub password: Option<bool>,
     /// Les textes sélectionnés, joints par `\n` ; `None` : l'élément n'offre
     /// pas de `TextPattern`.
     pub selection: Option<String>,
@@ -31,7 +31,8 @@ pub fn uia_outcome(focus: Option<Focused>) -> CaptureOutcome {
     if focus.own_process {
         return CaptureOutcome::Veto(Veto::OwnApp);
     }
-    if focus.password {
+    // Seul un élément connu pour ne pas être un mot de passe se lit.
+    if focus.password != Some(false) {
         return CaptureOutcome::Veto(Veto::Secure);
     }
     match focus.selection {
@@ -48,14 +49,19 @@ pub use system::Uia;
 mod system {
     use super::*;
     use crate::capture::TextSource;
+    use windows::core::Interface;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED,
     };
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationTextPattern, UIA_TextPatternId,
+        CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationTextPattern, UIA_TextPatternId,
     };
+
+    /// Le délai d'UI Automation pour se connecter à l'app et pour chaque
+    /// échange avec elle.
+    const UIA_TIMEOUT_MS: u32 = 1000;
 
     /// UI Automation : à chaque appel, un fil à lui dans l'appartement
     /// multithread de COM, ouvert et refermé par ce fil ; rien ne reste
@@ -94,13 +100,7 @@ mod system {
             eprintln!("dysflow: lire : UIA : CoInitializeEx 0x{:08X}", opened.0);
             return None;
         }
-        let focus = match focused() {
-            Ok(focus) => Some(focus),
-            Err(why) => {
-                eprintln!("dysflow: lire : UIA : 0x{:08X}", why.code().0);
-                None
-            }
-        };
+        let focus = focused();
         // SAFETY : l'appartement ouvert plus haut sur ce fil ; plus aucun
         // objet COM n'est vivant (rendus à la fin de `focused`).
         unsafe { CoUninitialize() };
@@ -108,38 +108,64 @@ mod system {
     }
 
     /// L'élément qui a le focus : son processus, s'il est un mot de passe,
-    /// et sa sélection.
-    fn focused() -> windows::core::Result<Focused> {
+    /// et sa sélection. `None` : UI Automation en panne, ou aucun élément.
+    /// Un élément trouvé dont on ne sait pas s'il est un mot de passe
+    /// (`password: None`) n'est jamais lu, et la chaîne s'arrête sur lui.
+    fn focused() -> Option<Focused> {
         // SAFETY : appels COM sur un fil dans l'appartement multithread ;
         // les objets rendus sont libérés à leur `Drop`, avant la fermeture.
         unsafe {
             let automation: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-            let element = automation.GetFocusedElement()?;
-            let own_process = element.CurrentProcessId()? as u32 == GetCurrentProcessId();
-            let password = element.CurrentIsPassword()?.as_bool();
+                logged(CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))?;
+            with_timeouts(&automation);
+            let element = logged(automation.GetFocusedElement())?;
+            let own_process = logged(element.CurrentProcessId())
+                .is_some_and(|pid| pid as u32 == GetCurrentProcessId());
+            let password = logged(element.CurrentIsPassword()).map(|p| p.as_bool());
             // Ni le processus ni le mot de passe ne laissent lire : la
             // sélection n'est même pas demandée.
-            if own_process || password {
-                return Ok(Focused {
+            if own_process || password != Some(false) {
+                return Some(Focused {
                     own_process,
                     password,
                     selection: None,
                 });
             }
             // Sans `TextPattern`, UI Automation rend un pointeur nul : une
-            // erreur ici, `None` pour la décision.
+            // erreur ici, `None` pour la décision ; une lecture en panne
+            // aussi.
             let selection =
                 match element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
-                    Ok(pattern) => Some(selection_of(&pattern)?),
+                    Ok(pattern) => logged(selection_of(&pattern)),
                     Err(_) => None,
                 };
-            Ok(Focused {
+            Some(Focused {
                 own_process,
                 password,
                 selection,
             })
         }
+    }
+
+    /// Une app gelée ne retient pas l'appui plus de `UIA_TIMEOUT_MS` par
+    /// échange (au lieu des ~20 s d'UI Automation). Sans `IUIAutomation2`
+    /// (avant Windows 8), les délais d'origine restent.
+    fn with_timeouts(automation: &IUIAutomation) {
+        if let Ok(automation) = automation.cast::<IUIAutomation2>() {
+            // SAFETY : un objet COM vivant de ce fil.
+            unsafe {
+                let _ = logged(automation.SetConnectionTimeout(UIA_TIMEOUT_MS));
+                let _ = logged(automation.SetTransactionTimeout(UIA_TIMEOUT_MS));
+            }
+        }
+    }
+
+    /// La réponse d'un appel COM ; une erreur va au journal (le HRESULT
+    /// seul, jamais un texte lu).
+    fn logged<T>(result: windows::core::Result<T>) -> Option<T> {
+        result
+            .map_err(|why| eprintln!("dysflow: lire : UIA : 0x{:08X}", why.code().0))
+            .ok()
     }
 
     /// Les textes des plages sélectionnées, joints par `\n`.
@@ -163,7 +189,7 @@ mod tests {
 
     #[test]
     fn uia_answers_like_the_mac_accessibility() {
-        let f = |own, password, selection: Option<&str>| {
+        let f = |own, password: Option<bool>, selection: Option<&str>| {
             Some(Focused {
                 own_process: own,
                 password,
@@ -172,24 +198,37 @@ mod tests {
         };
         assert_eq!(uia_outcome(None), CaptureOutcome::Unsupported);
         assert_eq!(
-            uia_outcome(f(true, false, Some("x"))),
+            uia_outcome(f(true, Some(false), Some("x"))),
             CaptureOutcome::Veto(Veto::OwnApp)
         );
         assert_eq!(
-            uia_outcome(f(false, true, Some("x"))),
+            uia_outcome(f(false, Some(true), Some("x"))),
             CaptureOutcome::Veto(Veto::Secure)
         );
         assert_eq!(
-            uia_outcome(f(false, false, None)),
+            uia_outcome(f(false, Some(false), None)),
             CaptureOutcome::Unsupported
         );
         assert_eq!(
-            uia_outcome(f(false, false, Some("  "))),
+            uia_outcome(f(false, Some(false), Some("  "))),
             CaptureOutcome::NoSelection
         );
         assert_eq!(
-            uia_outcome(f(false, false, Some("Bonjour"))),
+            uia_outcome(f(false, Some(false), Some("Bonjour"))),
             CaptureOutcome::Text("Bonjour".into())
+        );
+    }
+
+    #[test]
+    fn a_field_that_may_be_a_password_is_never_copied() {
+        // Élément trouvé, statut inconnu : veto, jamais Ctrl+C derrière.
+        assert_eq!(
+            uia_outcome(Some(Focused {
+                own_process: false,
+                password: None,
+                selection: None,
+            })),
+            CaptureOutcome::Veto(Veto::Secure)
         );
     }
 }

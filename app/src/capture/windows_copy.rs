@@ -11,6 +11,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use crate::capture::CaptureOutcome;
+use crate::dictation::windows_paste::Restore;
 use std::time::Duration;
 
 /// L'attente au plus que l'app au premier plan réponde à Ctrl+C.
@@ -42,6 +43,12 @@ pub fn restore_after_copy(sequence_at_copy: u32, sequence_now: u32) -> bool {
     sequence_at_copy == sequence_now
 }
 
+/// Ctrl+C ne part que si l'ancien contenu a pu être gardé en entier : un
+/// contenu illisible (`Leave`) serait perdu sous la copie.
+pub fn may_copy(saved: &Restore) -> bool {
+    !matches!(saved, Restore::Leave)
+}
+
 /// Le texte de `CF_UNICODETEXT` : de l'UTF-16 jusqu'au premier NUL.
 pub fn utf16_text(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
@@ -62,8 +69,10 @@ mod system {
     use super::*;
     use crate::capture::{TextSource, Veto};
     use crate::dictation::system::foreground_is_own;
-    use crate::dictation::windows_paste::system::{key_down, send_keys, wait_for_release, Board};
-    use crate::dictation::windows_paste::{ctrl_chord, Restore, CF_UNICODETEXT, VK_C, VK_CONTROL};
+    use crate::dictation::windows_paste::system::{
+        key_down, send_keys, wait_for_release, Board, Open,
+    };
+    use crate::dictation::windows_paste::{ctrl_chord, CF_UNICODETEXT, VK_C, VK_CONTROL};
     use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
     /// Ctrl+C simulé, sur le fil de l'appel (bloquant, comme le veut
@@ -97,6 +106,13 @@ mod system {
             Some(open) => open.save(),
             None => return CaptureOutcome::Unsupported,
         };
+        if !may_copy(&saved) {
+            return CaptureOutcome::Unsupported;
+        }
+        // Dysflow a pu passer devant pendant l'attente des touches.
+        if foreground_is_own() == Some(true) {
+            return CaptureOutcome::Veto(Veto::OwnApp);
+        }
         // SAFETY : aucun argument ; lit le compteur du presse-papiers.
         let before = unsafe { GetClipboardSequenceNumber() };
         if let Err(why) = send_keys(&ctrl_chord(VK_C, key_down(VK_CONTROL))) {
@@ -106,7 +122,8 @@ mod system {
         if !changed_since(before) {
             return copy_outcome(Seen::Unchanged);
         }
-        let Some(open) = board.open() else {
+        let Some(open) = open_patiently(&board) else {
+            eprintln!("dysflow: lire : Ctrl+C : presse-papiers non remis");
             return CaptureOutcome::Unsupported;
         };
         let text = open.read(CF_UNICODETEXT).map(|bytes| utf16_text(&bytes));
@@ -115,6 +132,13 @@ mod system {
         drop(open);
         put_back(&board, at_copy, &saved);
         copy_outcome(Seen::Copied(text))
+    }
+
+    /// Le presse-papiers ouvert, après la copie : l'app qui vient d'écrire
+    /// peut le tenir encore ; les essais de `Board::open`, puis une série de
+    /// plus, pour ne pas laisser la copie à la place de l'ancien contenu.
+    fn open_patiently(board: &Board) -> Option<Open> {
+        board.open().or_else(|| board.open())
     }
 
     /// Attend, `COPY_WAIT` au plus, que le compteur du presse-papiers
@@ -138,12 +162,15 @@ mod system {
     /// ouvert : rien ne peut s'écrire entre la vérification et la remise.
     fn put_back(board: &Board, at_copy: u32, saved: &Restore) {
         let formats = match saved {
-            // Rien de lisible : la copie reste.
+            // Écarté avant Ctrl+C (`may_copy`).
             Restore::Leave => return,
             Restore::Nothing => &[][..],
             Restore::Formats(formats) => &formats[..],
         };
-        let Some(open) = board.open() else { return };
+        let Some(open) = open_patiently(board) else {
+            eprintln!("dysflow: lire : Ctrl+C : presse-papiers non remis");
+            return;
+        };
         // SAFETY : aucun argument.
         if !restore_after_copy(at_copy, unsafe { GetClipboardSequenceNumber() }) {
             return;
@@ -164,6 +191,13 @@ mod system {
 mod tests {
     use super::*;
     use crate::capture::CaptureOutcome;
+
+    #[test]
+    fn an_unreadable_clipboard_is_never_overwritten() {
+        assert!(!may_copy(&Restore::Leave));
+        assert!(may_copy(&Restore::Nothing));
+        assert!(may_copy(&Restore::Formats(vec![(13, vec![0, 0])])));
+    }
 
     #[test]
     fn a_copy_that_never_came_is_not_an_answer() {
