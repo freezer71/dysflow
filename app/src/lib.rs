@@ -1,6 +1,7 @@
 //! Lecteur Dysflow en interface graphique (GPUI).
 
 pub mod autostart;
+pub mod capture;
 pub mod contents;
 pub mod desktop;
 pub mod dictation;
