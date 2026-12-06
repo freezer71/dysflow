@@ -413,6 +413,16 @@ pub fn run(launch: Launch) {
                             page.set_microphone_source(microphone());
                             page.set_dictation_engine(Arc::clone(&page_engine));
                         });
+                        // Sous Wayland, le presse-papiers par data-control
+                        // d'abord, sans focus ; sinon (ou une image) celui
+                        // du cœur.
+                        #[cfg(target_os = "linux")]
+                        if !hotkey::service::x11_session() {
+                            m.set_clipboard(|| match capture::linux::clipboard_text() {
+                                Some(text) => Ok(text),
+                                None => dysflow::source::clipboard().map_err(|e| format!("{e:#}")),
+                            });
+                        }
                         m.bar().clone().update(cx, |bar, cx| {
                             bar.set_output_source(
                                 Arc::new(dysflow::audio::player::output_devices),
@@ -459,6 +469,41 @@ pub fn run(launch: Launch) {
                     Arc::new(capture::windows_uia::Uia),
                     Arc::new(capture::windows_copy::CtrlC),
                 ])));
+                // « Lire la sélection » sous Linux : la primaire par GPUI
+                // (X11), par data-control (Wayland qui l'offre), sinon une
+                // fois le lecteur devant (GNOME). La connexion data-control
+                // s'ouvre sur l'exécuteur de fond, jamais ici ; un `--lire`
+                // au lancement attend ce choix.
+                #[cfg(target_os = "linux")]
+                {
+                    let x11 = hotkey::service::x11_session();
+                    let read_at_launch = matches!(launch.mode, Mode::ReadSelection);
+                    cx.spawn(async move |this, cx| {
+                        let data_control = !x11
+                            && cx
+                                .background_executor()
+                                .spawn(async { capture::linux::data_control().is_some() })
+                                .await;
+                        let _ = this.update(cx, |shell, cx| {
+                            match capture::linux::linux_capture(x11, data_control) {
+                                capture::linux::LinuxCapture::Direct(chain) => {
+                                    shell.set_capture(Arc::new(chain));
+                                    shell.set_primary_first(x11);
+                                }
+                                capture::linux::LinuxCapture::AfterFocus => {
+                                    shell.set_after_focus(true)
+                                }
+                            }
+                            if read_at_launch {
+                                let answer = shell.order(Order::ReadSelection, cx);
+                                if let (_, Some(message)) = launch::outcome(Ok(answer)) {
+                                    let _ = writeln!(std::io::stderr(), "{message}");
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 match launch.mode {
                     Mode::Window => {
                         // Ici, l'échec de la fenêtre est une erreur rendue :
@@ -485,6 +530,8 @@ pub fn run(launch: Launch) {
                             let _ = writeln!(std::io::stderr(), "{message}");
                         }
                     }
+                    // Sous Linux, après le choix de la capture (plus haut).
+                    Mode::ReadSelection if cfg!(target_os = "linux") => {}
                     Mode::ReadSelection | Mode::ToggleReader => {
                         let order = launch.order().expect("ces modes ont un ordre");
                         if let (_, Some(message)) = launch::outcome(Ok(shell.order(order, cx))) {

@@ -17,6 +17,7 @@ use gpui::{
 };
 
 use crate::autostart::{self, LoginItem};
+use crate::capture::linux::primary_outcome;
 use crate::capture::{read_step, CaptureChain, CaptureOutcome, ReadStep};
 use crate::dictation::controller::{DictationController, PillPlatform};
 use crate::dictation::engine::DictationEngine;
@@ -38,6 +39,10 @@ use crate::window::MainWindow;
 /// est voulu (Rulings 13 et 28) : c'est la seule exception à « l'interface ne
 /// bloque jamais ». L'app s'en va de toute façon.
 const REMOVAL_WAIT: Duration = Duration::from_millis(500);
+
+/// L'attente au plus que le lecteur, affiché par « Lire la sélection », soit
+/// devant (`set_after_focus`) ; passé ce délai, le presse-papiers seul.
+const FOCUS_WAIT: Duration = Duration::from_secs(1);
 
 /// Ouvre la fenêtre du lecteur, sous la racine de gpui-component ; `path`
 /// s'ouvre aussitôt, sans bloquer l'interface (voir `MainWindow::new`).
@@ -104,6 +109,7 @@ pub fn relay(order: Order, inputs: &async_channel::Sender<ShellInput>, wait: Dur
 
 type ReaderHook = Box<dyn Fn(&Entity<MainWindow>, &mut App)>;
 type Minimize = Box<dyn Fn(&mut Window)>;
+type PrimaryReader = Box<dyn Fn(&mut App) -> Option<String>>;
 
 /// L'`AppShell` de l'app, gardé pour toute sa vie : GPUI détruit une entité
 /// dès que sa dernière référence forte part, et la tâche qui vide le canal
@@ -163,6 +169,17 @@ pub struct AppShell {
     capture: Option<Arc<CaptureChain>>,
     /// Une capture court : un second appui est ignoré.
     capturing: bool,
+    /// Lire la primaire avant la chaîne (X11, `set_primary_first`).
+    primary_first: bool,
+    /// Lire une fois le lecteur devant (GNOME, `set_after_focus`).
+    after_focus: bool,
+    /// Lit la sélection primaire, sur le fil de l'interface : celle de GPUI
+    /// sous Linux, aucune ailleurs ; les essais la remplacent.
+    primary: PrimaryReader,
+    /// L'attente du lecteur devant (`set_after_focus`) : son abonnement à
+    /// l'activation de la fenêtre et sa minuterie.
+    focus_seen: Option<Subscription>,
+    _focus_wait: Option<Task<()>>,
     /// Réduit la fenêtre du lecteur (`toggle_reader`) ; les essais la
     /// remplacent, la plateforme de test de GPUI ne sachant pas réduire.
     minimize: Minimize,
@@ -227,6 +244,11 @@ impl AppShell {
             on_reader_opened: None,
             capture: None,
             capturing: false,
+            primary_first: false,
+            after_focus: false,
+            primary: Box::new(system_primary),
+            focus_seen: None,
+            _focus_wait: None,
             minimize: Box::new(|window| window.minimize_window()),
             menu: None,
             quit_requested: false,
@@ -290,6 +312,24 @@ impl AppShell {
         self.capture = Some(chain);
     }
 
+    /// X11 : la sélection primaire est lue sur le fil de l'interface (GPUI,
+    /// sans focus) avant la chaîne ; vide, la chaîne suit.
+    pub fn set_primary_first(&mut self, on: bool) {
+        self.primary_first = on;
+    }
+
+    /// Wayland sans data-control (GNOME) : rien ne se lit sans focus.
+    /// « Lire la sélection » affiche d'abord le lecteur, puis, une fois
+    /// devant, lit la primaire, sinon le presse-papiers.
+    pub fn set_after_focus(&mut self, on: bool) {
+        self.after_focus = on;
+    }
+
+    /// Remplace la lecture de la sélection primaire (les essais).
+    pub fn set_primary(&mut self, read: impl Fn(&mut App) -> Option<String> + 'static) {
+        self.primary = Box::new(read);
+    }
+
     /// Remplace la réduction de la fenêtre du lecteur (les essais).
     pub fn set_minimize(&mut self, minimize: impl Fn(&mut Window) + 'static) {
         self.minimize = Box::new(minimize);
@@ -307,6 +347,19 @@ impl AppShell {
     pub fn read_selection(&mut self, cx: &mut Context<Self>) -> Answer {
         if self.capturing {
             return Answer::Ok;
+        }
+        if self.after_focus {
+            return self.read_after_focus(cx);
+        }
+        if self.primary_first {
+            if let CaptureOutcome::Text(text) = primary_outcome((self.primary)(cx)) {
+                eprintln!(
+                    "dysflow: lire : primaire : texte, {} caractères",
+                    text.chars().count()
+                );
+                self.captured(ReadStep::Open(text), cx);
+                return Answer::Ok;
+            }
         }
         self.capturing = true;
         let chain = self.capture.clone();
@@ -334,6 +387,71 @@ impl AppShell {
         })
         .detach();
         Answer::Ok
+    }
+
+    /// `set_after_focus` : le lecteur s'affiche, puis lit une fois devant
+    /// (`read_focused`), ou au bout de `FOCUS_WAIT` le presse-papiers seul.
+    fn read_after_focus(&mut self, cx: &mut Context<Self>) -> Answer {
+        if let Err(message) = self.show_reader(None, cx) {
+            return Answer::Error(message);
+        }
+        let Some((handle, _)) = self.reader.clone() else {
+            return Answer::Ok;
+        };
+        self.capturing = true;
+        self._focus_wait = Some(cx.spawn(async move |this, cx| {
+            // Hors de la mise à jour d'`AppShell` : l'abonnement demande la
+            // fenêtre, et la fenêtre en cours de mise à jour ne se rend pas.
+            let _ = handle.update(cx, |_, window, cx| {
+                // Un lecteur qui vient de s'ouvrir n'est pas encore activé.
+                window.activate_window();
+                let active = window.is_window_active();
+                let _ = this.update(cx, |this, cx| {
+                    if active {
+                        this.read_focused(true, cx);
+                        return;
+                    }
+                    this.focus_seen =
+                        Some(cx.observe_window_activation(window, |this, window, cx| {
+                            if window.is_window_active() {
+                                this.read_focused(true, cx);
+                            }
+                        }));
+                });
+            });
+            cx.background_executor().timer(FOCUS_WAIT).await;
+            let _ = this.update(cx, |this, cx| this.read_focused(false, cx));
+        }));
+        Answer::Ok
+    }
+
+    /// La lecture d'après le focus, une seule fois par appui : la primaire
+    /// si le lecteur est devant (`focused`), sinon le presse-papiers. Pas par
+    /// `show_reader` : la fenêtre peut être en cours de mise à jour.
+    fn read_focused(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if !self.capturing {
+            return;
+        }
+        self.capturing = false;
+        let Some(main) = self.reader().cloned() else {
+            return;
+        };
+        let primary = if focused {
+            primary_outcome((self.primary)(cx))
+        } else {
+            eprintln!("dysflow: lire : le lecteur n'est pas venu devant");
+            CaptureOutcome::Unsupported
+        };
+        match primary {
+            CaptureOutcome::Text(text) => {
+                eprintln!(
+                    "dysflow: lire : primaire : texte, {} caractères",
+                    text.chars().count()
+                );
+                main.update(cx, |m, cx| m.read_text(text, "selection", cx));
+            }
+            _ => main.update(cx, |m, cx| m.read_clipboard_then(cx)),
+        }
     }
 
     fn captured(&mut self, step: ReadStep, cx: &mut Context<Self>) {
@@ -604,6 +722,19 @@ impl AppShell {
         self._waiting = None;
         cx.quit();
     }
+}
+
+/// La sélection primaire de GPUI (sans focus sous X11 ; sous Wayland, celle
+/// que le compositeur donne à la fenêtre qui a le focus).
+#[cfg(target_os = "linux")]
+fn system_primary(cx: &mut App) -> Option<String> {
+    cx.read_from_primary().and_then(|item| item.text())
+}
+
+/// Pas de sélection primaire hors de Linux.
+#[cfg(not(target_os = "linux"))]
+fn system_primary(_: &mut App) -> Option<String> {
+    None
 }
 
 fn answer_of(shown: Result<Entity<MainWindow>, String>) -> Answer {

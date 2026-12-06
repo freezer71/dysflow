@@ -366,3 +366,91 @@ fn a_draft_being_edited_is_applied_before_the_selection_opens(cx: &mut TestAppCo
         "l'éditeur est fermé"
     );
 }
+
+/// Pose `text` dans la sélection primaire : celle de la plateforme de test
+/// sous Linux (lue par le lecteur par défaut, `cx.read_from_primary()`) ;
+/// ailleurs, GPUI n'en ayant pas, une doublure du lecteur de la primaire.
+fn put_primary(shell: &Entity<AppShell>, cx: &mut TestAppContext, text: &'static str) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = shell;
+        cx.update(|cx| cx.write_to_primary(gpui::ClipboardItem::new_string(text.into())));
+    }
+    #[cfg(not(target_os = "linux"))]
+    shell.update(cx, |s, _| s.set_primary(move |_| Some(text.to_string())));
+}
+
+#[gpui::test]
+fn after_focus_reads_the_primary_once_the_reader_is_shown(cx: &mut TestAppContext) {
+    let session = session();
+    let shell = shell_with(cx, Arc::clone(&session), TrayStatus::Shown);
+    let source = Fixed::new(CaptureOutcome::Text("jamais".into()));
+    shell.update(cx, |s, _| {
+        s.set_after_focus(true);
+        // Sans focus, aucune source ne sait lire : la chaîne n'est pas
+        // interrogée.
+        s.set_capture(chain(source.clone()));
+    });
+    put_primary(&shell, cx, "Bonjour primaire.");
+    assert_eq!(shell.update(cx, |s, cx| s.read_selection(cx)), Answer::Ok);
+    cx.run_until_parked();
+    assert!(shell.read_with(cx, |s, _| s.reader().is_some()));
+    wait_for(&session, "la lecture de la primaire", |s| {
+        s.has_document && s.playing
+    });
+    let identity = identity(&session).expect("un document");
+    assert!(identity.starts_with("selection:"), "{identity}");
+    let opened = session
+        .ask(|r| r.text_markdown().map(str::to_string))
+        .flatten();
+    assert_eq!(opened.as_deref(), Some("Bonjour primaire."));
+    assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+    assert!(!shell.read_with(cx, |s, _| s.capture_busy()));
+}
+
+#[gpui::test]
+fn after_focus_without_a_primary_reads_the_clipboard(cx: &mut TestAppContext) {
+    let session = session();
+    let shell = shell_with(cx, Arc::clone(&session), TrayStatus::Shown);
+    shell.update(cx, |s, _| {
+        s.set_after_focus(true);
+        s.set_primary(|_| None);
+        s.set_on_reader_opened(|main, cx| {
+            main.update(cx, |m, _| m.set_clipboard(|| Ok("Un texte copié.".into())))
+        });
+    });
+    shell.update(cx, |s, cx| s.read_selection(cx));
+    cx.run_until_parked();
+    wait_for(&session, "la lecture du presse-papiers", |s| {
+        s.has_document && s.playing
+    });
+    let identity = identity(&session).expect("un document");
+    assert!(identity.starts_with("clipboard:"), "{identity}");
+}
+
+/// X11 : la primaire est lue avant la chaîne, sur le fil de l'interface.
+#[gpui::test]
+fn the_primary_is_read_before_the_chain_when_asked(cx: &mut TestAppContext) {
+    let session = session();
+    let shell = shell_with(cx, Arc::clone(&session), TrayStatus::Shown);
+    let source = Fixed::new(CaptureOutcome::Text("jamais".into()));
+    shell.update(cx, |s, _| {
+        s.set_capture(chain(source.clone()));
+        s.set_primary_first(true);
+    });
+    put_primary(&shell, cx, "Bonjour primaire.");
+    shell.update(cx, |s, cx| s.read_selection(cx));
+    cx.run_until_parked();
+    wait_for(&session, "la lecture de la primaire", |s| {
+        s.has_document && s.playing
+    });
+    let identity = identity(&session).expect("un document");
+    assert!(identity.starts_with("selection:"), "{identity}");
+    assert_eq!(source.calls.load(Ordering::SeqCst), 0, "la chaîne attend");
+
+    // Une primaire vide passe à la chaîne.
+    shell.update(cx, |s, _| s.set_primary(|_| Some("  ".into())));
+    shell.update(cx, |s, cx| s.read_selection(cx));
+    cx.run_until_parked();
+    assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+}

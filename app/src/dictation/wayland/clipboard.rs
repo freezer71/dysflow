@@ -16,10 +16,14 @@
 //! la même boucle par `Clipboard::run` (une fermeture exécutée sur le fil, avec
 //! l'état `LoopState`) et rend l'ancien contenu par `Clipboard::restore_after`,
 //! dont la minuterie vit sur le fil, même si la future de l'appelant est lâchée.
+//!
+//! « Lire la sélection » lit par `Clipboard::read_text` la sélection primaire
+//! (portée par `ext-data-control-v1` et par `zwlr-data-control` version 2) ou
+//! le presse-papiers, sans focus non plus.
 
 use super::rules::{
-    should_restore, wants_wayland, what_to_restore, ReadError, Restore, Saved, SAVE_DEADLINE,
-    SAVE_LIMIT, SECRET_HINT, TEXT_MIMES,
+    should_restore, text_mime, wants_wayland, what_to_restore, ReadError, Restore, Saved,
+    READ_DEADLINE, SAVE_DEADLINE, SAVE_LIMIT, SECRET_HINT, TEXT_MIMES,
 };
 use calloop::channel::{self, Channel};
 use calloop::timer::{TimeoutAction, Timer};
@@ -64,6 +68,17 @@ pub struct Clipboard {
     thread: Option<JoinHandle<()>>,
     /// Faux dès l'événement `finished` de l'appareil (partagé avec le fil).
     device_alive: Arc<AtomicBool>,
+    /// Le protocole porte la sélection primaire.
+    primary: bool,
+}
+
+/// Quelle sélection lire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    /// Le presse-papiers (Ctrl+C).
+    Clipboard,
+    /// La sélection primaire (le texte surligné, celui du clic du milieu).
+    Primary,
 }
 
 /// La source écrite par `set_text` : dit si elle est toujours la sélection.
@@ -98,6 +113,7 @@ enum Order {
         transient: bool,
         reply: mpsc::SyncSender<Result<Owned, String>>,
     },
+    ReadText(Selection, mpsc::SyncSender<Option<String>>),
     Restore {
         restore: Restore,
         owned: Owned,
@@ -164,10 +180,11 @@ impl Clipboard {
             })
             .map_err(|e| format!("fil dysflow-saisie : {e}"))?;
         match is_ready.recv_timeout(REPLY_LIMIT) {
-            Ok(Ok(())) => Ok(Clipboard {
+            Ok(Ok(primary)) => Ok(Clipboard {
                 orders,
                 thread: Some(thread),
                 device_alive,
+                primary,
             }),
             Ok(Err(why)) => {
                 let _ = thread.join();
@@ -239,6 +256,21 @@ impl Clipboard {
         });
     }
 
+    /// Le texte de `selection` (le meilleur de `READ_MIMES` offert), lu en au
+    /// plus `READ_DEADLINE` et `SAVE_LIMIT` octets : un propriétaire qui ne
+    /// répond pas ne retient pas l'appelant. `None` : pas de sélection, pas
+    /// de texte, lecture incomplète, ou pas de primaire ici. Bloquant.
+    pub fn read_text(&self, selection: Selection) -> Option<String> {
+        self.ask(|reply| Order::ReadText(selection, reply))
+            .flatten()
+    }
+
+    /// Vrai si le compositeur porte la sélection primaire par data-control
+    /// (`ext-data-control-v1`, `zwlr-data-control` version 2 et plus).
+    pub fn has_primary(&self) -> bool {
+        self.primary
+    }
+
     /// Faux si le fil s'est arrêté (connexion perdue, compositeur parti) ou si
     /// l'appareil de data-control a fini (siège parti) : tout appel échoue
     /// alors, et il faut un nouveau `connect`.
@@ -303,6 +335,11 @@ fn prepare(device_alive: Arc<AtomicBool>) -> Result<Parts, String> {
         );
     };
     let device = manager.device(&seat, &qh);
+    // `primary_selection` n'existe dans `zwlr-data-control` que depuis la version 2.
+    let primary = match &manager {
+        Manager::Ext(_) => true,
+        Manager::Wlr(m) => m.version() >= 2,
+    };
     Ok(Parts {
         conn,
         queue,
@@ -311,6 +348,7 @@ fn prepare(device_alive: Arc<AtomicBool>) -> Result<Parts, String> {
         manager,
         device,
         device_alive,
+        primary,
     })
 }
 
@@ -323,6 +361,7 @@ struct Parts {
     manager: Manager,
     device: Device,
     device_alive: Arc<AtomicBool>,
+    primary: bool,
 }
 
 /// Le corps du fil `dysflow-saisie`.
@@ -330,7 +369,7 @@ fn run(
     parts: Parts,
     channel: Channel<Order>,
     back: channel::Sender<Order>,
-    ready: mpsc::SyncSender<Result<(), String>>,
+    ready: mpsc::SyncSender<Result<bool, String>>,
 ) {
     let mut event_loop: EventLoop<'static, LoopState> = match EventLoop::try_new() {
         Ok(event_loop) => event_loop,
@@ -347,6 +386,7 @@ fn run(
         manager,
         device,
         device_alive,
+        primary,
     } = parts;
     let mut state = LoopState {
         conn: conn.clone(),
@@ -357,6 +397,7 @@ fn run(
         device: Some(device),
         device_alive,
         selection: None,
+        primary_selection: None,
         ours: None,
         last_save: Restore::Leave,
         orders: back,
@@ -383,7 +424,7 @@ fn run(
         let _ = ready.send(Err(format!("canal des ordres : {}", e.error)));
         return;
     }
-    let _ = ready.send(Ok(()));
+    let _ = ready.send(Ok(primary));
     if let Err(e) = event_loop.run(None, &mut state, |_| {}) {
         eprintln!("dysflow: la connexion Wayland de la saisie s'est arrêtée ({e})");
     }
@@ -411,6 +452,8 @@ pub struct LoopState {
     device_alive: Arc<AtomicBool>,
     /// L'offre de la sélection courante, d'où qu'elle vienne.
     selection: Option<Offer>,
+    /// L'offre de la sélection primaire courante.
+    primary_selection: Option<Offer>,
     ours: Option<Current>,
     /// Le dernier `save`, pris par le texte transitoire qui le suit (une
     /// seule copie de l'ancien contenu sur le fil). `Leave` avant tout `save`
@@ -461,6 +504,7 @@ impl LoopState {
             } => {
                 let _ = reply.send(self.set_text(&text, transient));
             }
+            Order::ReadText(selection, reply) => self.read_text(selection, reply),
             Order::Restore {
                 restore,
                 owned,
@@ -566,6 +610,47 @@ impl LoopState {
         }
     }
 
+    /// Demande le texte de `selection` et le lit sur un petit fil : la boucle
+    /// ne bloque pas, et sert nos propres sources pendant ce temps.
+    fn read_text(&mut self, selection: Selection, reply: mpsc::SyncSender<Option<String>>) {
+        let offer = match selection {
+            Selection::Clipboard => &self.selection,
+            Selection::Primary => &self.primary_selection,
+        };
+        let Some(offer) = offer else {
+            let _ = reply.send(None);
+            return;
+        };
+        let Some(mime) = text_mime(&offer.mimes()) else {
+            let _ = reply.send(None);
+            return;
+        };
+        let Ok((read, write)) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) else {
+            let _ = reply.send(None);
+            return;
+        };
+        // La requête copie le descripteur : notre bout d'écriture se ferme
+        // aussitôt, et la lecture finit à la fermeture du sien.
+        offer.receive(mime.to_string(), write.as_fd());
+        drop(write);
+        let _ = self.conn.flush();
+        // Si le fil ne part pas, `reply` lâché répond `None`.
+        let _ = std::thread::Builder::new()
+            .name("dysflow-saisie-lecture".into())
+            .spawn(move || {
+                let read = read_all(
+                    vec![(mime.to_string(), Some(read))],
+                    READ_DEADLINE,
+                    SAVE_LIMIT,
+                );
+                let text = match read.into_iter().next() {
+                    Some((_, Ok(bytes))) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+                    _ => None,
+                };
+                let _ = reply.send(text);
+            });
+    }
+
     fn set_text(&mut self, text: &str, transient: bool) -> Result<Owned, String> {
         let bytes: Arc<[u8]> = Arc::from(text.as_bytes());
         let mut formats: Vec<(String, Arc<[u8]>)> = TEXT_MIMES
@@ -656,6 +741,15 @@ impl LoopState {
             }
         }
         self.selection = offer;
+    }
+
+    fn on_primary(&mut self, offer: Option<Offer>) {
+        if let Some(old) = self.primary_selection.take() {
+            if offer.as_ref().map(Offer::id) != Some(old.id()) {
+                old.destroy();
+            }
+        }
+        self.primary_selection = offer;
     }
 }
 
@@ -842,8 +936,10 @@ macro_rules! data_control {
                     $device_mod::Event::Selection { id } => {
                         state.on_selection(id.map(Offer::$variant));
                     }
-                    // La sélection primaire (clic du milieu) ne sert pas ici.
-                    $device_mod::Event::PrimarySelection { id: Some(offer) } => offer.destroy(),
+                    // La sélection primaire (clic du milieu) : « Lire la sélection ».
+                    $device_mod::Event::PrimarySelection { id } => {
+                        state.on_primary(id.map(Offer::$variant));
+                    }
                     $device_mod::Event::Finished => {
                         device.destroy();
                         state.device = None;

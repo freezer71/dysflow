@@ -3,6 +3,7 @@
 //! Module pur : les sources réelles (UI Automation, Ctrl+C simulé, sélection
 //! primaire de Linux) l'implémentent ailleurs.
 
+pub mod linux;
 pub mod windows_copy;
 pub mod windows_uia;
 

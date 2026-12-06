@@ -26,6 +26,19 @@ pub const SAVE_LIMIT: usize = 64 * 1024 * 1024;
 /// Le temps maximal de la lecture de l'ancien contenu.
 pub const SAVE_DEADLINE: Duration = Duration::from_millis(800);
 
+/// Les types MIME qu'une lecture du texte demande, du meilleur au moins bon.
+pub const READ_MIMES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+/// Le temps maximal de la lecture d'un texte (la sélection de « Lire la
+/// sélection ») : un propriétaire qui ne répond pas ne retient pas la capture.
+pub const READ_DEADLINE: Duration = Duration::from_millis(250);
+
+/// Le type de `READ_MIMES` à demander parmi ceux offerts ; `None` : pas de texte.
+pub fn text_mime(offered: &[String]) -> Option<&'static str> {
+    READ_MIMES
+        .into_iter()
+        .find(|mime| offered.iter().any(|o| o == mime))
+}
+
 /// Vrai si `WAYLAND_DISPLAY` (donné ici, lu ailleurs) nomme un compositeur :
 /// sans lui, rien ne tente de s'y connecter.
 pub fn wants_wayland(display: Option<&str>) -> bool {
@@ -245,6 +258,29 @@ pub fn active_class(json: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_takes_the_most_precise_text_offered() {
+        let offered = |mimes: &[&str]| mimes.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            text_mime(&offered(&[
+                "text/plain",
+                "UTF8_STRING",
+                "text/plain;charset=utf-8"
+            ])),
+            Some("text/plain;charset=utf-8")
+        );
+        assert_eq!(
+            text_mime(&offered(&["STRING", "text/plain", "UTF8_STRING"])),
+            Some("UTF8_STRING")
+        );
+        assert_eq!(
+            text_mime(&offered(&["image/png", "text/plain"])),
+            Some("text/plain")
+        );
+        assert_eq!(text_mime(&offered(&["image/png", "STRING"])), None);
+        assert_eq!(READ_DEADLINE, Duration::from_millis(250));
+    }
 
     fn s(x: &str) -> String {
         x.to_string()
