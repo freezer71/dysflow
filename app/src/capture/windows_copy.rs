@@ -2,7 +2,9 @@
 //! quand UI Automation ne sait pas lire. L'ancien contenu du presse-papiers
 //! est gardé avant, puis remis avec les marques transitoires de
 //! `windows_paste` (hors de l'historique et du nuage), si personne d'autre
-//! n'a écrit depuis la copie.
+//! n'a écrit depuis la copie. Une copie arrivée après `COPY_WAIT` n'est pas
+//! lue : l'attente se poursuit jusqu'à `LATE_WAIT`, sur le même appel, pour
+//! remettre l'ancien contenu si elle arrive.
 //!
 //! Les règles s'essaient sur tous les systèmes ; le reste est sous
 //! `cfg(windows)`.
@@ -18,6 +20,33 @@ use std::time::Duration;
 pub const COPY_WAIT: Duration = Duration::from_millis(250);
 /// Le pas de cette attente.
 pub const COPY_POLL: Duration = Duration::from_millis(10);
+/// L'attente au plus d'une copie tardive, depuis Ctrl+C : arrivée entre
+/// `COPY_WAIT` et elle, la copie n'est pas lue, mais l'ancien contenu est
+/// remis. Au-delà, plus personne ne regarde.
+pub const LATE_WAIT: Duration = Duration::from_millis(1500);
+
+/// Ce que fait la copie, d'après le compteur du presse-papiers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AfterWait {
+    /// La copie est venue à temps : elle se lit, puis l'ancien contenu
+    /// revient.
+    Read,
+    /// Venue en retard : pas lue (elle n'est peut-être pas la sélection),
+    /// l'ancien contenu revient ; la source ne sait pas.
+    PutBackLate,
+    /// Jamais venue : rien à remettre ; la source ne sait pas.
+    Nothing,
+}
+
+/// `seen_at_deadline` : le compteur a changé avant `COPY_WAIT` ;
+/// `late_seen` : il a changé ensuite, avant `LATE_WAIT`.
+pub fn after_wait(seen_at_deadline: bool, late_seen: bool) -> AfterWait {
+    match (seen_at_deadline, late_seen) {
+        (true, _) => AfterWait::Read,
+        (false, true) => AfterWait::PutBackLate,
+        (false, false) => AfterWait::Nothing,
+    }
+}
 
 /// Ce que le presse-papiers a montré après Ctrl+C.
 #[derive(Clone, PartialEq, Debug)]
@@ -119,8 +148,26 @@ mod system {
             eprintln!("dysflow: lire : le raccourci de copie n'a pas pu partir ({why})");
             return CaptureOutcome::Unsupported;
         }
-        if !changed_since(before) {
-            return copy_outcome(Seen::Unchanged);
+        let seen = changed_since(before, COPY_WAIT);
+        // Pas à temps : la copie peut encore venir et prendre la place de
+        // l'ancien contenu ; elle est guettée jusqu'à `LATE_WAIT`.
+        let late = !seen && changed_since(before, LATE_WAIT - COPY_WAIT);
+        match after_wait(seen, late) {
+            AfterWait::Read => {}
+            AfterWait::Nothing => return copy_outcome(Seen::Unchanged),
+            AfterWait::PutBackLate => {
+                let Some(open) = open_patiently(&board) else {
+                    eprintln!("dysflow: lire : Ctrl+C : copie tardive, presse-papiers non remis");
+                    return copy_outcome(Seen::Unchanged);
+                };
+                // SAFETY : aucun argument.
+                let at_copy = unsafe { GetClipboardSequenceNumber() };
+                drop(open);
+                if put_back(&board, at_copy, &saved) {
+                    eprintln!("dysflow: lire : Ctrl+C : copie tardive, presse-papiers remis");
+                }
+                return copy_outcome(Seen::Unchanged);
+            }
         }
         let Some(open) = open_patiently(&board) else {
             eprintln!("dysflow: lire : Ctrl+C : presse-papiers non remis");
@@ -141,10 +188,10 @@ mod system {
         board.open().or_else(|| board.open())
     }
 
-    /// Attend, `COPY_WAIT` au plus, que le compteur du presse-papiers
-    /// quitte `before`.
-    fn changed_since(before: u32) -> bool {
-        let deadline = std::time::Instant::now() + COPY_WAIT;
+    /// Attend, `wait` au plus, que le compteur du presse-papiers quitte
+    /// `before`.
+    fn changed_since(before: u32, wait: Duration) -> bool {
+        let deadline = std::time::Instant::now() + wait;
         loop {
             // SAFETY : aucun argument.
             if unsafe { GetClipboardSequenceNumber() } != before {
@@ -160,23 +207,24 @@ mod system {
     /// Remet l'ancien contenu, marqué transitoire, si personne n'a écrit
     /// depuis la copie lue (`at_copy`). Le compteur est relu presse-papiers
     /// ouvert : rien ne peut s'écrire entre la vérification et la remise.
-    fn put_back(board: &Board, at_copy: u32, saved: &Restore) {
+    /// Vrai si l'ancien contenu est remis.
+    fn put_back(board: &Board, at_copy: u32, saved: &Restore) -> bool {
         let formats = match saved {
             // Écarté avant Ctrl+C (`may_copy`).
-            Restore::Leave => return,
+            Restore::Leave => return false,
             Restore::Nothing => &[][..],
             Restore::Formats(formats) => &formats[..],
         };
         let Some(open) = open_patiently(board) else {
             eprintln!("dysflow: lire : Ctrl+C : presse-papiers non remis");
-            return;
+            return false;
         };
         // SAFETY : aucun argument.
         if !restore_after_copy(at_copy, unsafe { GetClipboardSequenceNumber() }) {
-            return;
+            return false;
         }
         if open.empty().is_err() {
-            return;
+            return false;
         }
         for (format, bytes) in formats {
             let _ = open.set(*format, bytes);
@@ -184,6 +232,7 @@ mod system {
         if !formats.is_empty() {
             open.mark_transient();
         }
+        true
     }
 }
 
@@ -210,6 +259,16 @@ mod tests {
             copy_outcome(Seen::Copied(Some("Salut".into()))),
             CaptureOutcome::Text("Salut".into())
         );
+    }
+
+    #[test]
+    fn a_late_copy_is_put_back_never_read() {
+        assert_eq!(after_wait(true, false), AfterWait::Read);
+        assert_eq!(after_wait(false, true), AfterWait::PutBackLate);
+        assert_eq!(after_wait(false, false), AfterWait::Nothing);
+        // L'attente tardive suit l'attente de la copie, sur le même appel.
+        assert!(LATE_WAIT > COPY_WAIT);
+        assert_eq!(LATE_WAIT, Duration::from_millis(1500));
     }
 
     #[test]
