@@ -97,6 +97,48 @@ fn error_of(text: &str) -> MicError {
     }
 }
 
+/// Ce qu'une écoute a entendu, pour le journal : le nombre d'échantillons
+/// (16 kHz), la crête et le niveau moyen en dBFS. Un micro coupé par
+/// Windows (« Confidentialité › Micro ») ouvre sans erreur et ne donne que
+/// des zéros : cette ligne le montre.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Heard {
+    pub samples: u64,
+    pub peak: f32,
+    pub squares: f64,
+}
+
+impl Heard {
+    pub fn add(&mut self, chunk: &[f32]) {
+        self.samples += chunk.len() as u64;
+        for &s in chunk {
+            self.peak = self.peak.max(s.abs());
+            self.squares += f64::from(s) * f64::from(s);
+        }
+    }
+
+    pub fn line(&self) -> String {
+        let db = |v: f64| {
+            if v > 0.0 {
+                format!("{:.0} dBFS", 20.0 * v.log10())
+            } else {
+                "silence total".to_string()
+            }
+        };
+        let rms = if self.samples == 0 {
+            0.0
+        } else {
+            (self.squares / self.samples as f64).sqrt()
+        };
+        format!(
+            "micro : {:.1} s entendues, crête {}, moyenne {}",
+            self.samples as f64 / 16_000.0,
+            db(f64::from(self.peak)),
+            db(rms)
+        )
+    }
+}
+
 /// Le micro du système : `cpal` sous Linux et Windows ; ailleurs, aucun.
 pub struct SystemMicrophone;
 
@@ -119,7 +161,7 @@ impl Microphone for SystemMicrophone {
 #[cfg(any(target_os = "linux", windows))]
 mod system {
     use super::{
-        choose_device, error_of, stream_failure, Capture, MicError, MicErrorSink, MicSink,
+        choose_device, error_of, stream_failure, Capture, Heard, MicError, MicErrorSink, MicSink,
         Microphone, SystemMicrophone,
     };
     use crate::dictation::audio::Downsampler;
@@ -185,11 +227,14 @@ mod system {
         let thread = std::thread::Builder::new()
             .name("dysflow-micro".into())
             .spawn(move || match start(name, sink, errors) {
-                Ok(stream) => {
+                Ok((stream, heard)) => {
                     let _ = ready.send(Ok(()));
                     // Rend la main quand l'écoute est lâchée (le canal se ferme).
                     let _ = ended.recv();
                     drop(stream);
+                    if let Ok(heard) = heard.lock() {
+                        eprintln!("dysflow: {}", heard.line());
+                    }
                 }
                 Err(e) => {
                     let _ = ready.send(Err(e));
@@ -209,7 +254,11 @@ mod system {
         }
     }
 
-    fn start(name: Option<String>, sink: Sink, errors: Errors) -> Result<Stream, MicError> {
+    fn start(
+        name: Option<String>,
+        sink: Sink,
+        errors: Errors,
+    ) -> Result<(Stream, Arc<Mutex<Heard>>), MicError> {
         let host = cpal::default_host();
         let device = match name {
             Some(wanted) => host
@@ -230,7 +279,13 @@ mod system {
             return Err(MicError::Failed(format!("{rate} Hz, {channels} channels")));
         }
         let format = supported.sample_format();
+        eprintln!(
+            "dysflow: micro : « {} », {rate} Hz, {channels} canaux, {format:?}",
+            device.name().unwrap_or_default()
+        );
         let config: StreamConfig = supported.into();
+        let heard: Arc<Mutex<Heard>> = Arc::default();
+        let counted = Arc::clone(&heard);
         let mut down = Downsampler::new(rate, channels);
         // Le micro parti en pleine dictée : relayé au contrôleur
         // (`Input::MicFailed`), sans quoi la dictée resterait muette. Les
@@ -257,6 +312,9 @@ mod system {
             let out = down.push(interleaved);
             if out.is_empty() {
                 return;
+            }
+            if let Ok(mut heard) = counted.try_lock() {
+                heard.add(&out);
             }
             // Jamais d'attente sur le fil de rappel : un morceau perdu vaut
             // mieux qu'un rappel bloqué.
@@ -302,7 +360,7 @@ mod system {
         };
         let stream = built.map_err(|e| error_of(&e.to_string()))?;
         stream.play().map_err(|e| error_of(&e.to_string()))?;
-        Ok(stream)
+        Ok((stream, heard))
     }
 }
 
@@ -310,6 +368,26 @@ mod system {
 mod tests {
     use super::*;
     use dysflow::i18n::{with_ui_lang, UiLang};
+
+    #[test]
+    fn what_was_heard_is_said_in_seconds_and_decibels() {
+        let mut heard = Heard::default();
+        assert_eq!(
+            heard.line(),
+            "micro : 0.0 s entendues, crête silence total, moyenne silence total"
+        );
+        heard.add(&[0.0; 16_000]);
+        assert_eq!(
+            heard.line(),
+            "micro : 1.0 s entendues, crête silence total, moyenne silence total"
+        );
+        let mut heard = Heard::default();
+        heard.add(&[0.5, -0.5, 0.5, -0.5]);
+        assert_eq!(
+            heard.line(),
+            "micro : 0.0 s entendues, crête -6 dBFS, moyenne -6 dBFS"
+        );
+    }
 
     #[test]
     fn a_chosen_microphone_is_used_while_it_is_plugged_in() {
