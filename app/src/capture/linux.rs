@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::capture::{CaptureChain, CaptureOutcome, TextSource};
+use crate::dictation::wayland::rules::SECRET_HINT;
 
 /// La réponse d'une lecture de la primaire : texte non blanc → `Text` ;
 /// vide ou illisible → `Unsupported` (la suite : le presse-papiers).
@@ -27,6 +28,12 @@ pub fn primary_outcome(text: Option<String>) -> CaptureOutcome {
         Some(text) if !text.trim().is_empty() => CaptureOutcome::Text(text),
         _ => CaptureOutcome::Unsupported,
     }
+}
+
+/// Le presse-papiers Wayland est-il marqué secret ? `hint` : la valeur de
+/// `x-kde-passwordManagerHint` offerte (KeePassXC, KDE), lue si offerte.
+pub fn wayland_secret(hint: Option<&[u8]>) -> bool {
+    hint.is_some_and(|value| value.trim_ascii() == SECRET_HINT.1)
 }
 
 /// Comment cette session lit la sélection.
@@ -122,7 +129,7 @@ impl TextSource for X11Primary {
 }
 
 #[cfg(target_os = "linux")]
-pub use wayland::{clipboard_text, probe_data_control};
+pub use wayland::{clipboard_is_secret, clipboard_text, probe_data_control};
 
 #[cfg(target_os = "linux")]
 mod wayland {
@@ -168,6 +175,19 @@ mod wayland {
     /// data-control, sans texte, ou blanc. Bloquant.
     pub fn clipboard_text() -> Option<String> {
         read(Selection::Clipboard).filter(|text| !text.trim().is_empty())
+    }
+
+    /// Le presse-papiers est-il marqué secret (`wayland_secret`) ? Par une
+    /// connexion ouverte pour l'occasion, puis fermée ; faux sans
+    /// data-control (X11, GNOME), où aucune marque ne se lit. Bloquant.
+    pub fn clipboard_is_secret() -> bool {
+        if !DATA_CONTROL.load(Ordering::SeqCst) {
+            return false;
+        }
+        let Ok(clipboard) = Clipboard::open() else {
+            return false;
+        };
+        super::wayland_secret(clipboard.secret_hint().as_deref())
     }
 }
 
@@ -315,6 +335,14 @@ mod tests {
             linux_capture(false, false),
             LinuxCapture::AfterFocus
         ));
+    }
+
+    #[test]
+    fn a_password_manager_hint_is_a_secret() {
+        assert!(wayland_secret(Some(b"secret")));
+        assert!(wayland_secret(Some(b"secret\n")));
+        assert!(!wayland_secret(Some(b"")));
+        assert!(!wayland_secret(None));
     }
 
     #[test]

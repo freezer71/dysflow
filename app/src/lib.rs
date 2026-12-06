@@ -463,6 +463,11 @@ pub fn run(launch: Launch) {
                         cx,
                     );
                 }
+                // Sans sélection, le raccourci ne lit pas un presse-papiers
+                // marqué secret (un gestionnaire de mots de passe). Ici
+                // seulement : les essais ne touchent pas au vrai.
+                #[cfg(any(target_os = "linux", windows))]
+                shell.set_clipboard_secret(capture::system_clipboard_is_secret);
                 // Hyprland ignore la réduction : « Afficher / masquer le
                 // lecteur » n'y fait qu'afficher.
                 #[cfg(target_os = "linux")]

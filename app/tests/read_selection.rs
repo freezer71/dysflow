@@ -207,6 +207,39 @@ fn an_empty_clipboard_says_what_to_do(cx: &mut TestAppContext) {
     assert!(identity(&session).is_none(), "aucun document ouvert");
 }
 
+/// Rien de sélectionné, un mot de passe copié depuis un gestionnaire :
+/// le raccourci ne l'ouvre pas, ne le lit pas, et le dit.
+#[gpui::test]
+fn a_secret_clipboard_is_refused_without_a_selection(cx: &mut TestAppContext) {
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let shell = shell_with(cx, Arc::clone(&session), TrayStatus::Shown);
+    let read = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&read);
+    shell.update(cx, |s, _| {
+        s.set_capture(chain(Fixed::new(CaptureOutcome::NoSelection)));
+        s.set_clipboard_secret(|| true);
+        s.set_on_reader_opened(move |main, cx| {
+            let counted = Arc::clone(&counted);
+            main.update(cx, |m, _| {
+                m.set_clipboard(move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Ok("motdepasse".into())
+                })
+            })
+        });
+    });
+    shell.update(cx, |s, cx| s.read_selection(cx));
+    cx.run_until_parked();
+    assert_eq!(reader_message(&shell, cx), "Champ sécurisé : rien n'est lu");
+    assert_eq!(
+        read.load(Ordering::SeqCst),
+        0,
+        "le presse-papiers n'est pas lu"
+    );
+    assert!(identity(&session).is_none(), "aucun document ouvert");
+}
+
 #[gpui::test]
 fn a_copied_text_opens_and_plays_when_nothing_is_selected(cx: &mut TestAppContext) {
     let session = session();

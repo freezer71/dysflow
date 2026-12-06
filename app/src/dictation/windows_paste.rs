@@ -324,6 +324,15 @@ pub(crate) mod system {
         }
     }
 
+    /// Le format de la marque de Dysflow, posée avec les marques
+    /// transitoires : elles sont alors les siennes (une remise, un texte de
+    /// la dictée), pas celles d'un gestionnaire de mots de passe. 0 si
+    /// Windows refuse de l'enregistrer.
+    pub(crate) fn own_mark() -> u32 {
+        // SAFETY : un nom terminé par un NUL.
+        unsafe { RegisterClipboardFormatW(w!("DysflowTransient")) }
+    }
+
     /// Une fenêtre à messages seule (jamais montrée) : le presse-papiers
     /// veut un propriétaire pour qu'on y écrive.
     pub(crate) struct Board {
@@ -387,7 +396,7 @@ pub(crate) mod system {
                 unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
             open.set(CF_UNICODETEXT, bytes)?;
             if transient {
-                open.mark_transient();
+                open.mark_transient(true);
             }
             Ok(())
         }
@@ -436,8 +445,10 @@ pub(crate) mod system {
 
         /// Les marques de Windows qui tiennent le contenu posé hors de
         /// l'historique et du nuage : « ne pas surveiller », « pas dans
-        /// l'historique », « pas dans le nuage » (un DWORD à 0).
-        pub(crate) fn mark_transient(&self) {
+        /// l'historique », « pas dans le nuage » (un DWORD à 0) ; avec
+        /// `own`, la marque de Dysflow (`own_mark`), qui les dit siennes
+        /// (jamais sur un secret remis : il resterait lu comme le nôtre).
+        pub(crate) fn mark_transient(&self, own: bool) {
             for name in [
                 w!("ExcludeClipboardContentFromMonitorProcessing"),
                 w!("CanIncludeInClipboardHistory"),
@@ -448,6 +459,10 @@ pub(crate) mod system {
                 if format != 0 {
                     let _ = self.set(format, &0u32.to_le_bytes());
                 }
+            }
+            let mark = own_mark();
+            if own && mark != 0 {
+                let _ = self.set(mark, &[0]);
             }
         }
 

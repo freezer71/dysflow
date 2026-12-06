@@ -113,7 +113,13 @@ enum Order {
         transient: bool,
         reply: mpsc::SyncSender<Result<Owned, String>>,
     },
-    ReadText(Selection, mpsc::SyncSender<Option<String>>),
+    /// Les octets du type que `pick` choisit parmi ceux offerts par
+    /// `selection`.
+    Read {
+        selection: Selection,
+        pick: fn(&[String]) -> Option<&'static str>,
+        reply: mpsc::SyncSender<Option<Vec<u8>>>,
+    },
     Restore {
         restore: Restore,
         owned: Owned,
@@ -269,8 +275,33 @@ impl Clipboard {
     /// répond pas ne retient pas l'appelant. `None` : pas de sélection, pas
     /// de texte, lecture incomplète, ou pas de primaire ici. Bloquant.
     pub fn read_text(&self, selection: Selection) -> Option<String> {
-        self.ask(|reply| Order::ReadText(selection, reply))
-            .flatten()
+        self.read(selection, text_mime)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// La valeur de `SECRET_HINT` offerte par le presse-papiers (un
+    /// gestionnaire de mots de passe l'offre, valant `secret`) ; `None` si
+    /// elle n'est pas offerte. Bloquant.
+    pub fn secret_hint(&self) -> Option<Vec<u8>> {
+        self.read(Selection::Clipboard, |offered| {
+            offered
+                .iter()
+                .any(|mime| mime == SECRET_HINT.0)
+                .then_some(SECRET_HINT.0)
+        })
+    }
+
+    fn read(
+        &self,
+        selection: Selection,
+        pick: fn(&[String]) -> Option<&'static str>,
+    ) -> Option<Vec<u8>> {
+        self.ask(|reply| Order::Read {
+            selection,
+            pick,
+            reply,
+        })
+        .flatten()
     }
 
     /// Vrai si le compositeur porte la sélection primaire par data-control
@@ -512,7 +543,11 @@ impl LoopState {
             } => {
                 let _ = reply.send(self.set_text(&text, transient));
             }
-            Order::ReadText(selection, reply) => self.read_text(selection, reply),
+            Order::Read {
+                selection,
+                pick,
+                reply,
+            } => self.read(selection, pick, reply),
             Order::Restore {
                 restore,
                 owned,
@@ -618,9 +653,15 @@ impl LoopState {
         }
     }
 
-    /// Demande le texte de `selection` et le lit sur un petit fil : la boucle
-    /// ne bloque pas, et sert nos propres sources pendant ce temps.
-    fn read_text(&mut self, selection: Selection, reply: mpsc::SyncSender<Option<String>>) {
+    /// Demande le type que `pick` choisit (le texte, l'indice secret) dans
+    /// `selection` et le lit sur un petit fil : la boucle ne bloque pas, et
+    /// sert nos propres sources pendant ce temps.
+    fn read(
+        &mut self,
+        selection: Selection,
+        pick: fn(&[String]) -> Option<&'static str>,
+        reply: mpsc::SyncSender<Option<Vec<u8>>>,
+    ) {
         let offer = match selection {
             Selection::Clipboard => &self.selection,
             Selection::Primary => &self.primary_selection,
@@ -629,7 +670,7 @@ impl LoopState {
             let _ = reply.send(None);
             return;
         };
-        let Some(mime) = text_mime(&offer.mimes()) else {
+        let Some(mime) = pick(&offer.mimes()) else {
             let _ = reply.send(None);
             return;
         };
@@ -651,11 +692,11 @@ impl LoopState {
                     READ_DEADLINE,
                     SAVE_LIMIT,
                 );
-                let text = match read.into_iter().next() {
-                    Some((_, Ok(bytes))) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+                let bytes = match read.into_iter().next() {
+                    Some((_, Ok(bytes))) => Some(bytes),
                     _ => None,
                 };
-                let _ = reply.send(text);
+                let _ = reply.send(bytes);
             });
     }
 

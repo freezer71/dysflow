@@ -18,7 +18,7 @@ use gpui::{
 
 use crate::autostart::{self, LoginItem};
 use crate::capture::linux::primary_outcome;
-use crate::capture::{read_step, CaptureChain, CaptureOutcome, ReadStep};
+use crate::capture::{guard_clipboard, read_step, CaptureChain, CaptureOutcome, ReadStep};
 use crate::dictation::controller::{DictationController, PillPlatform};
 use crate::dictation::engine::DictationEngine;
 use crate::dictation::mic::Microphone;
@@ -169,6 +169,10 @@ pub struct AppShell {
     capture: Option<Arc<CaptureChain>>,
     /// Une capture court : un second appui est ignoré.
     capturing: bool,
+    /// Le presse-papiers est-il marqué secret (`set_clipboard_secret`) ?
+    /// Demandé hors du fil de l'interface, avant que le raccourci ne le
+    /// lise ; faux par défaut (les essais, le Mac).
+    clipboard_secret: fn() -> bool,
     /// Lire une fois le lecteur devant (GNOME, `set_after_focus`).
     after_focus: bool,
     /// Lit la sélection primaire, sur le fil de l'interface : celle de GPUI
@@ -245,6 +249,7 @@ impl AppShell {
             on_reader_opened: None,
             capture: None,
             capturing: false,
+            clipboard_secret: || false,
             after_focus: false,
             primary: Box::new(system_primary),
             focus_seen: None,
@@ -351,6 +356,14 @@ impl AppShell {
         self.can_minimize = on;
     }
 
+    /// La vue du presse-papiers marqué secret de ce système
+    /// (`capture::system_clipboard_is_secret`), ou sa doublure : demandée sur
+    /// l'exécuteur d'arrière-plan quand le raccourci va lire le
+    /// presse-papiers. Le bouton Coller du lecteur ne la consulte pas.
+    pub fn set_clipboard_secret(&mut self, secret: fn() -> bool) {
+        self.clipboard_secret = secret;
+    }
+
     /// Une capture de la sélection est en cours.
     pub fn capture_busy(&self) -> bool {
         self.capturing
@@ -358,8 +371,8 @@ impl AppShell {
 
     /// « Lire la sélection » : la chaîne de capture tourne sur l'exécuteur
     /// d'arrière-plan (elle bloque), puis le lecteur s'ouvre sur le texte,
-    /// sur le presse-papiers, ou dit pourquoi rien n'est lu. Un appui
-    /// pendant une capture est ignoré.
+    /// sur le presse-papiers (sauf marqué secret : `guard_clipboard`), ou dit
+    /// pourquoi rien n'est lu. Un appui pendant une capture est ignoré.
     pub fn read_selection(&mut self, cx: &mut Context<Self>) -> Answer {
         if self.capturing {
             return Answer::Ok;
@@ -369,17 +382,31 @@ impl AppShell {
         }
         self.capturing = true;
         let chain = self.capture.clone();
+        let secret = self.clipboard_secret;
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let Some(chain) = chain else {
-                        return CaptureOutcome::Unsupported;
-                    };
                     // Une source qui panique ne doit pas laisser `capturing`
                     // vrai pour toujours : la panne retombe sur le
                     // presse-papiers.
-                    let captured = std::panic::catch_unwind(AssertUnwindSafe(|| chain.capture()));
+                    let captured = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        let outcome = match chain {
+                            Some(chain) => chain.capture(),
+                            None => CaptureOutcome::Unsupported,
+                        };
+                        // Sans sélection, le presse-papiers : un mot de
+                        // passe copié n'est ni ouvert ni lu.
+                        guard_clipboard(outcome, || {
+                            let marked = secret();
+                            if marked {
+                                eprintln!(
+                                    "dysflow: lire : presse-papiers marqué secret : rien n'est lu"
+                                );
+                            }
+                            marked
+                        })
+                    }));
                     captured.unwrap_or_else(|_| {
                         eprintln!("dysflow: lire : panne de la capture");
                         CaptureOutcome::Unsupported

@@ -98,6 +98,36 @@ pub fn read_step(outcome: CaptureOutcome) -> ReadStep {
     }
 }
 
+/// Sans sélection, « Lire la sélection » lit le presse-papiers : marqué
+/// secret (`secret`, un gestionnaire de mots de passe), il n'est pas lu.
+/// `secret` n'est demandé que si le presse-papiers allait être lu.
+pub fn guard_clipboard(outcome: CaptureOutcome, secret: impl FnOnce() -> bool) -> CaptureOutcome {
+    let reads_clipboard = matches!(outcome, CaptureOutcome::NoSelection | CaptureOutcome::Unsupported);
+    if reads_clipboard && secret() {
+        return CaptureOutcome::Veto(Veto::Secure);
+    }
+    outcome
+}
+
+/// Le presse-papiers de ce système est-il marqué secret ? Windows : les
+/// marques d'un gestionnaire de mots de passe ; Wayland avec data-control :
+/// `x-kde-passwordManagerHint` ; X11 et ailleurs : aucune marque, faux.
+/// Bloquant : sur l'exécuteur d'arrière-plan.
+pub fn system_clipboard_is_secret() -> bool {
+    #[cfg(windows)]
+    {
+        windows_copy::clipboard_is_secret()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::clipboard_is_secret()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
 pub fn secure_text() -> &'static str {
     dysflow::tr!("Secure field: nothing is read", "Champ sécurisé : rien n'est lu")
 }
@@ -182,6 +212,18 @@ mod tests {
             assert_eq!(nothing_text(), "Select or copy some text");
         });
         with_ui_lang(UiLang::Fr, || assert_eq!(nothing_text(), "Sélectionnez ou copiez du texte"));
+    }
+
+    #[test]
+    fn a_secret_clipboard_is_never_read_by_the_shortcut() {
+        for fallback in [CaptureOutcome::NoSelection, CaptureOutcome::Unsupported] {
+            assert_eq!(guard_clipboard(fallback.clone(), || true), CaptureOutcome::Veto(Veto::Secure));
+            assert_eq!(guard_clipboard(fallback.clone(), || false), fallback);
+        }
+        // Une réponse qui ne lit pas le presse-papiers ne le regarde pas.
+        for answer in [CaptureOutcome::Text("t".into()), CaptureOutcome::Veto(Veto::OwnApp)] {
+            assert_eq!(guard_clipboard(answer.clone(), || panic!("regardé")), answer);
+        }
     }
 
     #[test]

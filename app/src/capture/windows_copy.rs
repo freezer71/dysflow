@@ -78,6 +78,20 @@ pub fn may_copy(saved: &Restore) -> bool {
     !matches!(saved, Restore::Leave)
 }
 
+/// Le presse-papiers est-il marqué secret (un gestionnaire de mots de
+/// passe) ? `excluded` : « ne pas surveiller »
+/// (`ExcludeClipboardContentFromMonitorProcessing`) est posé ; `history` :
+/// les octets de `CanIncludeInClipboardHistory`, s'il est posé (un DWORD à 0
+/// le tient hors de l'historique). `own` : la marque de Dysflow est là, ces
+/// marques sont les siennes (une remise, un texte transitoire), pas celles
+/// d'un secret.
+pub fn windows_secret(own: bool, excluded: bool, history: Option<&[u8]>) -> bool {
+    let kept_out = history
+        .and_then(|bytes| bytes.first_chunk::<4>())
+        .is_some_and(|dword| u32::from_le_bytes(*dword) == 0);
+    !own && (excluded || kept_out)
+}
+
 /// Le texte de `CF_UNICODETEXT` : de l'UTF-16 jusqu'au premier NUL.
 pub fn utf16_text(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
@@ -91,7 +105,7 @@ pub fn utf16_text(bytes: &[u8]) -> String {
 }
 
 #[cfg(windows)]
-pub use system::CtrlC;
+pub use system::{clipboard_is_secret, CtrlC};
 
 #[cfg(windows)]
 mod system {
@@ -99,10 +113,60 @@ mod system {
     use crate::capture::{TextSource, Veto};
     use crate::dictation::system::foreground_is_own;
     use crate::dictation::windows_paste::system::{
-        key_down, send_keys, wait_for_release, Board, Open,
+        key_down, own_mark, send_keys, wait_for_release, Board, Open,
     };
     use crate::dictation::windows_paste::{ctrl_chord, CF_UNICODETEXT, VK_C, VK_CONTROL};
-    use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    use windows_sys::core::w;
+    use windows_sys::Win32::System::DataExchange::{
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, RegisterClipboardFormatW,
+    };
+
+    /// Le presse-papiers porte-t-il les marques d'un gestionnaire de mots
+    /// de passe (`windows_secret`) ? Les formats se voient sans l'ouvrir ;
+    /// il n'est ouvert que pour lire `CanIncludeInClipboardHistory`.
+    pub fn clipboard_is_secret() -> bool {
+        let available = |format: u32| {
+            // SAFETY : aucun pointeur ; un format inconnu rend 0.
+            format != 0 && unsafe { IsClipboardFormatAvailable(format) } != 0
+        };
+        let (excluded, history) = marks();
+        let own = available(own_mark());
+        let excluded = available(excluded);
+        if own || excluded || !available(history) {
+            return windows_secret(own, excluded, None);
+        }
+        let bytes = Board::new().and_then(|board| board.open().and_then(|open| open.read(history)));
+        windows_secret(own, excluded, bytes.as_deref())
+    }
+
+    /// Les formats « ne pas surveiller » et « pas dans l'historique » (0 si
+    /// Windows refuse de les enregistrer).
+    fn marks() -> (u32, u32) {
+        // SAFETY : des noms terminés par un NUL.
+        unsafe {
+            (
+                RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")),
+                RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")),
+            )
+        }
+    }
+
+    /// L'ancien contenu gardé portait-il les marques d'un secret ? Remis, il
+    /// les garde, sans la marque de Dysflow.
+    fn saved_is_secret(formats: &[(u32, Vec<u8>)]) -> bool {
+        let (excluded, history) = marks();
+        let find = |format: u32| {
+            formats
+                .iter()
+                .find(|(saved, _)| format != 0 && *saved == format)
+                .map(|(_, bytes)| bytes.as_slice())
+        };
+        windows_secret(
+            find(own_mark()).is_some(),
+            find(excluded).is_some(),
+            find(history),
+        )
+    }
 
     /// Ctrl+C simulé, sur le fil de l'appel (bloquant, comme le veut
     /// `TextSource`).
@@ -230,7 +294,7 @@ mod system {
             let _ = open.set(*format, bytes);
         }
         if !formats.is_empty() {
-            open.mark_transient();
+            open.mark_transient(!saved_is_secret(formats));
         }
         true
     }
@@ -275,6 +339,18 @@ mod tests {
     fn the_clipboard_comes_back_only_if_nobody_wrote_after_the_copy() {
         assert!(restore_after_copy(41, 41));
         assert!(!restore_after_copy(41, 42));
+    }
+
+    #[test]
+    fn a_password_manager_mark_is_a_secret_but_ours_is_not() {
+        assert!(windows_secret(false, true, None));
+        assert!(windows_secret(false, false, Some(&0u32.to_le_bytes())));
+        assert!(!windows_secret(false, false, Some(&1u32.to_le_bytes())));
+        assert!(!windows_secret(false, false, None));
+        // Un DWORD tronqué ne dit rien.
+        assert!(!windows_secret(false, false, Some(&[0, 0])));
+        // Nos marques transitoires (une remise après Ctrl+C) : pas un secret.
+        assert!(!windows_secret(true, true, Some(&0u32.to_le_bytes())));
     }
 
     #[test]
