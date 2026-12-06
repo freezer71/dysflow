@@ -3,6 +3,7 @@
 //! `AppShell` reçoit les ordres de l'instance unique et les actions de
 //! l'icône, et passe les demandes de dictée à `DictationRequests`.
 
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
@@ -313,10 +314,17 @@ impl AppShell {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    match chain {
-                        Some(chain) => chain.capture(),
-                        None => CaptureOutcome::Unsupported,
-                    }
+                    let Some(chain) = chain else {
+                        return CaptureOutcome::Unsupported;
+                    };
+                    // Une source qui panique ne doit pas laisser `capturing`
+                    // vrai pour toujours : la panne retombe sur le
+                    // presse-papiers.
+                    let captured = std::panic::catch_unwind(AssertUnwindSafe(|| chain.capture()));
+                    captured.unwrap_or_else(|_| {
+                        eprintln!("dysflow: lire : panne de la capture");
+                        CaptureOutcome::Unsupported
+                    })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -331,13 +339,10 @@ impl AppShell {
     fn captured(&mut self, step: ReadStep, cx: &mut Context<Self>) {
         match step {
             ReadStep::Open(text) => {
-                self.session.send(Request::OpenText {
-                    markdown: text,
-                    source: "selection".into(),
-                });
-                self.session.send(Request::Command(Command::Play));
                 // Personne à qui répondre : l'erreur ne peut que se perdre.
-                let _ = self.show_reader(None, cx);
+                if let Ok(main) = self.show_reader(None, cx) {
+                    main.update(cx, |m, cx| m.read_text(text, "selection", cx));
+                }
             }
             ReadStep::Clipboard => {
                 if let Ok(main) = self.show_reader(None, cx) {

@@ -619,6 +619,18 @@ impl MainWindow {
         self.paste_then(false, cx);
     }
 
+    /// Ouvre `markdown` (venu de `source`) et le lit aussitôt. Une
+    /// modification en cours s'applique d'abord : sans quoi le nouveau
+    /// document la ferait oublier (`sync`).
+    pub fn read_text(&mut self, markdown: String, source: &str, cx: &mut Context<Self>) {
+        self.apply_editing(cx);
+        self.session.send(Request::OpenText {
+            markdown,
+            source: source.into(),
+        });
+        self.session.send(Request::Command(Command::Play));
+    }
+
     /// « Lire la sélection » sans sélection : le presse-papiers s'ouvre et
     /// se lit aussitôt (`Command::Play`). Vide, le lecteur dit quoi faire
     /// (`nothing_text`) au lieu de « Le presse-papiers est vide ».

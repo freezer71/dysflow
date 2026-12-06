@@ -265,3 +265,104 @@ fn toggle_hides_an_active_reader_and_pauses(cx: &mut TestAppContext) {
     assert_eq!(cx.windows().len(), 1, "aucune fenêtre fermée");
     assert!(shell.read_with(cx, |s, _| s.reader().is_some()));
 }
+
+/// Doublure : une source qui panique, et compte ses appels.
+struct Broken {
+    calls: AtomicUsize,
+}
+
+impl TextSource for Broken {
+    fn name(&self) -> &'static str {
+        "cassée"
+    }
+
+    fn outcome(&self) -> CaptureOutcome {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        panic!("panne simulée de la capture");
+    }
+}
+
+#[gpui::test]
+fn a_failing_capture_frees_the_next_press(cx: &mut TestAppContext) {
+    let shell = shell_with(cx, session(), TrayStatus::Shown);
+    let source = Arc::new(Broken {
+        calls: AtomicUsize::new(0),
+    });
+    shell.update(cx, |s, _| {
+        s.set_capture(chain(source.clone()));
+        // Une panne retombe sur le presse-papiers : jamais le vrai.
+        s.set_on_reader_opened(|main, cx| {
+            main.update(cx, |m, _| m.set_clipboard(|| Ok(String::new())))
+        });
+    });
+    shell.update(cx, |s, cx| s.read_selection(cx));
+    cx.run_until_parked();
+    assert!(
+        !shell.read_with(cx, |s, _| s.capture_busy()),
+        "la panne libère"
+    );
+    shell.update(cx, |s, cx| s.read_selection(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        source.calls.load(Ordering::SeqCst),
+        2,
+        "le second appui capture"
+    );
+    assert!(!shell.read_with(cx, |s, _| s.capture_busy()));
+}
+
+#[gpui::test]
+fn a_draft_being_edited_is_applied_before_the_selection_opens(cx: &mut TestAppContext) {
+    let session = session();
+    session.send(Request::OpenText {
+        markdown: "Un texte. À modifier.".into(),
+        source: "test".into(),
+    });
+    wait_for(&session, "le texte", |s| s.has_document && s.revision >= 1);
+    let shell = shell_with(cx, Arc::clone(&session), TrayStatus::Shown);
+    let source = Fixed::new(CaptureOutcome::Text("Bonjour à tous.".into()));
+    shell.update(cx, |s, _| s.set_capture(chain(source)));
+    let main = shell.update(cx, |s, cx| s.show_reader(None, cx)).unwrap();
+    let handle = cx.windows()[0];
+
+    // `e` : l'éditeur s'ouvre quand la vue a le document et que le lecteur
+    // a rendu le texte.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !main.read_with(cx, |m, _| m.editing()) {
+        assert!(Instant::now() < deadline, "l'éditeur ne s'ouvre pas");
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    main.update(cx, |m, cx| m.begin_editing(window, cx))
+                })
+                .unwrap()
+        });
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+    let editor = main.read_with(cx, |m, _| m.editor().clone());
+    cx.update(|cx| {
+        handle
+            .update(cx, |_, window, cx| {
+                editor.update(cx, |e, cx| e.set_text("Un texte modifié.", window, cx))
+            })
+            .unwrap()
+    });
+    let before = session.snapshot().revision;
+
+    shell.update(cx, |s, cx| s.read_selection(cx));
+    cx.run_until_parked();
+    // Deux ouvertures : le texte modifié, puis la sélection.
+    wait_for(&session, "la sélection après le brouillon", |s| {
+        s.revision >= before + 2 && s.playing
+    });
+    let opened = session
+        .ask(|r| r.text_markdown().map(str::to_string))
+        .flatten();
+    assert_eq!(opened.as_deref(), Some("Bonjour à tous."));
+    assert!(
+        !main.read_with(cx, |m, _| m.editing()),
+        "l'éditeur est fermé"
+    );
+}
