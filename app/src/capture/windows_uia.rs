@@ -56,7 +56,8 @@ mod system {
     };
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationTextPattern, UIA_TextPatternId,
+        CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationTextPattern,
+        UIA_TextPatternId,
     };
 
     /// Le délai d'UI Automation pour se connecter à l'app et pour chaque
@@ -115,8 +116,7 @@ mod system {
         // SAFETY : appels COM sur un fil dans l'appartement multithread ;
         // les objets rendus sont libérés à leur `Drop`, avant la fermeture.
         unsafe {
-            let automation: IUIAutomation =
-                logged(CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))?;
+            let automation = automation()?;
             with_timeouts(&automation);
             let element = logged(automation.GetFocusedElement())?;
             let own_process = logged(element.CurrentProcessId())
@@ -147,16 +147,35 @@ mod system {
         }
     }
 
+    /// L'objet d'UI Automation : `CUIAutomation8` d'abord, la seule
+    /// coclasse qui offre `IUIAutomation2` (les délais) ; `CUIAutomation`
+    /// si elle manque (avant Windows 8).
+    fn automation() -> Option<IUIAutomation> {
+        // SAFETY : création COM sur un fil dans l'appartement multithread.
+        unsafe {
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+                .map_err(|why| eprintln!("dysflow: lire : UIA : 0x{:08X}", why.code().0))
+                .ok()
+        }
+    }
+
     /// Une app gelée ne retient pas l'appui plus de `UIA_TIMEOUT_MS` par
-    /// échange (au lieu des ~20 s d'UI Automation). Sans `IUIAutomation2`
-    /// (avant Windows 8), les délais d'origine restent.
+    /// échange (au lieu des ~20 s d'UI Automation). Si les délais ne se
+    /// règlent pas, ceux d'origine restent, et le journal le dit une fois.
     fn with_timeouts(automation: &IUIAutomation) {
-        if let Ok(automation) = automation.cast::<IUIAutomation2>() {
-            // SAFETY : un objet COM vivant de ce fil.
-            unsafe {
-                let _ = logged(automation.SetConnectionTimeout(UIA_TIMEOUT_MS));
-                let _ = logged(automation.SetTransactionTimeout(UIA_TIMEOUT_MS));
-            }
+        // SAFETY : un objet COM vivant de ce fil.
+        let set = automation
+            .cast::<IUIAutomation2>()
+            .and_then(|automation| unsafe {
+                automation.SetConnectionTimeout(UIA_TIMEOUT_MS)?;
+                automation.SetTransactionTimeout(UIA_TIMEOUT_MS)
+            });
+        if let Err(why) = set {
+            eprintln!(
+                "dysflow: lire : UIA : délais non réglés (HRESULT 0x{:08X})",
+                why.code().0
+            );
         }
     }
 
