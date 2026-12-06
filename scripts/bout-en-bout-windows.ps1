@@ -7,6 +7,7 @@
 #   powershell -File scripts/bout-en-bout-windows.ps1 -App DOSSIER -Wav fr.wav -Out SORTIE
 #
 # Ce qui est vérifié, dans l'ordre :
+#   0. (dans chaque dictée) la pilule sans le cadre de Windows 11 ;
 #   1. le lancement : la fenêtre du lecteur s'ouvre, porte l'icône de Dysflow,
 #      et aucune autre fenêtre (pas de pilule) ne s'ouvre avec elle ;
 #   2. la roue : un vrai clic de souris sur le bouton « Réglages » (trouvé par
@@ -73,6 +74,15 @@ public static class Native {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, StringBuilder l);
+
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attribute, out int value, int size);
+
+    // Le cadre de Windows 11 (bordure, coins, ombre) est-il dessiné ?
+    // DWMWA_NCRENDERING_ENABLED (1).
+    public static bool FrameDrawn(IntPtr h) {
+        int on;
+        return DwmGetWindowAttribute(h, 1, out on, 4) == 0 && on != 0;
+    }
 
     // Le texte du Bloc-notes classique : son champ « Edit », par WM_GETTEXT.
     // null : pas de champ « Edit » (un autre Bloc-notes).
@@ -282,6 +292,9 @@ function Dictate([string] $label, [int] $speakSeconds) {
     Shoot "$label-pilule"
     Check "$label : Ctrl+Alt+D ouvre la pilule" ($null -ne $pill) (Describe-Windows $dysflow.Id)
     Check "$label : la pilule ne prend pas le clavier" ([Native]::GetForegroundWindow() -eq $notepadWindow)
+    if ($pill) {
+        Check "$label : la pilule n'a pas le cadre de Windows" (-not [Native]::FrameDrawn($pill))
+    }
 
     $started = Get-Date
     $nextShot = $started.AddSeconds(30)

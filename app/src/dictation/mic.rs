@@ -12,6 +12,10 @@ pub enum MicError {
     NoDevice,
     /// Toute autre raison, en clair.
     Failed(String),
+    /// Le micro s'ouvre mais ne donne que des zéros exacts : coupé par le
+    /// système (sous Windows, « Confidentialité › Micro » ou le micro
+    /// désactivé) ou par son bouton. Un vrai micro a toujours un bruit de fond.
+    Silent,
 }
 
 impl MicError {
@@ -26,6 +30,16 @@ impl MicError {
             MicError::NoDevice => {
                 dysflow::tr!("No microphone connected", "Aucun micro branché").to_string()
             }
+            MicError::Silent if cfg!(windows) => dysflow::tr!(
+                "The microphone gives no sound: check that it isn't muted (Windows Settings › Privacy › Microphone, or its own button)",
+                "Le micro ne donne aucun son : vérifiez qu'il n'est pas coupé (Paramètres Windows › Confidentialité › Microphone, ou son bouton)"
+            )
+            .to_string(),
+            MicError::Silent => dysflow::tr!(
+                "The microphone gives no sound: check that it isn't muted in the system settings or by its own button",
+                "Le micro ne donne aucun son : vérifiez qu'il n'est pas coupé dans les réglages du système ou par son bouton"
+            )
+            .to_string(),
             MicError::Failed(reason) => dysflow::tr!(
                 en = "Dictation couldn't start: {}",
                 fr = "La dictée n'a pas pu démarrer : {}",
@@ -94,6 +108,36 @@ fn error_of(text: &str) -> MicError {
         MicError::Denied
     } else {
         MicError::Failed(text.to_string())
+    }
+}
+
+/// Deux secondes de zéros exacts, depuis le début de l'écoute, à 16 kHz.
+pub const SILENT_AFTER: u64 = 32_000;
+
+/// Guette un micro muet : `push` rend `true` une seule fois, quand les
+/// `SILENT_AFTER` premiers échantillons ne sont que des zéros exacts. Le
+/// moindre bruit de fond l'éteint pour toute l'écoute.
+#[derive(Debug, Default)]
+pub struct SilenceWatch {
+    zeros: u64,
+    done: bool,
+}
+
+impl SilenceWatch {
+    pub fn push(&mut self, chunk: &[f32]) -> bool {
+        if self.done {
+            return false;
+        }
+        if chunk.iter().any(|&s| s != 0.0) {
+            self.done = true;
+            return false;
+        }
+        self.zeros += chunk.len() as u64;
+        if self.zeros >= SILENT_AFTER {
+            self.done = true;
+            return true;
+        }
+        false
     }
 }
 
@@ -368,6 +412,31 @@ mod system {
 mod tests {
     use super::*;
     use dysflow::i18n::{with_ui_lang, UiLang};
+
+    #[test]
+    fn two_seconds_of_exact_zeros_mean_a_muted_microphone() {
+        let mut watch = SilenceWatch::default();
+        assert!(!watch.push(&[0.0; 16_000]));
+        assert!(watch.push(&[0.0; 16_000]), "deux secondes de zéros");
+        assert!(!watch.push(&[0.0; 16_000]), "une seule fois");
+        // Le moindre bruit de fond, même très bas : un micro qui marche.
+        let mut watch = SilenceWatch::default();
+        assert!(!watch.push(&[0.0; 8_000]));
+        assert!(!watch.push(&[0.000_03]));
+        assert!(
+            !watch.push(&[0.0; 64_000]),
+            "plus jamais pendant cette écoute"
+        );
+    }
+
+    #[test]
+    fn a_muted_microphone_says_where_to_look() {
+        with_ui_lang(UiLang::Fr, || {
+            assert!(MicError::Silent
+                .message()
+                .starts_with("Le micro ne donne aucun son"));
+        });
+    }
 
     #[test]
     fn what_was_heard_is_said_in_seconds_and_decibels() {

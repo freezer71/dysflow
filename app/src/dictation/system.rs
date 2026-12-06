@@ -110,6 +110,50 @@ pub fn forbid_activation(hwnd: isize) -> Result<(), String> {
     Ok(())
 }
 
+/// La pilule sans le cadre que Windows 11 dessine autour de toute fenêtre
+/// de ce genre (une bordure d'un pixel, des coins et une ombre) : sur sa
+/// fenêtre transparente, il traçait un rectangle autour de la carte
+/// arrondie. Le rendu du cadre par DWM est coupé, la bordure sans couleur
+/// et les coins droits ; un Windows plus ancien qui ignore l'un de ces
+/// réglages le dit, sans plus.
+#[cfg(windows)]
+pub fn without_frame(hwnd: isize) -> Result<(), String> {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    };
+    let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+    let settings: [(u32, u32); 3] = [
+        (DWMWA_NCRENDERING_POLICY as u32, DWMNCRP_DISABLED as u32),
+        (DWMWA_BORDER_COLOR as u32, DWMWA_COLOR_NONE),
+        (
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            DWMWCP_DONOTROUND as u32,
+        ),
+    ];
+    let mut refused = Vec::new();
+    for (attribute, value) in settings {
+        // SAFETY : la fenêtre de la pilule, vivante ; `value` est un u32
+        // dont l'adresse et la taille sont passées ensemble.
+        let result = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute as _,
+                (&value as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if result != 0 {
+            refused.push(format!("{attribute} : 0x{result:08X}"));
+        }
+    }
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(refused.join(", "))
+    }
+}
+
 #[cfg(windows)]
 unsafe extern "system" fn subclass(
     hwnd: windows_sys::Win32::Foundation::HWND,

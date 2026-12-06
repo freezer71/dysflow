@@ -804,8 +804,15 @@ impl DictationController {
 fn sink(running: Arc<dyn Running>, messages: async_channel::Sender<Message>, n: u64) -> MicSink {
     let mut spectrum = Spectrum::new();
     let mut last: Option<Instant> = None;
+    let mut silence = crate::dictation::mic::SilenceWatch::default();
     Box::new(move |samples| {
         running.push(samples);
+        // Un micro coupé par le système s'ouvre sans erreur et ne donne
+        // que des zéros : la dictée le dit au lieu d'écouter le vide.
+        if silence.push(samples) {
+            let muted = crate::dictation::mic::MicError::Silent.message();
+            let _ = messages.try_send(Message::MicFailed(n, muted));
+        }
         if let Some(levels) = spectrum.push(samples) {
             let now = Instant::now();
             if last.is_none_or(|at| now.duration_since(at) >= LEVELS_EVERY) {

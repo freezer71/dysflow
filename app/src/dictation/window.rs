@@ -99,6 +99,15 @@ pub fn open(cx: &mut App) -> Result<WindowHandle<PillView>, String> {
             .update(cx, |_, window, _| forbid_activation(window))
             .map_err(|e| e.to_string())
             .and_then(|r| r);
+        let framed = handle
+            .update(cx, |_, window, _| {
+                hwnd_of(window).and_then(crate::dictation::system::without_frame)
+            })
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+        if let Err(err) = framed {
+            eprintln!("dysflow: le cadre de la pilule reste ({err})");
+        }
         if let Err(err) = forbidden {
             // La pilule s'ouvre quand même : un clic pourrait alors lui
             // donner le clavier.
@@ -119,12 +128,16 @@ pub fn open(cx: &mut App) -> Result<WindowHandle<PillView>, String> {
 /// après son ouverture.
 #[cfg(windows)]
 fn forbid_activation(window: &Window) -> Result<(), String> {
+    hwnd_of(window).and_then(crate::dictation::system::forbid_activation)
+}
+
+/// Le `HWND` de la fenêtre.
+#[cfg(windows)]
+fn hwnd_of(window: &Window) -> Result<isize, String> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = HasWindowHandle::window_handle(window).map_err(|e| e.to_string())?;
     match handle.as_raw() {
-        RawWindowHandle::Win32(win32) => {
-            crate::dictation::system::forbid_activation(win32.hwnd.get())
-        }
+        RawWindowHandle::Win32(win32) => Ok(win32.hwnd.get()),
         _ => Err("no Win32 window handle".into()),
     }
 }

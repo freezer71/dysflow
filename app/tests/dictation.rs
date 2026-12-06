@@ -37,6 +37,9 @@ struct ZeroMic {
     opened: Arc<AtomicUsize>,
     live: Arc<AtomicUsize>,
     on_error: Mutex<Option<MicErrorSink>>,
+    /// Un micro coupé par le système : deux secondes de zéros exacts à
+    /// l'ouverture, au lieu d'un dixième.
+    muted: std::sync::atomic::AtomicBool,
 }
 
 struct ZeroCapture(Arc<AtomicUsize>);
@@ -58,7 +61,11 @@ impl Microphone for ZeroMic {
     ) -> Result<Box<dyn Capture>, MicError> {
         self.opened.fetch_add(1, Ordering::SeqCst);
         self.live.fetch_add(1, Ordering::SeqCst);
-        sink(&[0.0; 1600]);
+        if self.muted.load(Ordering::SeqCst) {
+            sink(&vec![0.0; 32_000]);
+        } else {
+            sink(&[0.0; 1600]);
+        }
         *self.on_error.lock().unwrap() = Some(on_error);
         Ok(Box::new(ZeroCapture(self.live.clone())))
     }
@@ -362,6 +369,25 @@ fn on_wayland_copy_last_opens_the_pill_with_the_text(cx: &mut TestAppContext) {
 /// Windows : le presse-papiers est à portée de GPUI, mais le moyen de
 /// saisie colle quand même le texte dans l'app au premier plan. (Avant, le
 /// presse-papiers à portée l'emportait : le texte n'était que copié.)
+/// Le micro coupé dans les réglages du système s'ouvre sans erreur mais ne
+/// donne que des zéros : la pilule le dit, au lieu d'écouter le vide et de
+/// finir sans un mot.
+#[gpui::test]
+fn a_muted_microphone_is_said_in_the_pill(cx: &mut TestAppContext) {
+    let rig = rig(cx, true);
+    rig.mic.muted.store(true, Ordering::SeqCst);
+    rig.press(cx);
+    rig.settle(
+        cx,
+        "le message du micro muet",
+        |r, cx| matches!(r.phase(cx), Phase::Failed(m) if m.contains("aucun son")),
+    );
+    assert!(
+        rig.controller.read_with(cx, |c, _| c.pill()).is_some(),
+        "la pilule dit le message"
+    );
+}
+
 #[gpui::test]
 fn on_windows_the_dictation_is_pasted_by_the_deliverer(cx: &mut TestAppContext) {
     let fake = FakeDeliverer::new(Delivery::Pasted, true);
