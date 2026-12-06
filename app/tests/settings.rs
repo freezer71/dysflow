@@ -1978,7 +1978,8 @@ fn leaving_the_window_ends_the_recording(cx: &mut TestAppContext) {
     }
 }
 
-#[cfg(feature = "dictation")]
+// Le portail n'existe pas sous Windows (la prise directe tient le raccourci).
+#[cfg(all(feature = "dictation", not(windows)))]
 #[gpui::test]
 fn the_portal_row_opens_the_desktop_window(cx: &mut TestAppContext) {
     let _serial = serial();
@@ -2339,19 +2340,22 @@ fn no_shortcut_row_is_unavailable_outside_the_mac(cx: &mut TestAppContext) {
     }
 
     // Le portail : un bouton par ligne, qui ouvre la fenêtre du bureau pour
-    // son action.
-    let portal = FakePortal::with_trigger(None);
-    portal.choose_gives(None);
-    let service = shortcut_service(&session, None, &portal, &mut sw);
-    page.update(&mut sw, |p, cx| p.set_shortcut_service(service, cx));
-    settle(&mut sw);
-    for why in whys {
-        assert!(sw.debug_bounds(why).is_none(), "{why} avec le portail");
+    // son action. Il n'existe pas sous Windows.
+    #[cfg(not(windows))]
+    {
+        let portal = FakePortal::with_trigger(None);
+        portal.choose_gives(None);
+        let service = shortcut_service(&session, None, &portal, &mut sw);
+        page.update(&mut sw, |p, cx| p.set_shortcut_service(service, cx));
+        settle(&mut sw);
+        for why in whys {
+            assert!(sw.debug_bounds(why).is_none(), "{why} avec le portail");
+        }
+        assert_eq!(action_text(&page, Action::ReadSelection, &mut sw), "Aucun");
+        let before = portal.chosen();
+        click_on(&mut sw, "settings-shortcut-reader-choose");
+        assert_eq!(portal.chosen(), before + 1);
     }
-    assert_eq!(action_text(&page, Action::ReadSelection, &mut sw), "Aucun");
-    let before = portal.chosen();
-    click_on(&mut sw, "settings-shortcut-reader-choose");
-    assert_eq!(portal.chosen(), before + 1);
 }
 
 /// Pendant l'enregistrement d'une ligne, un clic sur le champ d'une autre
