@@ -1,15 +1,16 @@
 //! Le protocole de l'instance unique : une ligne de texte par message, sans
 //! aucun accès au système (le transport l'ajoute par-dessus).
 //!
-//! Les ordres : `dysflow-app 1 afficher`, `dysflow-app 1 ouvrir <chemin>`,
-//! `dysflow-app 1 dicter`, `dysflow-app 1 dicter-annuler`. Le chemin est
-//! absolu, pris en octets, chaque octet hors de `[A-Za-z0-9/._~-]` devenant
+//! Les ordres (version 2) : `dysflow-app 2 afficher`,
+//! `dysflow-app 2 ouvrir <chemin>`, `dysflow-app 2 dicter`,
+//! `dysflow-app 2 dicter-annuler`, `dysflow-app 2 lire`,
+//! `dysflow-app 2 lecteur`. Le chemin est absolu, pris en octets, chaque octet hors de `[A-Za-z0-9/._~-]` devenant
 //! `%XX`. Les réponses : `ok`, `indisponible`, `erreur <texte>`, `version <n>`.
 
 use std::path::{Path, PathBuf};
 
 /// La version du protocole, écrite dans chaque ordre.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// La longueur maximale d'une ligne (sans le saut de ligne), en octets.
 pub const MAX_LINE: usize = 64 * 1024;
@@ -27,6 +28,10 @@ pub enum Order {
     Dictate,
     /// Annuler la dictée en cours.
     CancelDictation,
+    /// Lire la sélection à voix haute.
+    ReadSelection,
+    /// Montrer ou masquer le lecteur.
+    ToggleReader,
 }
 
 /// La réponse de l'instance en cours.
@@ -47,6 +52,8 @@ pub fn encode_order(order: &Order) -> Result<String, String> {
         Order::Show => format!("{PREFIX} {VERSION} afficher"),
         Order::Dictate => format!("{PREFIX} {VERSION} dicter"),
         Order::CancelDictation => format!("{PREFIX} {VERSION} dicter-annuler"),
+        Order::ReadSelection => format!("{PREFIX} {VERSION} lire"),
+        Order::ToggleReader => format!("{PREFIX} {VERSION} lecteur"),
         Order::Open(path) => {
             let bytes = path_bytes(path).ok_or_else(|| {
                 dysflow::tr!(
@@ -85,6 +92,8 @@ pub fn decode_order(line: &str) -> Result<Order, Answer> {
         "afficher" => Ok(Order::Show),
         "dicter" => Ok(Order::Dictate),
         "dicter-annuler" => Ok(Order::CancelDictation),
+        "lire" => Ok(Order::ReadSelection),
+        "lecteur" => Ok(Order::ToggleReader),
         _ => {
             let encoded = rest.strip_prefix("ouvrir ").ok_or_else(unreadable)?;
             let bytes = percent_decode(encoded).ok_or_else(unreadable)?;
@@ -217,28 +226,42 @@ mod tests {
     fn orders_have_their_exact_wire_form() {
         assert_eq!(
             encode_order(&Order::Show).unwrap(),
-            "dysflow-app 1 afficher"
+            format!("dysflow-app {VERSION} afficher")
         );
         assert_eq!(
             encode_order(&Order::Dictate).unwrap(),
-            "dysflow-app 1 dicter"
+            format!("dysflow-app {VERSION} dicter")
         );
         assert_eq!(
             encode_order(&Order::CancelDictation).unwrap(),
-            "dysflow-app 1 dicter-annuler"
+            format!("dysflow-app {VERSION} dicter-annuler")
+        );
+        assert_eq!(
+            encode_order(&Order::ReadSelection).unwrap(),
+            format!("dysflow-app {VERSION} lire")
+        );
+        assert_eq!(
+            encode_order(&Order::ToggleReader).unwrap(),
+            format!("dysflow-app {VERSION} lecteur")
         );
         let open = Order::Open(absolute("100%"));
         #[cfg(windows)]
-        let wire = "dysflow-app 1 ouvrir C%3A%5CUsers%5Ca%20b%5C100%25";
+        let wire = format!("dysflow-app {VERSION} ouvrir C%3A%5CUsers%5Ca%20b%5C100%25");
         #[cfg(not(windows))]
-        let wire = "dysflow-app 1 ouvrir /home/a%20b/100%25";
+        let wire = format!("dysflow-app {VERSION} ouvrir /home/a%20b/100%25");
         assert_eq!(encode_order(&open).unwrap(), wire);
+        assert_eq!(
+            encode_order(&Order::Show).unwrap(),
+            "dysflow-app 2 afficher"
+        );
         let accent = Order::Open(absolute("é.pdf"));
         assert!(encode_order(&accent).unwrap().ends_with("%C3%A9.pdf"));
         for order in [
             Order::Show,
             Order::Dictate,
             Order::CancelDictation,
+            Order::ReadSelection,
+            Order::ToggleReader,
             open,
             accent,
         ] {
@@ -248,7 +271,10 @@ mod tests {
 
     #[test]
     fn a_trailing_line_break_is_ignored() {
-        assert_eq!(decode_order("dysflow-app 1 afficher\r\n"), Ok(Order::Show));
+        assert_eq!(
+            decode_order(&format!("dysflow-app {VERSION} afficher\r\n")),
+            Ok(Order::Show)
+        );
         assert_eq!(decode_answer("ok\r\n"), Answer::Ok);
     }
 
@@ -271,28 +297,39 @@ mod tests {
 
     #[test]
     fn bad_lines_are_refused_without_reaching_the_sink() {
+        let other = VERSION + 1;
         assert_eq!(
-            decode_order("dysflow-app 2 afficher"),
-            Err(Answer::Version(1))
+            decode_order(&format!("dysflow-app {other} afficher")),
+            Err(Answer::Version(VERSION))
+        );
+        // Une instance d'avant les ordres de lecture parle la version 1.
+        assert_eq!(
+            decode_order("dysflow-app 1 afficher"),
+            Err(Answer::Version(VERSION))
         );
         for line in [
             "bonjour",
-            "dysflow-app 1 danser",
-            "dysflow-app 1 ouvrir",
-            "dysflow-app 1 ouvrir %ZZ",
-            "dysflow-app 1 ouvrir notes.pdf",
-            "dysflow-app 1 afficher en trop",
+            "dysflow-app {v} danser",
+            "dysflow-app {v} ouvrir",
+            "dysflow-app {v} ouvrir %ZZ",
+            "dysflow-app {v} ouvrir notes.pdf",
+            "dysflow-app {v} afficher en trop",
+            "dysflow-app {v} lire en trop",
+            "dysflow-app {v} lecteur en trop",
             "dysflow-app x afficher",
         ] {
+            let line = line.replace("{v}", &VERSION.to_string());
             assert!(
-                matches!(decode_order(line), Err(Answer::Error(_))),
+                matches!(decode_order(&line), Err(Answer::Error(_))),
                 "{line}"
             );
         }
-        let long = format!("dysflow-app 1 ouvrir /{}", "a".repeat(MAX_LINE));
+        let long = format!("dysflow-app {VERSION} ouvrir /{}", "a".repeat(MAX_LINE));
         assert!(matches!(decode_order(&long), Err(Answer::Error(_))));
-        let reply = respond("dysflow-app 2 afficher", |_| panic!("pas d'ordre"));
-        assert_eq!(reply, "version 1");
+        let reply = respond(&format!("dysflow-app {other} afficher"), |_| {
+            panic!("pas d'ordre")
+        });
+        assert_eq!(reply, format!("version {VERSION}"));
     }
 
     #[test]
@@ -311,7 +348,7 @@ mod tests {
         }
         assert!(matches!(decode_answer("n'importe quoi"), Answer::Error(_)));
         assert!(matches!(decode_answer("version x"), Answer::Error(_)));
-        let reply = respond("dysflow-app 1 dicter", |o| {
+        let reply = respond(&format!("dysflow-app {VERSION} dicter"), |o| {
             assert_eq!(o, Order::Dictate);
             Answer::Unavailable
         });

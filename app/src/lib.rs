@@ -477,6 +477,12 @@ pub fn run(launch: Launch) {
                             let _ = writeln!(std::io::stderr(), "{message}");
                         }
                     }
+                    Mode::ReadSelection | Mode::ToggleReader => {
+                        let order = launch.order().expect("ces modes ont un ordre");
+                        if let (_, Some(message)) = launch::outcome(Ok(shell.order(order, cx))) {
+                            let _ = writeln!(std::io::stderr(), "{message}");
+                        }
+                    }
                     // `launch::start` sort avant GPUI : rien à annuler.
                     Mode::CancelDictation => {}
                 }

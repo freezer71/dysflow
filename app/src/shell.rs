@@ -407,6 +407,8 @@ impl AppShell {
                 self.request(DictationRequest::Cancel, cx);
                 Answer::Ok
             }
+            Order::ReadSelection => self.read_selection(cx),
+            Order::ToggleReader => self.toggle_reader(cx),
         };
         self.evaluate(cx);
         answer

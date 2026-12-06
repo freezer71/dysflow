@@ -18,6 +18,10 @@ pub enum Mode {
     Dictate,
     /// Annuler la dictée en cours.
     CancelDictation,
+    /// Lire la sélection à voix haute.
+    ReadSelection,
+    /// Montrer ou masquer le lecteur.
+    ToggleReader,
 }
 
 /// Les arguments lus.
@@ -46,6 +50,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Launch, String>
                 Some("--en-fond") => Some(Mode::Background),
                 Some("--dicter") => Some(Mode::Dictate),
                 Some("--dicter-annuler") => Some(Mode::CancelDictation),
+                Some("--lire") => Some(Mode::ReadSelection),
+                Some("--lecteur") => Some(Mode::ToggleReader),
                 Some(other) if other.starts_with("--") => {
                     return Err(dysflow::tr!(
                         en = "Unknown option: {}",
@@ -101,6 +107,8 @@ impl Launch {
             )),
             (Mode::Dictate, _) => Some(Order::Dictate),
             (Mode::CancelDictation, _) => Some(Order::CancelDictation),
+            (Mode::ReadSelection, _) => Some(Order::ReadSelection),
+            (Mode::ToggleReader, _) => Some(Order::ToggleReader),
             (Mode::Background, _) => None,
         }
     }
@@ -228,6 +236,11 @@ mod tests {
             parse(args(&["--dicter-annuler"])).unwrap().mode,
             Mode::CancelDictation
         );
+        assert_eq!(parse(args(&["--lire"])).unwrap().mode, Mode::ReadSelection);
+        assert_eq!(
+            parse(args(&["--lecteur"])).unwrap().mode,
+            Mode::ToggleReader
+        );
         assert_eq!(
             parse(args(&["--", "--dicter"])).unwrap().path,
             Some("--dicter".into())
@@ -241,6 +254,9 @@ mod tests {
             .contains("--bonjour"));
         assert!(parse(args(&["--dicter", "--en-fond"])).is_err());
         assert!(parse(args(&["--dicter", "a.pdf"])).is_err());
+        assert!(parse(args(&["--lire", "a.pdf"])).is_err());
+        assert!(parse(args(&["--lecteur", "a.pdf"])).is_err());
+        assert!(parse(args(&["--lire", "--lecteur"])).is_err());
     }
 
     #[test]
@@ -258,6 +274,14 @@ mod tests {
             parse(args(&["--dicter-annuler"])).unwrap().order(),
             Some(Order::CancelDictation)
         );
+        assert_eq!(
+            parse(args(&["--lire"])).unwrap().order(),
+            Some(Order::ReadSelection)
+        );
+        assert_eq!(
+            parse(args(&["--lecteur"])).unwrap().order(),
+            Some(Order::ToggleReader)
+        );
     }
 
     #[test]
@@ -271,6 +295,10 @@ mod tests {
                 .1
                 .unwrap()
                 .contains("autre version"));
+            // Une instance d'avant les ordres de lecture répond `version 1`.
+            let (code, msg) = outcome(Ok(Answer::Version(1)));
+            assert_eq!(code, 1);
+            assert!(msg.unwrap().contains("autre version"));
             assert_eq!(
                 outcome(Ok(Answer::Error("x".into()))),
                 (1, Some("x".into()))
@@ -310,6 +338,14 @@ mod tests {
         assert_eq!(
             start(&launch(&["--dicter-annuler"]), second()),
             Start::Send("joignable", Order::CancelDictation)
+        );
+        assert_eq!(
+            start(&launch(&["--lire"]), second()),
+            Start::Send("joignable", Order::ReadSelection)
+        );
+        assert_eq!(
+            start(&launch(&["--lecteur"]), second()),
+            Start::Send("joignable", Order::ToggleReader)
         );
         // `--en-fond` alors qu'une instance vit : rien à faire.
         assert_eq!(
@@ -356,7 +392,14 @@ mod tests {
             (Election::Alone, None),
         ];
         for (election, kept) in cases {
-            for list in [&[][..], &["a.pdf"], &["--en-fond"], &["--dicter"]] {
+            for list in [
+                &[][..],
+                &["a.pdf"],
+                &["--en-fond"],
+                &["--dicter"],
+                &["--lire"],
+                &["--lecteur"],
+            ] {
                 assert_eq!(
                     start(&launch(list), election.clone()),
                     Start::Run(kept),
