@@ -150,7 +150,7 @@ impl Clipboard {
         if !wants_wayland(std::env::var("WAYLAND_DISPLAY").ok().as_deref()) {
             return None;
         }
-        match Clipboard::try_connect() {
+        match Clipboard::open() {
             Ok(clipboard) => Some(clipboard),
             Err(why) => {
                 if !WARNED.swap(true, Ordering::SeqCst) {
@@ -159,6 +159,14 @@ impl Clipboard {
                 None
             }
         }
+    }
+
+    /// Comme `connect`, sans rien écrire : la raison est rendue. Bloquant.
+    pub fn open() -> Result<Clipboard, String> {
+        if !wants_wayland(std::env::var("WAYLAND_DISPLAY").ok().as_deref()) {
+            return Err("WAYLAND_DISPLAY absent".to_string());
+        }
+        Clipboard::try_connect()
     }
 
     fn try_connect() -> Result<Clipboard, String> {

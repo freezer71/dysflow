@@ -1,7 +1,7 @@
 //! Les sources de « Lire la sélection » sous Linux.
 //!
-//! - X11 : la sélection primaire, lue par GPUI (`cx.read_from_primary()`)
-//!   sur le fil de l'interface, avant la chaîne (`AppShell::set_primary_first`).
+//! - X11 : la sélection primaire par une connexion X11 à soi (`X11Primary`),
+//!   sur l'exécuteur de fond comme toute la chaîne.
 //! - Wayland avec data-control (Hyprland, Sway, KDE) : la primaire par la
 //!   connexion de `dictation::wayland`, sans focus (`DataControlPrimary`) ;
 //!   le presse-papiers ensuite par le même protocole (`clipboard_text`).
@@ -9,10 +9,14 @@
 //!   lecteur s'affiche d'abord, puis lit la primaire une fois devant
 //!   (`AppShell::set_after_focus`).
 //!
-//! Les décisions (`primary_outcome`, `linux_capture`) s'essaient sur tous
-//! les systèmes ; la connexion est sous `cfg(target_os = "linux")`.
+//! Chaque lecture ouvre sa connexion et la ferme : aucun fil ne reste, et
+//! rien ne s'éveille entre deux appuis.
+//!
+//! Les décisions (`primary_outcome`, `linux_capture`, `x11_text`) s'essaient
+//! sur tous les systèmes ; les connexions sont sous `cfg(target_os = "linux")`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::capture::{CaptureChain, CaptureOutcome, TextSource};
 
@@ -27,8 +31,7 @@ pub fn primary_outcome(text: Option<String>) -> CaptureOutcome {
 
 /// Comment cette session lit la sélection.
 pub enum LinuxCapture {
-    /// Sans attendre le focus, par cette chaîne (vide sous X11 : la primaire
-    /// y est lue par GPUI, avant elle).
+    /// Sans attendre le focus, par cette chaîne.
     Direct(CaptureChain),
     /// Une fois le lecteur devant (GNOME).
     AfterFocus,
@@ -38,7 +41,7 @@ pub enum LinuxCapture {
 /// `data_control` : le compositeur Wayland offre data-control.
 pub fn linux_capture(x11: bool, data_control: bool) -> LinuxCapture {
     if x11 {
-        LinuxCapture::Direct(CaptureChain::new(vec![]))
+        LinuxCapture::Direct(CaptureChain::new(vec![Arc::new(X11Primary)]))
     } else if data_control {
         LinuxCapture::Direct(CaptureChain::new(vec![Arc::new(DataControlPrimary)]))
     } else {
@@ -46,8 +49,9 @@ pub fn linux_capture(x11: bool, data_control: bool) -> LinuxCapture {
     }
 }
 
-/// La primaire par data-control, sans focus. Sans data-control, ou sans
-/// primaire (`zwlr-data-control` version 1) : `Unsupported`.
+/// La primaire par data-control, sans focus : une connexion ouverte pour
+/// l'appui, puis fermée. Sans data-control, ou sans primaire
+/// (`zwlr-data-control` version 1) : `Unsupported`.
 pub struct DataControlPrimary;
 
 impl TextSource for DataControlPrimary {
@@ -58,13 +62,59 @@ impl TextSource for DataControlPrimary {
     fn outcome(&self) -> CaptureOutcome {
         #[cfg(target_os = "linux")]
         {
-            use crate::dictation::wayland::clipboard::Selection;
-            match system::data_control() {
-                Some(link) if link.has_primary() => {
-                    primary_outcome(link.read_text(Selection::Primary))
-                }
-                _ => CaptureOutcome::Unsupported,
-            }
+            primary_outcome(wayland::read_primary())
+        }
+        #[cfg(not(target_os = "linux"))]
+        CaptureOutcome::Unsupported
+    }
+}
+
+/// Les cibles demandées au propriétaire de la primaire X11, dans l'ordre.
+pub const X11_TARGETS: [&str; 2] = ["UTF8_STRING", "STRING"];
+/// L'attente au plus de la réponse du propriétaire (`SelectionNotify`), pour
+/// toutes les cibles : un propriétaire qui ne répond pas ne retient pas la
+/// capture.
+pub const X11_WAIT: Duration = Duration::from_millis(250);
+/// La taille au plus de ce qui se lit (celle de Windows et de Wayland).
+pub const X11_LIMIT: usize = crate::dictation::wayland::rules::SAVE_LIMIT;
+
+/// Ce que le propriétaire a mis dans notre propriété.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Converted {
+    /// Il ne sait pas convertir vers cette cible.
+    Refused,
+    /// Un transfert incrémental (`INCR`), pour les gros textes : pas lu.
+    Incr,
+    /// Plus long que `X11_LIMIT` : pas lu, jamais tronqué.
+    Partial,
+    Bytes(Vec<u8>),
+}
+
+/// Le texte d'une conversion vers `target` : UTF-8 pour `UTF8_STRING`,
+/// Latin-1 pour `STRING`. `None` si rien n'est lisible.
+pub fn x11_text(target: &str, converted: Converted) -> Option<String> {
+    let Converted::Bytes(bytes) = converted else {
+        return None;
+    };
+    Some(match target {
+        "STRING" => bytes.iter().map(|&b| char::from(b)).collect(),
+        _ => String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
+/// La primaire de X11, lue hors du fil de l'interface par une connexion à
+/// soi : `ConvertSelection` vers une petite fenêtre jamais affichée.
+pub struct X11Primary;
+
+impl TextSource for X11Primary {
+    fn name(&self) -> &'static str {
+        "primaire (X11)"
+    }
+
+    fn outcome(&self) -> CaptureOutcome {
+        #[cfg(target_os = "linux")]
+        {
+            primary_outcome(x11::read_primary())
         }
         #[cfg(not(target_os = "linux"))]
         CaptureOutcome::Unsupported
@@ -72,48 +122,165 @@ impl TextSource for DataControlPrimary {
 }
 
 #[cfg(target_os = "linux")]
-pub use system::{clipboard_text, data_control};
+pub use wayland::{clipboard_text, probe_data_control};
 
 #[cfg(target_os = "linux")]
-mod system {
+mod wayland {
     use crate::dictation::wayland::clipboard::{Clipboard, Selection};
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// La connexion data-control de la capture (la saisie a la sienne).
-    enum Link {
-        /// Pas encore essayée.
-        Unknown,
-        /// Pas de data-control ici : jamais réessayée.
-        Absent,
-        Present(Arc<Clipboard>),
+    /// Le compositeur offrait data-control au lancement (`probe_data_control`).
+    static DATA_CONTROL: AtomicBool = AtomicBool::new(false);
+
+    /// Au lancement : data-control est-il là ? La connexion d'essai est
+    /// refermée aussitôt. Bloquant (un aller-retour) : jamais sur le fil de
+    /// l'interface.
+    pub fn probe_data_control() -> bool {
+        let found = match Clipboard::open() {
+            Ok(_) => true,
+            Err(why) => {
+                eprintln!("dysflow: lire : pas de data-control ({why}) : la sélection se lit une fois le lecteur devant");
+                false
+            }
+        };
+        DATA_CONTROL.store(found, Ordering::SeqCst);
+        found
     }
 
-    static LINK: Mutex<Link> = Mutex::new(Link::Unknown);
-
-    /// La connexion, ouverte au premier appel et rouverte si elle est
-    /// tombée ; `None` sans data-control. Bloquant (un aller-retour avec le
-    /// compositeur au premier appel) : jamais sur le fil de l'interface.
-    pub fn data_control() -> Option<Arc<Clipboard>> {
-        let mut link = LINK.lock().unwrap_or_else(PoisonError::into_inner);
-        match &*link {
-            Link::Absent => return None,
-            Link::Present(clipboard) if clipboard.alive() => return Some(Arc::clone(clipboard)),
-            _ => {}
+    /// Le texte de `selection`, par une connexion ouverte pour l'occasion
+    /// (son aller-retour livre la sélection courante), puis fermée.
+    fn read(selection: Selection) -> Option<String> {
+        if !DATA_CONTROL.load(Ordering::SeqCst) {
+            return None;
         }
-        let connected = Clipboard::connect().map(Arc::new);
-        *link = match &connected {
-            Some(clipboard) => Link::Present(Arc::clone(clipboard)),
-            None => Link::Absent,
-        };
-        connected
+        let clipboard = Clipboard::open().ok()?;
+        if selection == Selection::Primary && !clipboard.has_primary() {
+            return None;
+        }
+        clipboard.read_text(selection)
+    }
+
+    pub fn read_primary() -> Option<String> {
+        read(Selection::Primary)
     }
 
     /// Le texte du presse-papiers par data-control ; `None` sans
     /// data-control, sans texte, ou blanc. Bloquant.
     pub fn clipboard_text() -> Option<String> {
-        data_control()?
-            .read_text(Selection::Clipboard)
-            .filter(|text| !text.trim().is_empty())
+        read(Selection::Clipboard).filter(|text| !text.trim().is_empty())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod x11 {
+    use super::{x11_text, Converted, X11_LIMIT, X11_TARGETS, X11_WAIT};
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    use rustix::io::Errno;
+    use std::time::Instant;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConnectionExt as _, CreateWindowAux, SelectionNotifyEvent, Window, WindowClass,
+    };
+    use x11rb::protocol::Event;
+    use x11rb::rust_connection::RustConnection;
+
+    /// La propriété de notre fenêtre où le propriétaire écrit.
+    const PROPERTY: &str = "DYSFLOW_SELECTION";
+
+    /// La primaire, par une connexion ouverte pour l'appui et fermée en
+    /// sortant (la fenêtre part avec elle). `None` : pas de serveur, pas de
+    /// propriétaire, rien de lisible, ou pas de réponse en `X11_WAIT`.
+    pub fn read_primary() -> Option<String> {
+        let (conn, screen) = RustConnection::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen)?.root;
+        let window = conn.generate_id().ok()?;
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            window,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )
+        .ok()?
+        .check()
+        .ok()?;
+        let atom = |name: &str| -> Option<u32> {
+            Some(
+                conn.intern_atom(false, name.as_bytes())
+                    .ok()?
+                    .reply()
+                    .ok()?
+                    .atom,
+            )
+        };
+        let property = atom(PROPERTY)?;
+        let incr = atom("INCR")?;
+        let end = Instant::now() + X11_WAIT;
+        for name in X11_TARGETS {
+            let target = atom(name)?;
+            conn.convert_selection(
+                window,
+                AtomEnum::PRIMARY.into(),
+                target,
+                property,
+                x11rb::CURRENT_TIME,
+            )
+            .ok()?;
+            conn.flush().ok()?;
+            let notify = wait_notify(&conn, window, end)?;
+            if notify.property == x11rb::NONE {
+                continue;
+            }
+            let length = u32::try_from(X11_LIMIT / 4).unwrap_or(u32::MAX);
+            let reply = conn
+                .get_property(true, window, property, AtomEnum::ANY, 0, length)
+                .ok()?
+                .reply()
+                .ok()?;
+            let converted = if reply.type_ == incr {
+                Converted::Incr
+            } else if reply.bytes_after > 0 {
+                Converted::Partial
+            } else {
+                Converted::Bytes(reply.value)
+            };
+            return x11_text(name, converted);
+        }
+        None
+    }
+
+    /// Attend le `SelectionNotify` de `window` jusqu'à `end` ; `None` à
+    /// l'échéance ou si la connexion tombe.
+    fn wait_notify(
+        conn: &RustConnection,
+        window: Window,
+        end: Instant,
+    ) -> Option<SelectionNotifyEvent> {
+        loop {
+            while let Some(event) = conn.poll_for_event().ok()? {
+                if let Event::SelectionNotify(notify) = event {
+                    if notify.requestor == window {
+                        return Some(notify);
+                    }
+                }
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let timeout = Timespec::try_from(left).ok()?;
+            let mut fds = [PollFd::new(conn.stream(), PollFlags::IN)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(_) | Err(Errno::INTR) => {}
+                Err(_) => return None,
+            }
+        }
     }
 }
 
@@ -148,5 +315,44 @@ mod tests {
             linux_capture(false, false),
             LinuxCapture::AfterFocus
         ));
+    }
+
+    #[test]
+    fn x11_asks_utf8_first_then_latin1() {
+        assert_eq!(X11_TARGETS, ["UTF8_STRING", "STRING"]);
+        assert_eq!(X11_WAIT, std::time::Duration::from_millis(250));
+    }
+
+    #[test]
+    fn an_x11_conversion_decodes_by_its_target() {
+        let utf8 = "Bonjour à tous".as_bytes().to_vec();
+        assert_eq!(
+            x11_text("UTF8_STRING", Converted::Bytes(utf8)),
+            Some("Bonjour à tous".into())
+        );
+        // STRING : du Latin-1.
+        assert_eq!(
+            x11_text("STRING", Converted::Bytes(b"caf\xe9".to_vec())),
+            Some("café".into())
+        );
+    }
+
+    #[test]
+    fn an_incremental_or_cut_conversion_is_not_read() {
+        assert_eq!(x11_text("UTF8_STRING", Converted::Incr), None);
+        assert_eq!(x11_text("UTF8_STRING", Converted::Partial), None);
+        assert_eq!(x11_text("UTF8_STRING", Converted::Refused), None);
+    }
+
+    #[test]
+    fn the_x11_chain_reads_the_primary_off_the_interface_thread() {
+        let LinuxCapture::Direct(chain) = linux_capture(true, false) else {
+            panic!("X11 lit sans focus");
+        };
+        assert_eq!(chain.names(), vec!["primaire (X11)"]);
+        let LinuxCapture::Direct(chain) = linux_capture(false, true) else {
+            panic!("data-control lit sans focus");
+        };
+        assert_eq!(chain.names(), vec!["primaire (data-control)"]);
     }
 }

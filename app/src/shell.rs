@@ -169,8 +169,6 @@ pub struct AppShell {
     capture: Option<Arc<CaptureChain>>,
     /// Une capture court : un second appui est ignoré.
     capturing: bool,
-    /// Lire la primaire avant la chaîne (X11, `set_primary_first`).
-    primary_first: bool,
     /// Lire une fois le lecteur devant (GNOME, `set_after_focus`).
     after_focus: bool,
     /// Lit la sélection primaire, sur le fil de l'interface : celle de GPUI
@@ -244,7 +242,6 @@ impl AppShell {
             on_reader_opened: None,
             capture: None,
             capturing: false,
-            primary_first: false,
             after_focus: false,
             primary: Box::new(system_primary),
             focus_seen: None,
@@ -312,12 +309,6 @@ impl AppShell {
         self.capture = Some(chain);
     }
 
-    /// X11 : la sélection primaire est lue sur le fil de l'interface (GPUI,
-    /// sans focus) avant la chaîne ; vide, la chaîne suit.
-    pub fn set_primary_first(&mut self, on: bool) {
-        self.primary_first = on;
-    }
-
     /// Wayland sans data-control (GNOME) : rien ne se lit sans focus.
     /// « Lire la sélection » affiche d'abord le lecteur, puis, une fois
     /// devant, lit la primaire, sinon le presse-papiers.
@@ -350,16 +341,6 @@ impl AppShell {
         }
         if self.after_focus {
             return self.read_after_focus(cx);
-        }
-        if self.primary_first {
-            if let CaptureOutcome::Text(text) = primary_outcome((self.primary)(cx)) {
-                eprintln!(
-                    "dysflow: lire : primaire : texte, {} caractères",
-                    text.chars().count()
-                );
-                self.captured(ReadStep::Open(text), cx);
-                return Answer::Ok;
-            }
         }
         self.capturing = true;
         let chain = self.capture.clone();
@@ -433,6 +414,9 @@ impl AppShell {
             return;
         }
         self.capturing = false;
+        // L'abonnement a servi : le lâcher ici, même depuis son rappel, est
+        // prévu par GPUI.
+        self.focus_seen = None;
         let Some(main) = self.reader().cloned() else {
             return;
         };
@@ -724,8 +708,8 @@ impl AppShell {
     }
 }
 
-/// La sélection primaire de GPUI (sans focus sous X11 ; sous Wayland, celle
-/// que le compositeur donne à la fenêtre qui a le focus).
+/// La sélection primaire de GPUI, que le compositeur Wayland ne donne qu'à
+/// la fenêtre qui a le focus (`set_after_focus`).
 #[cfg(target_os = "linux")]
 fn system_primary(cx: &mut App) -> Option<String> {
     cx.read_from_primary().and_then(|item| item.text())

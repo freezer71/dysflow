@@ -469,11 +469,11 @@ pub fn run(launch: Launch) {
                     Arc::new(capture::windows_uia::Uia),
                     Arc::new(capture::windows_copy::CtrlC),
                 ])));
-                // « Lire la sélection » sous Linux : la primaire par GPUI
-                // (X11), par data-control (Wayland qui l'offre), sinon une
-                // fois le lecteur devant (GNOME). La connexion data-control
-                // s'ouvre sur l'exécuteur de fond, jamais ici ; un `--lire`
-                // au lancement attend ce choix.
+                // « Lire la sélection » sous Linux : la primaire par X11,
+                // par data-control (Wayland qui l'offre), sinon une fois le
+                // lecteur devant (GNOME). data-control se sonde sur
+                // l'exécuteur de fond, jamais ici, par une connexion aussitôt
+                // refermée ; un `--lire` au lancement attend ce choix.
                 #[cfg(target_os = "linux")]
                 {
                     let x11 = hotkey::service::x11_session();
@@ -482,13 +482,12 @@ pub fn run(launch: Launch) {
                         let data_control = !x11
                             && cx
                                 .background_executor()
-                                .spawn(async { capture::linux::data_control().is_some() })
+                                .spawn(async { capture::linux::probe_data_control() })
                                 .await;
                         let _ = this.update(cx, |shell, cx| {
                             match capture::linux::linux_capture(x11, data_control) {
                                 capture::linux::LinuxCapture::Direct(chain) => {
-                                    shell.set_capture(Arc::new(chain));
-                                    shell.set_primary_first(x11);
+                                    shell.set_capture(Arc::new(chain))
                                 }
                                 capture::linux::LinuxCapture::AfterFocus => {
                                     shell.set_after_focus(true)

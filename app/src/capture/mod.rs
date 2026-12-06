@@ -48,6 +48,12 @@ impl CaptureChain {
         Self { sources }
     }
 
+    /// Les noms des sources, dans l'ordre (les essais).
+    #[cfg(test)]
+    pub fn names(&self) -> Vec<&'static str> {
+        self.sources.iter().map(|source| source.name()).collect()
+    }
+
     /// La première réponse autre que `Unsupported` l'emporte. Chaque source
     /// interrogée écrit une ligne au journal, jamais le texte lui-même.
     pub fn capture(&self) -> CaptureOutcome {

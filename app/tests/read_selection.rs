@@ -427,30 +427,3 @@ fn after_focus_without_a_primary_reads_the_clipboard(cx: &mut TestAppContext) {
     let identity = identity(&session).expect("un document");
     assert!(identity.starts_with("clipboard:"), "{identity}");
 }
-
-/// X11 : la primaire est lue avant la chaîne, sur le fil de l'interface.
-#[gpui::test]
-fn the_primary_is_read_before_the_chain_when_asked(cx: &mut TestAppContext) {
-    let session = session();
-    let shell = shell_with(cx, Arc::clone(&session), TrayStatus::Shown);
-    let source = Fixed::new(CaptureOutcome::Text("jamais".into()));
-    shell.update(cx, |s, _| {
-        s.set_capture(chain(source.clone()));
-        s.set_primary_first(true);
-    });
-    put_primary(&shell, cx, "Bonjour primaire.");
-    shell.update(cx, |s, cx| s.read_selection(cx));
-    cx.run_until_parked();
-    wait_for(&session, "la lecture de la primaire", |s| {
-        s.has_document && s.playing
-    });
-    let identity = identity(&session).expect("un document");
-    assert!(identity.starts_with("selection:"), "{identity}");
-    assert_eq!(source.calls.load(Ordering::SeqCst), 0, "la chaîne attend");
-
-    // Une primaire vide passe à la chaîne.
-    shell.update(cx, |s, _| s.set_primary(|_| Some("  ".into())));
-    shell.update(cx, |s, cx| s.read_selection(cx));
-    cx.run_until_parked();
-    assert_eq!(source.calls.load(Ordering::SeqCst), 1);
-}
