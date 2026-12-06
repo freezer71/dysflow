@@ -597,6 +597,11 @@ impl AppShell {
             Some(main) => main,
             None => {
                 let (handle, main) = open_reader(Arc::clone(&self.session), None, cx)?;
+                // Une fenêtre neuve n'est pas forcément devant : sous Windows,
+                // GPUI la montre sans la passer au premier plan (le verrou du
+                // premier plan la laisse derrière l'app active) ; l'activer
+                // passe par son contournement (`SetForegroundWindow`).
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
                 self.reader = Some((handle, main.clone()));
                 self.give_login_support(cx);
                 self.give_shortcut(cx);

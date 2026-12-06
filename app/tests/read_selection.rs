@@ -21,7 +21,7 @@ use dysflow_app::instance::protocol::Answer;
 use dysflow_app::session::Session;
 use dysflow_app::shell::AppShell;
 use dysflow_app::tray::{Removed, TrayHandle, TrayItem, TrayStatus};
-use gpui::{AppContext, Entity, TestAppContext};
+use gpui::{AppContext, EmptyView, Entity, TestAppContext};
 
 fn session() -> Arc<Session> {
     Arc::new(Session::new(ReaderHandle::spawn(silent_reader)))
@@ -236,6 +236,33 @@ fn toggle_opens_a_reader_never_opened(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(shell.read_with(cx, |s, _| s.reader().is_some()));
     assert_eq!(cx.windows().len(), 1);
+}
+
+/// Le lecteur fermé, une autre fenêtre devant (le Bloc-notes de l'essai de
+/// bout en bout sous Windows) : le lecteur rouvert par le raccourci vient
+/// devant. La plateforme de test, comme Windows, n'active pas une fenêtre à
+/// sa création.
+#[gpui::test]
+fn toggle_brings_a_new_reader_in_front(cx: &mut TestAppContext) {
+    let shell = shell_with(cx, session(), TrayStatus::Shown);
+    let other = cx.add_window(|_, _| EmptyView);
+    cx.update_window(other.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| cx.active_window()), Some(other.into()));
+
+    assert_eq!(shell.update(cx, |s, cx| s.toggle_reader(cx)), Answer::Ok);
+    cx.run_until_parked();
+    let reader = cx
+        .windows()
+        .into_iter()
+        .find(|w| *w != other.into())
+        .expect("le lecteur ouvert");
+    assert_eq!(
+        cx.update(|cx| cx.active_window()),
+        Some(reader),
+        "le lecteur est devant"
+    );
 }
 
 /// Le raccourci de la prise directe mène au shell : Ctrl+Alt+S affiche le
