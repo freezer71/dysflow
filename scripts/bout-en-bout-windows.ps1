@@ -17,7 +17,13 @@
 #      second Ctrl+Alt+D colle le texte dans le Bloc-notes (WER borné), et le
 #      presse-papiers d'avant revient ;
 #   4. la même dictée, modèle chargé, lecteur fermé (l'app reste dans la zone
-#      de notification).
+#      de notification) ;
+#   5. Ctrl+Alt+S : le lecteur fermé revient, devant il se réduit, réduit il
+#      revient ;
+#   6. lire la sélection : une phrase sélectionnée dans le Bloc-notes,
+#      Ctrl+Alt+Espace, le journal dit la source (UIA ou Ctrl+C), le lecteur
+#      ouvre la phrase et le presse-papiers n'a pas bougé ;
+#   7. sans sélection : Ctrl+Alt+Espace lit le presse-papiers.
 # Chaque étape laisse une capture d'écran dans SORTIE ; le journal de l'app
 # (%LOCALAPPDATA%\dysflow\dysflow-app.log) y est copié à la fin, réussie ou
 # non. Un échec n'arrête pas les étapes suivantes : tous sont dits à la fin.
@@ -74,6 +80,9 @@ public static class Native {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, StringBuilder l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, string l);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint msg, out int w, out int l);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
 
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attribute, out int value, int size);
 
@@ -93,6 +102,29 @@ public static class Native {
         var text = new StringBuilder(length + 1);
         SendMessage(edit, 0x000D, (IntPtr) (length + 1), text);                    // WM_GETTEXT
         return text.ToString();
+    }
+
+    // Le champ « Edit » du Bloc-notes classique (IntPtr.Zero : aucun).
+    public static IntPtr EditWindow(IntPtr window) {
+        return FindWindowEx(window, IntPtr.Zero, "Edit", null);
+    }
+
+    // Remplace le texte du Bloc-notes classique, par WM_SETTEXT.
+    public static bool SetEditText(IntPtr window, string text) {
+        IntPtr edit = EditWindow(window);
+        if (edit == IntPtr.Zero) return false;
+        SendMessage(edit, 0x000C, IntPtr.Zero, text);                              // WM_SETTEXT
+        return true;
+    }
+
+    // La sélection du Bloc-notes classique, début et fin, par EM_GETSEL.
+    // { -1, -1 } : pas de champ « Edit ».
+    public static int[] EditSelection(IntPtr window) {
+        IntPtr edit = EditWindow(window);
+        if (edit == IntPtr.Zero) return new int[] { -1, -1 };
+        int start, end;
+        SendMessage(edit, 0x00B0, out start, out end);                             // EM_GETSEL
+        return new int[] { start, end };
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -214,6 +246,53 @@ function Describe-Windows([int] $processId) {
 function Press-Dictation {
     # Ctrl+Alt+D : le raccourci par défaut de la dictée.
     [Native]::Keys([byte[]] (0x11, 0x12, 0x44))
+}
+
+function Press-Read {
+    # Ctrl+Alt+Espace : le raccourci par défaut de « Lire la sélection ».
+    [Native]::Keys([byte[]] (0x11, 0x12, 0x20))
+}
+
+function Press-Reader {
+    # Ctrl+Alt+S : le raccourci par défaut de « Afficher ou masquer le lecteur ».
+    [Native]::Keys([byte[]] (0x11, 0x12, 0x53))
+}
+
+# Les lignes non vides du journal de l'app, lues sans gêner l'app qui y écrit.
+function Journal-Lines {
+    if (-not (Test-Path $Journal)) { return }
+    $stream = [System.IO.File]::Open($Journal, 'Open', 'Read', 'ReadWrite, Delete')
+    try {
+        $content = (New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)).ReadToEnd()
+    } finally {
+        $stream.Dispose()
+    }
+    $content.Split([string[]] @("`r`n", "`n"), [System.StringSplitOptions]::RemoveEmptyEntries)
+}
+
+# Les lignes du journal écrites après les `$seen` premières, filtrées.
+function Journal-Since([int] $seen, [string] $pattern) {
+    @(Journal-Lines) | Select-Object -Skip $seen | Where-Object { $_ -match $pattern }
+}
+
+# Une fenêtre de l'app montre-t-elle `$needle` : son titre (le document
+# ouvert), ou un élément de son accessibilité ? Dit où, ou $null.
+function Reader-Shows([int] $processId, [string] $needle) {
+    foreach ($h in @(Shown-Windows $processId)) {
+        $title = [Native]::Title($h)
+        if ($title.Contains($needle)) { return "titre « $title »" }
+        try {
+            $top = [System.Windows.Automation.AutomationElement]::FromHandle($h)
+            $all = $top.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            foreach ($element in $all) {
+                $named = $element.Current.Name
+                if ($named -and $named.Contains($needle)) { return "accessibilité « $named »" }
+            }
+        } catch {
+            # Une fenêtre qui change pendant la lecture de l'arbre : au tour suivant.
+        }
+    }
+    return $null
 }
 
 function Notepad-Element([IntPtr] $hwnd) {
@@ -398,6 +477,104 @@ try {
     Check 'lecteur fermé : l''app reste ouverte' (-not $dysflow.HasExited) (Describe-Windows $dysflow.Id)
     if (-not $dysflow.HasExited) {
         Dictate 'dictee-2' 120
+    }
+
+    # 5. Ctrl+Alt+S : le lecteur fermé revient ; devant, il se réduit ;
+    # réduit, il revient.
+    if (-not $dysflow.HasExited) {
+        $before = @(Shown-Windows $dysflow.Id)
+        Press-Reader
+        $reader = Wait-Until { @(Shown-Windows $dysflow.Id | Where-Object { $before -notcontains $_ }) | Select-Object -First 1 } 15 'le lecteur rouvert'
+        Start-Sleep -Seconds 1
+        Shoot 'lecteur-affiche'
+        Check 'Ctrl+Alt+S : le lecteur fermé revient' ($null -ne $reader) (Describe-Windows $dysflow.Id)
+        if ($reader) {
+            $front = Wait-Until { [Native]::GetForegroundWindow() -eq $reader } 5 'le lecteur devant'
+            Check 'Ctrl+Alt+S : le lecteur revient devant' ([bool] $front)
+            if (-not $front) {
+                # La suite veut le lecteur devant : il y est mis à la main.
+                [Native]::Focus($reader) | Out-Null
+                Start-Sleep -Milliseconds 500
+            }
+            Press-Reader
+            $iconic = Wait-Until { [Native]::IsIconic($reader) } 5 'le lecteur réduit'
+            Start-Sleep -Milliseconds 500
+            Shoot 'lecteur-reduit'
+            Check 'Ctrl+Alt+S : devant, le lecteur se réduit' ([bool] $iconic)
+            Press-Reader
+            $back = Wait-Until { [Native]::IsWindowVisible($reader) -and -not [Native]::IsIconic($reader) } 5 'le lecteur rendu'
+            Start-Sleep -Milliseconds 500
+            Shoot 'lecteur-rendu'
+            Check 'Ctrl+Alt+S : réduit, le lecteur revient' ([bool] $back) (Describe-Windows $dysflow.Id)
+        }
+    }
+
+    # 6. Lire la sélection : une phrase sélectionnée dans le Bloc-notes, le
+    # presse-papiers d'avant qui ne bouge pas.
+    $phrase = 'Bonjour, ceci est un essai de lecture.'
+    if (-not $dysflow.HasExited) {
+        Check 'lire la sélection : le Bloc-notes reçoit la phrase' ([Native]::SetEditText($notepadWindow, $phrase))
+        Set-Clipboard -Value $Sentinel
+        [Native]::Focus($notepadWindow) | Out-Null
+        [Native]::Keys([byte[]] (0x11, 0x41))   # Ctrl+A
+        Start-Sleep -Milliseconds 300
+        Check 'lire la sélection : le Bloc-notes a le clavier' ([Native]::GetForegroundWindow() -eq $notepadWindow)
+        $selection = [Native]::EditSelection($notepadWindow)
+        Check 'lire la sélection : toute la phrase est sélectionnée' ($selection[0] -eq 0 -and $selection[1] -eq $phrase.Length) ('(sélection {0}-{1})' -f $selection[0], $selection[1])
+        $seen = @(Journal-Lines).Count
+        Press-Read
+        $line = Wait-Until { Journal-Since $seen 'lire : (UIA|Ctrl\+C) : texte' | Select-Object -First 1 } 10 'la sélection lue, au journal'
+        foreach ($logged in @(Journal-Since $seen 'lire :')) { Say "journal : $logged" }
+        Check 'lire la sélection : le journal dit la sélection lue' ([bool] $line) "($line)"
+        if ($line) {
+            Check 'lire la sélection : toute la phrase est lue' ($line -match "texte, $($phrase.Length) caract")
+        }
+        $where = Wait-Until { Reader-Shows $dysflow.Id 'Bonjour' } 10 'la phrase dans le lecteur'
+        Shoot 'lire-selection'
+        Check 'lire la sélection : le lecteur ouvre la phrase' ([bool] $where) "($where)"
+        Start-Sleep -Milliseconds 1500
+        $clipboard = (Get-Clipboard -Raw)
+        Check 'lire la sélection : le presse-papiers n''a pas bougé' ($clipboard -eq $Sentinel) "(il contient : « $clipboard »)"
+    }
+
+    # 7. Sans sélection : un clic à la fin du texte, puis Ctrl+Alt+Espace lit
+    # le presse-papiers.
+    if (-not $dysflow.HasExited) {
+        $clipText = 'Texte du presse-papiers.'
+        Set-Clipboard -Value $clipText
+        [Native]::Focus($notepadWindow) | Out-Null
+        Start-Sleep -Milliseconds 300
+        $edit = [Native]::EditWindow($notepadWindow)
+        $box = New-Object Native+RECT
+        $placed = ($edit -ne [IntPtr]::Zero) -and [Native]::GetWindowRect($edit, [ref] $box)
+        Check 'sans sélection : le Bloc-notes a un champ de texte' $placed
+        if ($placed) {
+            # Au milieu du champ, sous la seule ligne du texte (loin de la
+            # barre de défilement) : le curseur va à sa fin.
+            [Native]::Click([int] (($box.Left + $box.Right) / 2), [int] (($box.Top + $box.Bottom) / 2))
+            Start-Sleep -Milliseconds 300
+        }
+        Check 'sans sélection : le Bloc-notes a le clavier' ([Native]::GetForegroundWindow() -eq $notepadWindow)
+        $selection = [Native]::EditSelection($notepadWindow)
+        Check 'sans sélection : le curseur est à la fin, rien de sélectionné' ($selection[0] -eq $phrase.Length -and $selection[1] -eq $phrase.Length) ('(sélection {0}-{1})' -f $selection[0], $selection[1])
+        $seen = @(Journal-Lines).Count
+        Press-Read
+        $where = Wait-Until { Reader-Shows $dysflow.Id 'Texte du presse-papiers' } 10 'le presse-papiers dans le lecteur'
+        foreach ($logged in @(Journal-Since $seen 'lire :')) { Say "journal : $logged" }
+        Shoot 'lire-presse-papiers'
+        Check 'sans sélection : le lecteur lit le presse-papiers' ([bool] $where) "($where)"
+    }
+
+    # Avant la mesure au repos, la lecture s'arrête : devant, Ctrl+Alt+S met
+    # le lecteur en pause et le réduit.
+    if ($reader -and -not $dysflow.HasExited) {
+        if ([Native]::GetForegroundWindow() -eq $reader) {
+            Press-Reader
+            $iconic = Wait-Until { [Native]::IsIconic($reader) } 5 'le lecteur réduit'
+            Check 'Ctrl+Alt+S : le lecteur qui lit se réduit' ([bool] $iconic)
+        } else {
+            Say 'le lecteur n''est pas devant : pas de Ctrl+Alt+S avant la mesure au repos'
+        }
     }
 
     # Au repos : le processeur de l'app sur 10 s (une boucle se verrait ici).

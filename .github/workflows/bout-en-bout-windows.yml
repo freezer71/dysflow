@@ -3,7 +3,9 @@
 # (DYSFLOW_ESSAI_MICRO_BUILD=1, feature essai-micro : un WAV à la place du
 # micro), puis scripts/bout-en-bout-windows.ps1 : lancement, icône, roue des
 # réglages au clic, dictée dans le Bloc-notes depuis un profil sans modèle
-# (le vrai téléchargement de Parakeet), presse-papiers rendu, lecteur fermé.
+# (le vrai téléchargement de Parakeet), presse-papiers rendu, lecteur fermé,
+# Ctrl+Alt+S qui ramène et réduit le lecteur, Ctrl+Alt+Espace qui lit la
+# sélection du Bloc-notes, ou le presse-papiers sans sélection.
 # Les captures d'écran et le journal de l'app sont joints, réussite ou non.
 # Ce paquet n'est jamais publié : release.yml construit le sien, sans essai.
 name: Bout en bout Windows
