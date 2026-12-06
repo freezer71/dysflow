@@ -134,6 +134,12 @@ impl FakeGrabber {
     pub fn active(&self) -> Vec<Hotkey> {
         lock(&self.state).live.iter().map(|(_, c, _)| *c).collect()
     }
+
+    /// Le nombre de prises réussies depuis la création : une reprise en
+    /// trop s'y voit.
+    pub fn grabs(&self) -> u64 {
+        lock(&self.state).next
+    }
 }
 
 impl Grabber for FakeGrabber {

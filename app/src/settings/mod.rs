@@ -61,6 +61,7 @@ use crate::session::Session;
 use crate::theme::{self, Palette};
 use crate::transport::ReaderBar;
 
+pub use view::texts::ShortcutNames;
 pub use view::{dictation_command, LoginRow, SettingsMenu, SettingsWindow, SIDEBAR_WIDTH};
 
 /// Les bornes de la vitesse, celles du cœur (`Config::normalised`).
@@ -633,13 +634,15 @@ impl SettingsPage {
 
     /// Ouvre l'enregistreur de `action` : les prises sont lâchées le temps
     /// de la frappe (sinon l'appui partirait au système, pas au champ).
+    /// Celui d'une autre ligne déjà ouvert passe à celle-ci : les prises
+    /// restent lâchées, aucune n'est reprise entre les deux.
     pub(crate) fn start_recording(
         &mut self,
         action: Action,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.recording.is_some()
+        if self.recording == Some(action)
             || !matches!(
                 self.shortcut_state(action, cx),
                 Some(ShortcutState::Grab { .. })
@@ -650,16 +653,21 @@ impl SettingsPage {
         let Some(service) = self.shortcut.clone() else {
             return;
         };
-        self.recording = Some(action);
+        if self.recording.replace(action).is_none() {
+            service.update(cx, |s, cx| s.suspend(cx));
+        }
         self.combo_error = None;
-        service.update(cx, |s, cx| s.suspend(cx));
         let focus = self.shortcut_focus(action).clone();
         focus.focus(window, cx);
         // La perte du focus annule. Posée à chaque ouverture, dans la
         // fenêtre du moment : la page survit à sa fenêtre des réglages, et
-        // l'écoute d'une fenêtre fermée ne verrait plus rien.
-        self._shortcut_blur =
-            Some(cx.on_focus_out(&focus, window, |page, _, _, cx| page.stop_recording(cx)));
+        // l'écoute d'une fenêtre fermée ne verrait plus rien. Seulement si
+        // l'enregistreur est encore celui de cette ligne.
+        self._shortcut_blur = Some(cx.on_focus_out(&focus, window, move |page, _, _, cx| {
+            if page.recording == Some(action) {
+                page.stop_recording(cx)
+            }
+        }));
         // La fenêtre quittée (Alt+Tab, clic dans une autre app) annule
         // aussi, sans attendre de rendu : la perte du focus qui la suit ne
         // se dit qu'au rendu suivant, qu'une fenêtre cachée peut ne jamais

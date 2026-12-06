@@ -10,8 +10,8 @@ use dysflow::config::{Theme, READING_FONTS};
 use dysflow::reader::view::VoiceState;
 use dysflow::tr;
 use gpui::{
-    div, prelude::*, px, Anchor, AnyElement, Context, FontWeight, IntoElement, KeyDownEvent, Role,
-    SharedString, Window,
+    div, prelude::*, px, Anchor, AnyElement, Context, FontWeight, IntoElement, KeyDownEvent,
+    MouseButton, Role, SharedString, Window,
 };
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::{Disableable, Icon, Sizable};
@@ -225,6 +225,12 @@ impl SettingsPage {
     /// « Détectée automatiquement » : la langue de la dictée n'a pas de menu.
     pub fn dictation_language_value() -> &'static str {
         texts::dictation_language_value()
+    }
+
+    /// Les noms que le lecteur d'écran dit des éléments de la ligne de
+    /// `action`, propres à chaque ligne.
+    pub fn shortcut_names(action: Action) -> texts::ShortcutNames {
+        texts::names(action)
     }
 
     /// L'aide de la ligne « Dicter » sous Hyprland.
@@ -844,6 +850,7 @@ impl SettingsPage {
             let copy = kit::button(ids.copy, kit::Kind::Secondary, true, p, cx)
                 .font_weight(controls::MEDIUM)
                 .label(tr!("Copy the command", "Copier la commande"))
+                .accessibility_label(texts::names(action).copy_command)
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()))
                 });
@@ -881,7 +888,7 @@ impl SettingsPage {
                 controls::shortcut_field(
                     ids.field,
                     texts::shortcut(action, system).into(),
-                    ids.label(),
+                    texts::names(action).field,
                     super::not_yet_available().into(),
                     p,
                 ),
@@ -909,10 +916,20 @@ impl SettingsPage {
             ids.field,
             text,
             recording,
-            ids.label(),
+            texts::names(action).field,
             self.shortcut_focus(action),
             p,
             window,
+        )
+        // Un autre enregistreur ouvert passe à ce champ dès l'appui, avant
+        // que sa perte du focus ne le ferme (et ne reprenne les prises).
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |page, _, window, cx| {
+                if page.recording_shortcut() {
+                    page.start_recording(action, window, cx)
+                }
+            }),
         )
         .on_click(cx.listener(move |page, _, window, cx| page.start_recording(action, window, cx)))
         .on_key_down(cx.listener(move |page, event: &KeyDownEvent, window, cx| {
@@ -971,6 +988,7 @@ impl SettingsPage {
         let choose = kit::button(ids.choose, kit::Kind::Secondary, true, p, cx)
             .font_weight(controls::MEDIUM)
             .label(tr!("Choose the shortcut…", "Choisir le raccourci…"))
+            .accessibility_label(texts::names(action).choose)
             .on_click(cx.listener(move |page, _, _, cx| page.choose_shortcut(action, cx)));
         setting_row(
             p,
@@ -981,7 +999,12 @@ impl SettingsPage {
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(controls::shortcut_value(ids.field, text, ids.label(), p))
+                .child(controls::shortcut_value(
+                    ids.field,
+                    text,
+                    texts::names(action).field,
+                    p,
+                ))
                 .child(
                     div()
                         .debug_selector(move || ids.choose.to_string())
@@ -1007,6 +1030,7 @@ impl SettingsPage {
         let copy = kit::button(ids.copy, kit::Kind::Secondary, true, p, cx)
             .font_weight(controls::MEDIUM)
             .label(tr!("Copy the line", "Copier la ligne"))
+            .accessibility_label(texts::names(action).copy_line)
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(copied.clone()))
             });
@@ -1026,10 +1050,7 @@ impl SettingsPage {
                     .id(ids.field)
                     .debug_selector(move || ids.field.to_string())
                     .role(Role::Code)
-                    .aria_label(tr!(
-                        "Line to add to the Hyprland configuration",
-                        "Ligne à ajouter à la configuration de Hyprland"
-                    ))
+                    .aria_label(texts::names(action).line)
                     .aria_value(shown.clone())
                     .px(px(10.0))
                     .py(px(7.0))
@@ -1840,7 +1861,6 @@ pub fn login_row(support: &LoginSupport, state: Option<bool>, system: System) ->
 /// (`settings-shortcut-read…`) et du lecteur (`settings-shortcut-reader…`).
 #[derive(Clone, Copy)]
 struct ShortcutIds {
-    action: Action,
     field: &'static str,
     copy: &'static str,
     choose: &'static str,
@@ -1874,20 +1894,11 @@ impl ShortcutIds {
             ],
         };
         ShortcutIds {
-            action,
             field,
             copy,
             choose,
             error,
             why,
-        }
-    }
-
-    /// Ce que le lecteur d'écran dit du champ.
-    fn label(self) -> &'static str {
-        match self.action {
-            Action::Dictate => tr!("Dictation shortcut", "Raccourci de la dictée"),
-            action => action.title(),
         }
     }
 }
@@ -1977,6 +1988,79 @@ pub(crate) mod texts {
                 "Le texte sélectionné, sinon le presse-papiers"
             ),
             Action::ToggleReader => tr!("At its last size", "Dans sa dernière taille"),
+        }
+    }
+
+    /// Les noms que le lecteur d'écran dit des éléments d'une ligne de
+    /// raccourci : les textes visibles (« Copier la commande »…) sont les
+    /// mêmes sur les trois lignes, les noms disent l'action.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct ShortcutNames {
+        /// Le champ du raccourci.
+        pub field: &'static str,
+        /// « Copier la commande ».
+        pub copy_command: &'static str,
+        /// « Choisir le raccourci… » (le portail).
+        pub choose: &'static str,
+        /// « Copier la ligne » (Hyprland).
+        pub copy_line: &'static str,
+        /// La liaison de Hyprland à ajouter.
+        pub line: &'static str,
+    }
+
+    pub fn names(action: Action) -> ShortcutNames {
+        match action {
+            Action::Dictate => ShortcutNames {
+                field: tr!("Dictation shortcut", "Raccourci de la dictée"),
+                copy_command: tr!(
+                    "Copy the dictation command",
+                    "Copier la commande de la dictée"
+                ),
+                choose: tr!(
+                    "Choose the dictation shortcut…",
+                    "Choisir le raccourci de la dictée…"
+                ),
+                copy_line: tr!("Copy the dictation line", "Copier la ligne de la dictée"),
+                line: tr!(
+                    "Line to add to the Hyprland configuration for dictation",
+                    "Ligne à ajouter à la configuration de Hyprland pour la dictée"
+                ),
+            },
+            Action::ReadSelection => ShortcutNames {
+                field: tr!(
+                    "Read selection shortcut",
+                    "Raccourci de la lecture de la sélection"
+                ),
+                copy_command: tr!(
+                    "Copy the read selection command",
+                    "Copier la commande de la lecture de la sélection"
+                ),
+                choose: tr!(
+                    "Choose the read selection shortcut…",
+                    "Choisir le raccourci de la lecture de la sélection…"
+                ),
+                copy_line: tr!(
+                    "Copy the read selection line",
+                    "Copier la ligne de la lecture de la sélection"
+                ),
+                line: tr!(
+                    "Line to add to the Hyprland configuration for reading the selection",
+                    "Ligne à ajouter à la configuration de Hyprland pour la lecture de la sélection"
+                ),
+            },
+            Action::ToggleReader => ShortcutNames {
+                field: tr!("Reader shortcut", "Raccourci du lecteur"),
+                copy_command: tr!("Copy the reader command", "Copier la commande du lecteur"),
+                choose: tr!(
+                    "Choose the reader shortcut…",
+                    "Choisir le raccourci du lecteur…"
+                ),
+                copy_line: tr!("Copy the reader line", "Copier la ligne du lecteur"),
+                line: tr!(
+                    "Line to add to the Hyprland configuration for the reader",
+                    "Ligne à ajouter à la configuration de Hyprland pour le lecteur"
+                ),
+            },
         }
     }
 

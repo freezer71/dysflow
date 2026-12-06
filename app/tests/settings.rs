@@ -34,7 +34,9 @@ use dysflow_app::hotkey::service::ShortcutService;
 use dysflow_app::hotkey::{Action, FakeGrabber, Grabber, Hotkey};
 use dysflow_app::session::Session;
 use dysflow_app::settings::models::Table;
-use dysflow_app::settings::{not_yet_available, Section, SettingsMenu, SettingsPage, System};
+use dysflow_app::settings::{
+    not_yet_available, Section, SettingsMenu, SettingsPage, ShortcutNames, System,
+};
 use dysflow_app::theme::{self, Appearance};
 use dysflow_app::tray::TrayStatus;
 use dysflow_app::window::MainWindow;
@@ -2350,4 +2352,91 @@ fn no_shortcut_row_is_unavailable_outside_the_mac(cx: &mut TestAppContext) {
     let before = portal.chosen();
     click_on(&mut sw, "settings-shortcut-reader-choose");
     assert_eq!(portal.chosen(), before + 1);
+}
+
+/// Pendant l'enregistrement d'une ligne, un clic sur le champ d'une autre
+/// l'ouvre aussitôt : l'enregistreur passe d'une ligne à l'autre, les prises
+/// restent lâchées, aucune n'est reprise entre les deux.
+#[gpui::test]
+fn clicking_another_row_moves_the_recorder(cx: &mut TestAppContext) {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    set_ui_lang(UiLang::Fr);
+    let session = session();
+    let (main, cx) = window(cx, &session);
+    let grabber = FakeGrabber::new();
+    let service = shortcut_service(&session, Some(&grabber), &FakePortal::absent(), cx);
+    let (page, mut sw) = open_shortcuts(&main, Some(&service), cx);
+    sw.update(|window, _| window.activate_window());
+    settle(&mut sw);
+
+    click_on(&mut sw, "settings-shortcut-read");
+    assert!(grabber.active().is_empty());
+    let grabs = grabber.grabs();
+    click_on(&mut sw, "settings-shortcut-reader");
+    assert!(recording(&page, &mut sw));
+    assert_eq!(
+        action_text(&page, Action::ToggleReader, &mut sw),
+        "Tapez le raccourci…"
+    );
+    assert_eq!(
+        action_text(&page, Action::ReadSelection, &mut sw),
+        "Ctrl+Alt+Space"
+    );
+    assert!(grabber.active().is_empty(), "les prises restent lâchées");
+    assert_eq!(grabber.grabs(), grabs, "aucune reprise entre les deux");
+
+    // La frappe va à la ligne ouverte en dernier.
+    sw.simulate_keystrokes("ctrl-alt-r");
+    settle(&mut sw);
+    assert!(!recording(&page, &mut sw));
+    assert_eq!(
+        session.ask(|r| r.settings().reader_shortcut).as_deref(),
+        Some("Ctrl+Alt+R")
+    );
+    assert_eq!(
+        session.ask(|r| r.settings().read_shortcut).as_deref(),
+        Some("Ctrl+Alt+Space")
+    );
+    assert_eq!(grabber.active().len(), 3);
+}
+
+/// Le lecteur d'écran distingue les trois lignes : leurs textes visibles
+/// sont les mêmes (« Copier la commande »…), leurs noms disent l'action.
+#[test]
+fn each_shortcut_row_has_its_own_accessible_names() {
+    let _serial = serial();
+    let _lang = LangGuard::keep();
+    for lang in [UiLang::Fr, UiLang::En] {
+        set_ui_lang(lang);
+        let names = Action::ALL.map(SettingsPage::shortcut_names);
+        let parts: [fn(&ShortcutNames) -> &'static str; 5] = [
+            |n| n.field,
+            |n| n.copy_command,
+            |n| n.choose,
+            |n| n.copy_line,
+            |n| n.line,
+        ];
+        for field in parts {
+            let [a, b, c] = names.each_ref().map(field);
+            assert!(a != b && b != c && a != c, "{a} / {b} / {c}");
+        }
+    }
+    set_ui_lang(UiLang::Fr);
+    let read = SettingsPage::shortcut_names(Action::ReadSelection);
+    assert_eq!(read.field, "Raccourci de la lecture de la sélection");
+    assert_eq!(
+        read.copy_command,
+        "Copier la commande de la lecture de la sélection"
+    );
+    assert_eq!(
+        SettingsPage::shortcut_names(Action::Dictate).field,
+        "Raccourci de la dictée",
+        "inchangé pour la dictée"
+    );
+    set_ui_lang(UiLang::En);
+    assert_eq!(
+        SettingsPage::shortcut_names(Action::ToggleReader).copy_command,
+        "Copy the reader command"
+    );
 }
