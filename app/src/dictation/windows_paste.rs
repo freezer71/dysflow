@@ -25,6 +25,7 @@ pub const VK_MENU: u16 = 0x12;
 pub const VK_LWIN: u16 = 0x5B;
 pub const VK_RWIN: u16 = 0x5C;
 pub const VK_V: u16 = 0x56;
+pub const VK_C: u16 = 0x43;
 
 /// Les touches qui, tenues, changeraient Ctrl+V en un autre raccourci. Ctrl
 /// tenu ne gêne pas.
@@ -62,12 +63,18 @@ pub const CF_GDIOBJLAST: u32 = 0x3FF;
 /// Les pas de Ctrl+V : (touche, enfoncée). Ctrl déjà tenu par l'utilisateur
 /// n'est ni posé ni relâché (le relâcher le lâcherait sous ses doigts).
 pub fn paste_keys(ctrl_held: bool) -> Vec<(u16, bool)> {
+    ctrl_chord(VK_V, ctrl_held)
+}
+
+/// Les pas de Ctrl + `vk` (Ctrl+V du collage, Ctrl+C de la lecture de la
+/// sélection), Ctrl déjà tenu laissé tel quel.
+pub fn ctrl_chord(vk: u16, ctrl_held: bool) -> Vec<(u16, bool)> {
     let mut keys = Vec::with_capacity(4);
     if !ctrl_held {
         keys.push((VK_CONTROL, true));
     }
-    keys.push((VK_V, true));
-    keys.push((VK_V, false));
+    keys.push((vk, true));
+    keys.push((vk, false));
     if !ctrl_held {
         keys.push((VK_CONTROL, false));
     }
@@ -151,7 +158,7 @@ pub fn utf16_nul(text: &str) -> Vec<u16> {
 pub use system::WindowsDeliverer;
 
 #[cfg(windows)]
-mod system {
+pub(crate) mod system {
     use super::*;
     use crate::dictation::deliver::{Deliverer, Delivery};
     use crate::hotkey::portal::BoxFuture;
@@ -266,7 +273,7 @@ mod system {
 
     /// Attend, `RELEASE_WAIT` au plus, que Maj, Alt et Windows soient
     /// relâchés ; faux s'ils ne le sont pas.
-    fn wait_for_release() -> bool {
+    pub(crate) fn wait_for_release() -> bool {
         let deadline = std::time::Instant::now() + RELEASE_WAIT;
         loop {
             if !spoiler_held(key_down) {
@@ -279,13 +286,13 @@ mod system {
         }
     }
 
-    fn key_down(vk: u16) -> bool {
+    pub(crate) fn key_down(vk: u16) -> bool {
         // SAFETY : lit l'état d'une touche ; le bit de poids fort dit
         // « enfoncée ».
         unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
     }
 
-    fn send_keys(keys: &[(u16, bool)]) -> Result<(), String> {
+    pub(crate) fn send_keys(keys: &[(u16, bool)]) -> Result<(), String> {
         let inputs: Vec<INPUT> = keys
             .iter()
             .map(|&(vk, down)| INPUT {
@@ -319,12 +326,12 @@ mod system {
 
     /// Une fenêtre à messages seule (jamais montrée) : le presse-papiers
     /// veut un propriétaire pour qu'on y écrive.
-    struct Board {
+    pub(crate) struct Board {
         hwnd: HWND,
     }
 
     impl Board {
-        fn new() -> Option<Board> {
+        pub(crate) fn new() -> Option<Board> {
             // SAFETY : la classe prédéfinie « STATIC », parent HWND_MESSAGE :
             // une fenêtre sans affichage, détruite par `Drop` sur ce fil.
             let hwnd = unsafe {
@@ -354,7 +361,7 @@ mod system {
         }
 
         /// Ouvre le presse-papiers, `OPEN_TRIES` fois au plus.
-        fn open(&self) -> Option<Open> {
+        pub(crate) fn open(&self) -> Option<Open> {
             for _ in 0..OPEN_TRIES {
                 // SAFETY : notre fenêtre, vivante ; fermé par `Open::drop`.
                 if unsafe { OpenClipboard(self.hwnd) } != 0 {
@@ -380,19 +387,7 @@ mod system {
                 unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
             open.set(CF_UNICODETEXT, bytes)?;
             if transient {
-                // Les marques de Windows : « ne pas surveiller », « pas dans
-                // l'historique », « pas dans le nuage » (un DWORD à 0).
-                for name in [
-                    w!("ExcludeClipboardContentFromMonitorProcessing"),
-                    w!("CanIncludeInClipboardHistory"),
-                    w!("CanUploadToCloudClipboard"),
-                ] {
-                    // SAFETY : un nom terminé par un NUL.
-                    let format = unsafe { RegisterClipboardFormatW(name) };
-                    if format != 0 {
-                        let _ = open.set(format, &0u32.to_le_bytes());
-                    }
-                }
+                open.mark_transient();
             }
             Ok(())
         }
@@ -427,10 +422,10 @@ mod system {
     }
 
     /// Le presse-papiers ouvert ; fermé au `Drop`.
-    struct Open;
+    pub(crate) struct Open;
 
     impl Open {
-        fn empty(&self) -> Result<(), String> {
+        pub(crate) fn empty(&self) -> Result<(), String> {
             // SAFETY : le presse-papiers est ouvert par nous.
             if unsafe { EmptyClipboard() } != 0 {
                 Ok(())
@@ -439,9 +434,26 @@ mod system {
             }
         }
 
+        /// Les marques de Windows qui tiennent le contenu posé hors de
+        /// l'historique et du nuage : « ne pas surveiller », « pas dans
+        /// l'historique », « pas dans le nuage » (un DWORD à 0).
+        pub(crate) fn mark_transient(&self) {
+            for name in [
+                w!("ExcludeClipboardContentFromMonitorProcessing"),
+                w!("CanIncludeInClipboardHistory"),
+                w!("CanUploadToCloudClipboard"),
+            ] {
+                // SAFETY : un nom terminé par un NUL.
+                let format = unsafe { RegisterClipboardFormatW(name) };
+                if format != 0 {
+                    let _ = self.set(format, &0u32.to_le_bytes());
+                }
+            }
+        }
+
         /// Pose un format : ses octets dans une mémoire que le
         /// presse-papiers prend.
-        fn set(&self, format: u32, bytes: &[u8]) -> Result<(), String> {
+        pub(crate) fn set(&self, format: u32, bytes: &[u8]) -> Result<(), String> {
             // SAFETY : une mémoire neuve, remplie sous verrou ; donnée au
             // presse-papiers, ou libérée si elle est refusée.
             unsafe {
@@ -466,7 +478,7 @@ mod system {
         }
 
         /// L'ancien contenu : chaque format à mémoire, lu en entier.
-        fn save(&self) -> Restore {
+        pub(crate) fn save(&self) -> Restore {
             let mut offered = Vec::new();
             let mut format = 0;
             loop {
@@ -484,7 +496,7 @@ mod system {
             what_to_restore(&offered, read)
         }
 
-        fn read(&self, format: u32) -> Option<Vec<u8>> {
+        pub(crate) fn read(&self, format: u32) -> Option<Vec<u8>> {
             // SAFETY : la mémoire appartient au presse-papiers, ouvert par
             // nous ; lue sous verrou, sur sa taille, puis rendue.
             unsafe {

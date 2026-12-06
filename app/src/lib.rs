@@ -451,6 +451,14 @@ pub fn run(launch: Launch) {
                         cx,
                     );
                 }
+                // « Lire la sélection » sous Windows : UI Automation d'abord,
+                // Ctrl+C simulé en repli. Ici seulement : les essais passent
+                // des doublures.
+                #[cfg(windows)]
+                shell.set_capture(Arc::new(capture::CaptureChain::new(vec![
+                    Arc::new(capture::windows_uia::Uia),
+                    Arc::new(capture::windows_copy::CtrlC),
+                ])));
                 match launch.mode {
                     Mode::Window => {
                         // Ici, l'échec de la fenêtre est une erreur rendue :
