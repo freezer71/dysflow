@@ -15,6 +15,8 @@ use dysflow::reader::command::Command;
 use dysflow::reader::handle::{ReaderHandle, Request};
 use dysflow::reader::view::Snapshot;
 use dysflow_app::capture::{CaptureChain, CaptureOutcome, TextSource, Veto};
+use dysflow_app::hotkey::portal::FakePortal;
+use dysflow_app::hotkey::{FakeGrabber, Grabber, Hotkey};
 use dysflow_app::instance::protocol::Answer;
 use dysflow_app::session::Session;
 use dysflow_app::shell::AppShell;
@@ -234,6 +236,25 @@ fn toggle_opens_a_reader_never_opened(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(shell.read_with(cx, |s, _| s.reader().is_some()));
     assert_eq!(cx.windows().len(), 1);
+}
+
+/// Le raccourci de la prise directe mène au shell : Ctrl+Alt+S affiche le
+/// lecteur (aucune vraie touche prise : la doublure).
+#[gpui::test]
+fn the_toggle_shortcut_shows_the_reader(cx: &mut TestAppContext) {
+    let shell = shell_with(cx, session(), TrayStatus::Shown);
+    // Le service lit les réglages sur le fil du lecteur.
+    cx.executor().allow_parking();
+    let grabber = FakeGrabber::new();
+    let given = Arc::new(grabber.clone()) as Arc<dyn Grabber>;
+    shell.update(cx, |s, cx| {
+        s.start_shortcut(Some(given), Arc::new(FakePortal::absent()), cx)
+    });
+    cx.run_until_parked();
+    assert!(shell.read_with(cx, |s, _| s.reader().is_none()));
+    grabber.press(Hotkey::parse("Ctrl+Alt+S").unwrap());
+    cx.run_until_parked();
+    assert!(shell.read_with(cx, |s, _| s.reader().is_some()));
 }
 
 /// La plateforme de test de GPUI n'a pas de fenêtre réduite (`minimize` y

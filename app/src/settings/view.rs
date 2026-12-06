@@ -939,7 +939,7 @@ impl SettingsPage {
                     // Une alerte : le lecteur d'écran la dit dès qu'elle
                     // paraît, sans que le focus quitte le champ.
                     .role(Role::Alert)
-                    .aria_label(e)
+                    .aria_label(e.clone())
                     .px(px(kit::INSET))
                     .pb(px(14.0))
                     .text_size(px(12.0))

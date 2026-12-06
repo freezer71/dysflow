@@ -31,7 +31,7 @@ use dysflow_app::hotkey::portal::FakePortal;
 use dysflow_app::hotkey::service::{
     choose_means, Means, ShortcutError, ShortcutService, ShortcutState,
 };
-use dysflow_app::hotkey::{FakeGrabber, Grabber, Hotkey};
+use dysflow_app::hotkey::{Action, FakeGrabber, Grabber, Hotkey};
 use dysflow_app::session::Session;
 use gpui::{AppContext, Entity, Subscription, TestAppContext};
 
@@ -41,6 +41,12 @@ fn combo(text: &str) -> Hotkey {
 
 fn ctrl_alt_d() -> Hotkey {
     combo("Ctrl+Alt+D")
+}
+
+/// Les trois combinaisons par défaut, dans l'ordre des prises du
+/// lancement ; `dictate` à la place de celle de la dictée.
+fn three(dictate: Hotkey) -> Vec<Hotkey> {
+    vec![dictate, combo("Ctrl+Alt+Space"), combo("Ctrl+Alt+S")]
 }
 
 fn silent_session() -> Arc<Session> {
@@ -53,7 +59,9 @@ struct Rig {
     session: Arc<Session>,
     /// Les demandes reçues par l'abonné de `DictationRequests`.
     got: Rc<RefCell<Vec<DictationRequest>>>,
-    _subscription: Subscription,
+    /// Les actions émises par le service.
+    actions: Rc<RefCell<Vec<Action>>>,
+    _subscriptions: [Subscription; 2],
 }
 
 /// Le service sur `session`, avec `grabber` (la prise directe, `None` sous
@@ -81,19 +89,31 @@ fn rig(
     let (given_requests, given_session) = (requests.clone(), Arc::clone(&session));
     let service =
         cx.new(|cx| ShortcutService::new(given_requests, given_session, grabber, portal, cx));
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let emitted = Rc::clone(&actions);
+    let listened = cx.update(|cx| {
+        cx.subscribe(&service, move |_, a: &Action, _| {
+            emitted.borrow_mut().push(*a)
+        })
+    });
     cx.run_until_parked();
     Rig {
         service,
         requests,
         session,
         got,
-        _subscription: subscription,
+        actions,
+        _subscriptions: [subscription, listened],
     }
 }
 
 impl Rig {
     fn state(&self, cx: &mut TestAppContext) -> ShortcutState {
-        self.service.read_with(cx, |s, _| s.state().clone())
+        self.state_of(Action::Dictate, cx)
+    }
+
+    fn state_of(&self, action: Action, cx: &mut TestAppContext) -> ShortcutState {
+        self.service.read_with(cx, |s, _| s.state(action).clone())
     }
 
     fn set_active(&self, on: bool, cx: &mut TestAppContext) {
@@ -107,6 +127,10 @@ impl Rig {
 
     fn got(&self) -> Vec<DictationRequest> {
         self.got.borrow().clone()
+    }
+
+    fn actions(&self) -> Vec<Action> {
+        self.actions.borrow().clone()
     }
 }
 
@@ -167,7 +191,7 @@ fn the_default_combo_is_grabbed_without_asking(cx: &mut TestAppContext) {
     let grabber = FakeGrabber::new();
     let portal = FakePortal::absent();
     let rig = rig(cx, silent_session(), Some(&grabber), &portal);
-    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+    assert_eq!(grabber.active(), three(ctrl_alt_d()));
     assert_eq!(
         rig.state(cx),
         ShortcutState::Grab {
@@ -190,7 +214,7 @@ fn an_unreadable_combo_falls_back_to_ctrl_alt_d(cx: &mut TestAppContext) {
         .wait();
     let grabber = FakeGrabber::new();
     let rig = rig(cx, session, Some(&grabber), &FakePortal::absent());
-    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+    assert_eq!(grabber.active(), three(ctrl_alt_d()));
     assert_eq!(
         rig.state(cx),
         ShortcutState::Grab {
@@ -217,17 +241,192 @@ fn a_press_toggles_the_dictation(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_three_defaults_are_taken_at_launch(cx: &mut TestAppContext) {
+    let grabber = FakeGrabber::new();
+    let rig = rig(cx, silent_session(), Some(&grabber), &FakePortal::absent());
+    assert_eq!(
+        grabber.active(),
+        vec![
+            combo("Ctrl+Alt+D"),
+            combo("Ctrl+Alt+Space"),
+            combo("Ctrl+Alt+S")
+        ]
+    );
+    for action in Action::ALL {
+        assert_eq!(
+            rig.state_of(action, cx),
+            ShortcutState::Grab {
+                combo: action.default_combo(),
+                error: None
+            }
+        );
+    }
+}
+
+/// Les combinaisons du lancement viennent des réglages de chaque action.
+#[gpui::test]
+fn each_combo_is_read_from_its_setting(cx: &mut TestAppContext) {
+    let session = silent_session();
+    let patch = SettingsPatch {
+        read_shortcut: Some("Ctrl+Alt+L".into()),
+        reader_shortcut: Some("Ctrl+Pomme".into()),
+        ..Default::default()
+    };
+    session
+        .post(move |r| r.update_settings(&patch, Instant::now()).is_ok())
+        .wait();
+    let grabber = FakeGrabber::new();
+    let rig = rig(cx, session, Some(&grabber), &FakePortal::absent());
+    assert_eq!(
+        grabber.active(),
+        vec![ctrl_alt_d(), combo("Ctrl+Alt+L"), combo("Ctrl+Alt+S")],
+        "un réglage illisible prend la combinaison par défaut"
+    );
+    assert_eq!(
+        rig.state_of(Action::ReadSelection, cx),
+        ShortcutState::Grab {
+            combo: combo("Ctrl+Alt+L"),
+            error: None
+        }
+    );
+}
+
+#[gpui::test]
+fn a_press_on_the_read_combo_emits_read_selection(cx: &mut TestAppContext) {
+    let grabber = FakeGrabber::new();
+    let rig = rig(cx, silent_session(), Some(&grabber), &FakePortal::absent());
+    grabber.press(combo("Ctrl+Alt+Space"));
+    cx.run_until_parked();
+    assert_eq!(rig.actions(), vec![Action::ReadSelection]);
+    assert!(rig.got().is_empty(), "aucune requête de dictée");
+    grabber.press(combo("Ctrl+Alt+S"));
+    cx.run_until_parked();
+    assert_eq!(
+        rig.actions(),
+        vec![Action::ReadSelection, Action::ToggleReader]
+    );
+    assert!(rig.got().is_empty());
+    // La dictée émet aussi son action, et garde sa requête.
+    grabber.press(ctrl_alt_d());
+    cx.run_until_parked();
+    assert_eq!(
+        rig.actions(),
+        vec![Action::ReadSelection, Action::ToggleReader, Action::Dictate]
+    );
+    assert_eq!(rig.got(), vec![DictationRequest::Toggle]);
+}
+
+/// Une combinaison déjà tenue par une autre ligne de Dysflow : refusée
+/// avant toute prise, l'ancienne reste tenue, rien n'est enregistré.
+#[gpui::test]
+fn a_combo_used_by_another_line_is_refused(cx: &mut TestAppContext) {
+    let grabber = FakeGrabber::new();
+    let rig = rig(cx, silent_session(), Some(&grabber), &FakePortal::absent());
+    rig.service.update(cx, |s, cx| {
+        s.set_combo(Action::ToggleReader, ctrl_alt_d(), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        rig.state_of(Action::ToggleReader, cx),
+        ShortcutState::Grab {
+            combo: combo("Ctrl+Alt+S"),
+            error: Some(ShortcutError::Duplicate(Action::Dictate))
+        }
+    );
+    assert_eq!(
+        grabber.active(),
+        three(ctrl_alt_d()),
+        "Ctrl+Alt+S reste tenue"
+    );
+    assert_eq!(rig.settings().reader_shortcut, "Ctrl+Alt+S");
+    assert_eq!(
+        rig.state(cx),
+        ShortcutState::Grab {
+            combo: ctrl_alt_d(),
+            error: None
+        },
+        "la dictée ne bouge pas"
+    );
+    // Pendant l'enregistreur aussi : l'ancienne revient, l'erreur reste.
+    rig.service.update(cx, |s, cx| {
+        s.suspend(cx);
+        s.set_combo(Action::ToggleReader, combo("Ctrl+Alt+Space"), cx);
+        s.resume(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        rig.state_of(Action::ToggleReader, cx),
+        ShortcutState::Grab {
+            combo: combo("Ctrl+Alt+S"),
+            error: Some(ShortcutError::Duplicate(Action::ReadSelection))
+        }
+    );
+    assert_eq!(
+        grabber.active(),
+        vec![combo("Ctrl+Alt+S"), ctrl_alt_d(), combo("Ctrl+Alt+Space")]
+    );
+    assert_eq!(rig.settings().reader_shortcut, "Ctrl+Alt+S");
+}
+
+#[test]
+fn a_duplicate_names_the_other_line() {
+    with_ui_lang(UiLang::Fr, || {
+        assert_eq!(
+            ShortcutError::Duplicate(Action::Dictate).message(),
+            "Déjà pris par « Dicter » dans Dysflow"
+        );
+    });
+    with_ui_lang(UiLang::En, || {
+        assert_eq!(
+            ShortcutError::Duplicate(Action::ReadSelection).message(),
+            "Already used by \u{201c}Read the selection\u{201d} in Dysflow"
+        );
+    });
+}
+
+#[gpui::test]
+fn the_recorder_releases_all_three(cx: &mut TestAppContext) {
+    let grabber = FakeGrabber::new();
+    let rig = rig(cx, silent_session(), Some(&grabber), &FakePortal::absent());
+    rig.service.update(cx, |s, cx| s.suspend(cx));
+    cx.run_until_parked();
+    assert!(grabber.active().is_empty(), "les trois sont lâchées");
+    grabber.press(combo("Ctrl+Alt+Space"));
+    cx.run_until_parked();
+    assert!(rig.actions().is_empty());
+    rig.service.update(cx, |s, cx| s.resume(cx));
+    cx.run_until_parked();
+    assert_eq!(grabber.active(), three(ctrl_alt_d()), "les trois reprises");
+    for action in Action::ALL {
+        assert_eq!(
+            rig.state_of(action, cx),
+            ShortcutState::Grab {
+                combo: action.default_combo(),
+                error: None
+            }
+        );
+    }
+}
+
+#[gpui::test]
 fn escape_is_held_only_during_a_dictation(cx: &mut TestAppContext) {
     let grabber = FakeGrabber::new();
     let rig = rig(cx, silent_session(), Some(&grabber), &FakePortal::absent());
-    assert_eq!(grabber.active(), vec![ctrl_alt_d()], "pas d'Échap au repos");
+    assert_eq!(
+        grabber.active(),
+        three(ctrl_alt_d()),
+        "pas d'Échap au repos"
+    );
     // Un Échap au repos ne va nulle part.
     grabber.press(Hotkey::escape());
     cx.run_until_parked();
     assert!(rig.got().is_empty());
 
     rig.set_active(true, cx);
-    assert_eq!(grabber.active(), vec![ctrl_alt_d(), Hotkey::escape()]);
+    assert_eq!(
+        grabber.active(),
+        [three(ctrl_alt_d()), vec![Hotkey::escape()]].concat()
+    );
     grabber.press(Hotkey::escape());
     cx.run_until_parked();
     assert_eq!(rig.got(), vec![DictationRequest::Cancel]);
@@ -235,15 +434,18 @@ fn escape_is_held_only_during_a_dictation(cx: &mut TestAppContext) {
     rig.set_active(false, cx);
     assert_eq!(
         grabber.active(),
-        vec![ctrl_alt_d()],
+        three(ctrl_alt_d()),
         "Échap revient aux autres apps"
     );
 
     // Une seconde dictée le reprend, une fin le rend encore.
     rig.set_active(true, cx);
-    assert_eq!(grabber.active(), vec![ctrl_alt_d(), Hotkey::escape()]);
+    assert_eq!(
+        grabber.active(),
+        [three(ctrl_alt_d()), vec![Hotkey::escape()]].concat()
+    );
     rig.set_active(false, cx);
-    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+    assert_eq!(grabber.active(), three(ctrl_alt_d()));
 }
 
 #[gpui::test]
@@ -255,7 +457,7 @@ fn a_refused_escape_says_nothing(cx: &mut TestAppContext) {
     // Les reprises d'Échap (Ruling 6) passent.
     cx.executor().advance_clock(Duration::from_millis(500));
     cx.run_until_parked();
-    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+    assert_eq!(grabber.active(), three(ctrl_alt_d()));
     assert_eq!(
         rig.state(cx),
         ShortcutState::Grab {
@@ -271,9 +473,10 @@ fn a_taken_combo_keeps_the_old_one(cx: &mut TestAppContext) {
     let rig = rig(cx, silent_session(), Some(&grabber), &FakePortal::absent());
     let taken = combo("Ctrl+Shift+Space");
     grabber.take(taken);
-    rig.service.update(cx, |s, cx| s.set_combo(taken, cx));
+    rig.service
+        .update(cx, |s, cx| s.set_combo(Action::Dictate, taken, cx));
     cx.run_until_parked();
-    assert_eq!(grabber.active(), vec![ctrl_alt_d()], "l'ancien reste pris");
+    assert_eq!(grabber.active(), three(ctrl_alt_d()), "l'ancien reste pris");
     assert_eq!(
         rig.state(cx),
         ShortcutState::Grab {
@@ -290,9 +493,13 @@ fn a_taken_combo_keeps_the_old_one(cx: &mut TestAppContext) {
     // Une combinaison libre remplace l'ancienne, qui est lâchée, et
     // s'enregistre.
     let free = combo("Ctrl+Alt+K");
-    rig.service.update(cx, |s, cx| s.set_combo(free, cx));
+    rig.service
+        .update(cx, |s, cx| s.set_combo(Action::Dictate, free, cx));
     cx.run_until_parked();
-    assert_eq!(grabber.active(), vec![free]);
+    assert_eq!(
+        grabber.active(),
+        vec![combo("Ctrl+Alt+Space"), combo("Ctrl+Alt+S"), free]
+    );
     assert_eq!(
         rig.state(cx),
         ShortcutState::Grab {
@@ -317,30 +524,32 @@ fn recording_suspends_then_resumes_the_grab(cx: &mut TestAppContext) {
     assert!(rig.got().is_empty());
     rig.service.update(cx, |s, cx| s.resume(cx));
     cx.run_until_parked();
-    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+    assert_eq!(grabber.active(), three(ctrl_alt_d()));
 
     // Enregistrer la même combinaison : reprise, sans erreur.
     rig.service.update(cx, |s, cx| s.suspend(cx));
     rig.service
-        .update(cx, |s, cx| s.set_combo(ctrl_alt_d(), cx));
+        .update(cx, |s, cx| s.set_combo(Action::Dictate, ctrl_alt_d(), cx));
     cx.run_until_parked();
-    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+    assert_eq!(grabber.active(), three(ctrl_alt_d()));
 
     // Enregistrer une nouvelle combinaison : elle seule est prise.
     let next = combo("Ctrl+Shift+K");
     rig.service.update(cx, |s, cx| s.suspend(cx));
-    rig.service.update(cx, |s, cx| s.set_combo(next, cx));
+    rig.service
+        .update(cx, |s, cx| s.set_combo(Action::Dictate, next, cx));
     cx.run_until_parked();
-    assert_eq!(grabber.active(), vec![next]);
+    assert_eq!(grabber.active(), three(next));
     assert_eq!(rig.settings().dictation_shortcut, "Ctrl+Shift+K");
 
     // Une combinaison prise pendant l'enregistrement : l'ancienne revient.
-    let taken = combo("Ctrl+Alt+Space");
+    let taken = combo("Ctrl+Alt+J");
     grabber.take(taken);
     rig.service.update(cx, |s, cx| s.suspend(cx));
-    rig.service.update(cx, |s, cx| s.set_combo(taken, cx));
+    rig.service
+        .update(cx, |s, cx| s.set_combo(Action::Dictate, taken, cx));
     cx.run_until_parked();
-    assert_eq!(grabber.active(), vec![next]);
+    assert_eq!(grabber.active(), three(next));
     assert_eq!(
         rig.state(cx),
         ShortcutState::Grab {
@@ -352,7 +561,7 @@ fn recording_suspends_then_resumes_the_grab(cx: &mut TestAppContext) {
     // Hors de l'enregistreur, une reprise ne prend rien de plus.
     rig.service.update(cx, |s, cx| s.resume(cx));
     cx.run_until_parked();
-    assert_eq!(grabber.active(), vec![next]);
+    assert_eq!(grabber.active(), three(next));
 }
 
 /// Une combinaison jamais tenue (déjà prise au lancement, Xfce) puis
@@ -372,14 +581,14 @@ fn a_combo_never_held_says_taken_not_lost(cx: &mut TestAppContext) {
     rig.service.update(cx, |s, cx| s.resume(cx));
     cx.executor().advance_clock(Duration::from_millis(500));
     cx.run_until_parked();
-    assert!(grabber.active().is_empty());
+    assert_eq!(grabber.active(), three(ctrl_alt_d())[1..]);
     assert_eq!(rig.state(cx), taken);
     // Une nouvelle refusée aussi : l'ancienne, jamais tenue, dit « pris ».
     let other = combo("Ctrl+Alt+K");
     grabber.take(other);
     rig.service.update(cx, |s, cx| s.suspend(cx));
     rig.service.update(cx, |s, cx| {
-        s.set_combo(other, cx);
+        s.set_combo(Action::Dictate, other, cx);
         s.resume(cx);
     });
     cx.executor().advance_clock(Duration::from_millis(1000));
@@ -394,21 +603,21 @@ fn a_combo_never_held_says_taken_not_lost(cx: &mut TestAppContext) {
 fn an_old_combo_that_cannot_come_back_is_reported_then_retried(cx: &mut TestAppContext) {
     let grabber = FakeGrabber::new();
     let rig = rig(cx, silent_session(), Some(&grabber), &FakePortal::absent());
-    let taken = combo("Ctrl+Alt+Space");
+    let taken = combo("Ctrl+Alt+J");
     rig.service.update(cx, |s, cx| s.suspend(cx));
     cx.run_until_parked();
     grabber.take(taken);
     grabber.take(ctrl_alt_d());
     // Comme l'enregistreur : la nouvelle, puis la reprise.
     rig.service.update(cx, |s, cx| {
-        s.set_combo(taken, cx);
+        s.set_combo(Action::Dictate, taken, cx);
         s.resume(cx);
     });
     cx.run_until_parked();
     // Les reprises de l'ancienne (Ruling 6) passent.
     cx.executor().advance_clock(Duration::from_millis(1000));
     cx.run_until_parked();
-    assert!(grabber.active().is_empty());
+    assert_eq!(grabber.active(), three(ctrl_alt_d())[1..]);
     assert_eq!(
         rig.state(cx),
         ShortcutState::Grab {
@@ -421,7 +630,7 @@ fn an_old_combo_that_cannot_come_back_is_reported_then_retried(cx: &mut TestAppC
     rig.service.update(cx, |s, cx| s.resume(cx));
     cx.executor().advance_clock(Duration::from_millis(500));
     cx.run_until_parked();
-    assert!(grabber.active().is_empty());
+    assert_eq!(grabber.active(), three(ctrl_alt_d())[1..]);
     assert_eq!(
         rig.state(cx),
         ShortcutState::Grab {
@@ -434,7 +643,10 @@ fn an_old_combo_that_cannot_come_back_is_reported_then_retried(cx: &mut TestAppC
     grabber.give_back(ctrl_alt_d());
     rig.service.update(cx, |s, cx| s.resume(cx));
     cx.run_until_parked();
-    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+    assert_eq!(
+        grabber.active(),
+        vec![combo("Ctrl+Alt+Space"), combo("Ctrl+Alt+S"), ctrl_alt_d()]
+    );
     assert_eq!(
         rig.state(cx),
         ShortcutState::Grab {
@@ -467,7 +679,7 @@ fn a_combo_still_taken_after_the_retries_is_reported(cx: &mut TestAppContext) {
     );
     cx.executor().advance_clock(Duration::from_millis(500));
     cx.run_until_parked();
-    assert!(grabber.active().is_empty());
+    assert_eq!(grabber.active(), three(ctrl_alt_d())[1..]);
     assert_eq!(
         rig.state(cx),
         ShortcutState::Grab {
@@ -780,7 +992,7 @@ fn a_failed_portal_on_x11_falls_back_to_the_grab(cx: &mut TestAppContext) {
             error: None
         }
     );
-    assert_eq!(grabber.active(), vec![ctrl_alt_d()]);
+    assert_eq!(grabber.active(), three(ctrl_alt_d()));
     grabber.press(ctrl_alt_d());
     cx.run_until_parked();
     assert_eq!(rig.got(), vec![DictationRequest::Toggle]);
@@ -818,7 +1030,8 @@ fn under_hyprland_the_portal_still_binds_and_the_line_follows_the_combo(cx: &mut
     assert_eq!(portal.binds(), 1);
     assert!(matches!(rig.state(cx), ShortcutState::Portal { .. }));
     assert_eq!(
-        rig.service.read_with(cx, |s, _| s.hyprland_line()),
+        rig.service
+            .read_with(cx, |s, _| s.hyprland_line(Action::Dictate)),
         Some(
             r#"hl.bind("SHIFT + SUPER + F5", hl.dsp.global("org.koumalabs.Dysflow:dicter"))"#
                 .into()
@@ -836,14 +1049,19 @@ fn a_classic_hyprland_config_gets_the_bind_line(cx: &mut TestAppContext) {
     let portal = FakePortal::with_trigger(None).on_hyprland(HyprSyntax::Classic);
     let rig = rig(cx, silent_session(), None, &portal);
     assert_eq!(
-        rig.service.read_with(cx, |s, _| s.hyprland_line()),
+        rig.service
+            .read_with(cx, |s, _| s.hyprland_line(Action::Dictate)),
         Some("bind = CTRL ALT, D, global, org.koumalabs.Dysflow:dicter".into())
     );
     // Le portail tombé : la commande, plus de ligne Hyprland.
     portal.fail("le portail est parti");
     cx.run_until_parked();
     assert_eq!(rig.state(cx), ShortcutState::Command);
-    assert_eq!(rig.service.read_with(cx, |s, _| s.hyprland_line()), None);
+    assert_eq!(
+        rig.service
+            .read_with(cx, |s, _| s.hyprland_line(Action::Dictate)),
+        None
+    );
 }
 
 #[cfg(not(windows))]
@@ -852,12 +1070,21 @@ fn outside_hyprland_there_is_no_line(cx: &mut TestAppContext) {
     let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
     let rig = rig(cx, silent_session(), None, &portal);
     assert!(matches!(rig.state(cx), ShortcutState::Portal { .. }));
-    assert_eq!(rig.service.read_with(cx, |s, _| s.hyprland_line()), None);
+    assert_eq!(
+        rig.service
+            .read_with(cx, |s, _| s.hyprland_line(Action::Dictate)),
+        None
+    );
     // Sans portail, même un Hyprland détecté ne donne pas de ligne : rien
     // ne recevrait les appuis.
     let absent = rig_absent_hyprland(cx);
     assert_eq!(absent.state(cx), ShortcutState::Command);
-    assert_eq!(absent.service.read_with(cx, |s, _| s.hyprland_line()), None);
+    assert_eq!(
+        absent
+            .service
+            .read_with(cx, |s, _| s.hyprland_line(Action::Dictate)),
+        None
+    );
 }
 
 #[cfg(not(windows))]

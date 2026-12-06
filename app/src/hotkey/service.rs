@@ -1,9 +1,10 @@
-//! Le service du raccourci de la dictée : il choisit le moyen (le portail
-//! du bureau, la prise directe, sinon la commande `--dicter`), pose de
-//! lui-même la combinaison des réglages, et bascule la dictée à chaque
-//! appui. Échap n'est pris que pendant une dictée, puis rendu aux autres
-//! apps. Le réglage (`set_combo`, `suspend`, `resume`, `choose`) passe par
-//! lui.
+//! Le service des raccourcis globaux : il choisit le moyen (le portail
+//! du bureau, la prise directe, sinon les commandes `--dicter`, `--lire`,
+//! `--lecteur`), pose de lui-même la combinaison des réglages de chaque
+//! action (`Action`), et émet l'action à chaque appui ; la dictée bascule
+//! aussi d'elle-même. Échap n'est pris que pendant une dictée, puis rendu
+//! aux autres apps. Le réglage (`set_combo`, `suspend`, `resume`, `choose`)
+//! passe par lui. Le portail ne porte encore que la dictée.
 //!
 //! Rien ici ne bloque l'interface : les réglages se lisent, les prises se
 //! font et les écritures s'attendent sur l'exécuteur d'arrière-plan
@@ -14,16 +15,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dysflow::reader::settings::{SettingsPatch, SettingsView};
-use gpui::{AppContext as _, AsyncApp, Context, Entity, Subscription, Task, WeakEntity};
+use gpui::{
+    AppContext as _, AsyncApp, Context, Entity, EventEmitter, Subscription, Task, WeakEntity,
+};
 
 use super::hyprland::{hyprland_line, HyprSyntax};
 use super::portal::{PortalCommand, PortalEvent, ShortcutPortal};
-use super::{taken_text, Grab, GrabError, Grabber, Hotkey};
+use super::{taken_text, Action, Grab, GrabError, Grabber, Hotkey};
 use crate::dictation::{DictationRequest, DictationRequests};
 use crate::session::Session;
-
-/// La combinaison par défaut, et celle d'un réglage illisible.
-pub const DEFAULT_COMBO: &str = "Ctrl+Alt+D";
 
 /// Les reprises d'une combinaison tout juste lâchée (Ruling 6) : le fil de
 /// la prise précédente la relâche après le signal de son `Drop`.
@@ -62,7 +62,7 @@ pub fn x11_session() -> bool {
     std::env::var_os("DISPLAY").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_none()
 }
 
-/// Ce que la ligne du raccourci montre.
+/// Ce que la ligne d'un raccourci montre.
 #[derive(Clone, PartialEq, Debug)]
 pub enum ShortcutState {
     /// Le lancement : réglages et portail pas encore lus.
@@ -86,6 +86,9 @@ pub enum ShortcutState {
 pub enum ShortcutError {
     /// Une autre app tient déjà la combinaison.
     Taken,
+    /// La combinaison d'une autre ligne de Dysflow : refusée avant toute
+    /// prise.
+    Duplicate(Action),
     /// Toute autre panne ; son détail est allé sur la sortie d'erreur.
     Failed,
     /// La nouvelle combinaison refusée, l'ancienne n'a pas pu être reprise :
@@ -95,17 +98,24 @@ pub enum ShortcutError {
 
 impl ShortcutError {
     /// Le texte de la ligne, qui dit quoi faire.
-    pub fn message(self) -> &'static str {
+    pub fn message(self) -> String {
         match self {
-            ShortcutError::Taken => taken_text(),
+            ShortcutError::Taken => taken_text().into(),
+            ShortcutError::Duplicate(other) => dysflow::tr!(
+                en = "Already used by “{}” in Dysflow",
+                fr = "Déjà pris par « {} » dans Dysflow",
+                other.title()
+            ),
             ShortcutError::Failed => dysflow::tr!(
                 "The shortcut couldn't be set: choose another one",
                 "Le raccourci n'a pas pu être pris : choisissez-en un autre"
-            ),
+            )
+            .into(),
             ShortcutError::Lost => dysflow::tr!(
                 "The previous shortcut could not be taken back: choose another one",
                 "L'ancien raccourci n'a pas pu être repris : choisissez-en un autre"
-            ),
+            )
+            .into(),
         }
     }
 }
@@ -117,31 +127,52 @@ enum Pending {
     Rebind,
 }
 
-/// Une opération sur la prise de la combinaison ; chacune attend la
-/// précédente.
+/// Une opération sur les prises ; chacune attend la précédente.
 #[derive(Clone, Copy)]
 enum Op {
-    /// Le lancement : la combinaison des réglages.
+    /// Le lancement : les combinaisons des réglages.
     Take,
-    /// Le réglage enregistre `Hotkey`.
-    Set(Hotkey),
-    /// L'enregistreur s'ouvre.
+    /// Le réglage de l'action enregistre `Hotkey`.
+    Set(Action, Hotkey),
+    /// L'enregistreur s'ouvre : les trois prises sont lâchées.
     Suspend,
-    /// L'enregistreur se ferme sans rien enregistrer.
+    /// L'enregistreur se ferme sans rien enregistrer : elles reviennent.
     Resume,
 }
 
-/// Le service du raccourci (une entité GPUI), à côté de
-/// `DictationRequests`.
+/// Le raccourci d'une action.
+struct Slot {
+    /// La combinaison des réglages (ou celle par défaut).
+    combo: Hotkey,
+    state: ShortcutState,
+    /// La prise de `combo`.
+    held: Option<Box<dyn Grab>>,
+    /// `combo` a été tenue puis lâchée sans revenir : une reprise refusée
+    /// dit `Lost` ; jamais tenue (prise au lancement), elle dit `Taken`.
+    wanted_back: bool,
+}
+
+impl Slot {
+    fn new(action: Action) -> Self {
+        Self {
+            combo: action.default_combo(),
+            state: ShortcutState::Starting,
+            held: None,
+            wanted_back: false,
+        }
+    }
+}
+
+/// Le service des raccourcis (une entité GPUI), à côté de
+/// `DictationRequests`. Un appui émet son `Action`.
 pub struct ShortcutService {
     requests: Entity<DictationRequests>,
     session: Arc<Session>,
     /// La prise directe : Windows, X11 joignable ; `None` sous Wayland.
     grabber: Option<Arc<dyn Grabber>>,
     portal: Arc<dyn ShortcutPortal>,
-    state: ShortcutState,
-    /// La combinaison des réglages (ou celle par défaut).
-    combo: Hotkey,
+    /// Le raccourci de chaque action, dans l'ordre de `Action::ALL`.
+    slots: [Slot; 3],
     /// Le bureau est Hyprland : la syntaxe de sa config (`portal.hyprland`).
     hyprland: Option<HyprSyntax>,
     /// La fenêtre du portail a déjà été proposée une fois (la première
@@ -150,13 +181,8 @@ pub struct ShortcutService {
     /// Le portail a déjà accepté le raccourci une fois : chaque session le
     /// relie sans fenêtre (`PortalCommand::Rebind`).
     bound: bool,
-    /// La prise de `combo`.
-    held: Option<Box<dyn Grab>>,
-    /// L'enregistreur est ouvert : `combo` est lâchée.
+    /// L'enregistreur est ouvert : les prises sont lâchées.
     suspended: bool,
-    /// `combo` a été tenue puis lâchée sans revenir : une reprise refusée
-    /// dit `Lost` ; jamais tenue (prise au lancement), elle dit `Taken`.
-    wanted_back: bool,
     /// La prise d'Échap, pendant une dictée seulement.
     escape: Option<Box<dyn Grab>>,
     /// Une prise d'Échap en cours.
@@ -177,6 +203,8 @@ pub struct ShortcutService {
     _observed: Subscription,
 }
 
+impl EventEmitter<Action> for ShortcutService {}
+
 impl ShortcutService {
     /// Le service, qui se lance aussitôt : les réglages et `available` du
     /// portail sont lus en arrière-plan, puis le moyen choisi. `grabber`
@@ -191,15 +219,7 @@ impl ShortcutService {
         let (pressed, presses) = async_channel::unbounded::<Hotkey>();
         let listen = cx.spawn(async move |this, cx| {
             while let Ok(combo) = presses.recv().await {
-                let request = if combo == Hotkey::escape() {
-                    DictationRequest::Cancel
-                } else {
-                    DictationRequest::Toggle
-                };
-                if this
-                    .update(cx, |this, cx| this.request(request, cx))
-                    .is_err()
-                {
+                if this.update(cx, |this, cx| this.pressed(combo, cx)).is_err() {
                     break;
                 }
             }
@@ -226,14 +246,11 @@ impl ShortcutService {
             session,
             grabber,
             portal,
-            state: ShortcutState::Starting,
-            combo: default_combo(),
+            slots: Action::ALL.map(Slot::new),
             hyprland: None,
             offered: false,
             bound: false,
-            held: None,
             suspended: false,
-            wanted_back: false,
             escape: None,
             escape_pending: false,
             pressed,
@@ -246,42 +263,85 @@ impl ShortcutService {
         }
     }
 
-    pub fn state(&self) -> &ShortcutState {
-        &self.state
+    pub fn state(&self, action: Action) -> &ShortcutState {
+        &self.slot(action).state
+    }
+
+    fn slot(&self, action: Action) -> &Slot {
+        &self.slots[action as usize]
+    }
+
+    fn slot_mut(&mut self, action: Action) -> &mut Slot {
+        &mut self.slots[action as usize]
+    }
+
+    /// L'autre action dont la combinaison est `combo` ; avec `held_only`,
+    /// seulement si elle la tient.
+    fn duplicate(&self, action: Action, combo: Hotkey, held_only: bool) -> Option<Action> {
+        Action::ALL.into_iter().find(|&other| {
+            let slot = self.slot(other);
+            other != action && slot.combo == combo && (!held_only || slot.held.is_some())
+        })
     }
 
     /// Sous Hyprland, avec le portail : la ligne à ajouter à sa config pour
-    /// la combinaison des réglages. `None` ailleurs.
-    pub fn hyprland_line(&self) -> Option<String> {
+    /// la combinaison des réglages de `action`. `None` ailleurs.
+    pub fn hyprland_line(&self, action: Action) -> Option<String> {
         let syntax = self.hyprland?;
-        matches!(self.state, ShortcutState::Portal { .. })
-            .then(|| hyprland_line(&self.combo, syntax == HyprSyntax::Lua))
+        let slot = self.slot(action);
+        matches!(slot.state, ShortcutState::Portal { .. })
+            .then(|| hyprland_line(&slot.combo, syntax == HyprSyntax::Lua))
     }
 
     /// Le bouton de la ligne, avec le portail : la fenêtre du bureau, une à
     /// la fois.
     pub fn choose(&mut self, _cx: &mut Context<Self>) {
-        if matches!(self.state, ShortcutState::Portal { .. }) {
+        if matches!(self.state(Action::Dictate), ShortcutState::Portal { .. }) {
             self.send_choose();
         }
     }
 
-    /// La prise directe de `combo` : la nouvelle d'abord, l'ancienne lâchée
-    /// seulement si elle a réussi, puis `dictation_shortcut` enregistré.
-    /// Refusée, l'ancienne reste et `error` le dit.
-    pub fn set_combo(&mut self, combo: Hotkey, cx: &mut Context<Self>) {
-        self.schedule(Op::Set(combo), cx);
+    /// La prise directe de `combo` pour `action` : refusée d'emblée si une
+    /// autre ligne l'a ; sinon la nouvelle d'abord, l'ancienne lâchée
+    /// seulement si elle a réussi, puis le réglage de l'action enregistré.
+    /// Refusée, l'ancienne reste et `error` le dit. Pendant l'enregistreur,
+    /// les autres prises reviennent ensuite.
+    pub fn set_combo(&mut self, action: Action, combo: Hotkey, cx: &mut Context<Self>) {
+        self.schedule(Op::Set(action, combo), cx);
     }
 
-    /// L'enregistreur des réglages s'ouvre : la prise est lâchée, l'appui
-    /// va au champ et non au système.
+    /// L'enregistreur des réglages s'ouvre : les trois prises sont lâchées,
+    /// l'appui va au champ et non au système.
     pub fn suspend(&mut self, cx: &mut Context<Self>) {
         self.schedule(Op::Suspend, cx);
     }
 
-    /// L'enregistreur se ferme sans rien enregistrer : la prise revient.
+    /// L'enregistreur se ferme sans rien enregistrer : les prises reviennent.
     pub fn resume(&mut self, cx: &mut Context<Self>) {
         self.schedule(Op::Resume, cx);
+    }
+
+    /// Un appui de la prise directe : Échap annule la dictée ; une
+    /// combinaison tenue émet son action.
+    fn pressed(&mut self, combo: Hotkey, cx: &mut Context<Self>) {
+        if combo == Hotkey::escape() {
+            self.request(DictationRequest::Cancel, cx);
+            return;
+        }
+        if let Some(action) = Action::ALL
+            .into_iter()
+            .find(|&a| self.slot(a).combo == combo)
+        {
+            self.activated(action, cx);
+        }
+    }
+
+    /// L'action émise ; la dictée bascule aussi d'elle-même.
+    fn activated(&mut self, action: Action, cx: &mut Context<Self>) {
+        if action == Action::Dictate {
+            self.request(DictationRequest::Toggle, cx);
+        }
+        cx.emit(action);
     }
 
     fn request(&mut self, request: DictationRequest, cx: &mut Context<Self>) {
@@ -291,18 +351,20 @@ impl ShortcutService {
     }
 
     fn started(&mut self, settings: Option<SettingsView>, available: bool, cx: &mut Context<Self>) {
-        let (combo, offered, bound) = match settings {
-            Some(s) => (
-                Hotkey::parse(&s.dictation_shortcut).unwrap_or_else(|_| default_combo()),
-                s.dictation_shortcut_offered,
-                s.dictation_shortcut_bound,
-            ),
+        let (offered, bound) = match &settings {
+            Some(s) => (s.dictation_shortcut_offered, s.dictation_shortcut_bound),
             // Le lecteur n'a pas répondu : aucune fenêtre du bureau sans
             // savoir si elle a déjà été proposée ; le lien suivra alors ce
             // que le bureau liste.
-            None => (default_combo(), true, false),
+            None => (true, false),
         };
-        self.combo = combo;
+        for action in Action::ALL {
+            // Un réglage illisible prend la combinaison par défaut.
+            self.slot_mut(action).combo = settings
+                .as_ref()
+                .and_then(|s| Hotkey::parse(action.setting(s)).ok())
+                .unwrap_or_else(|| action.default_combo());
+        }
         self.offered = offered;
         self.bound = bound;
         let means = match choose_means(cfg!(windows), available, self.grabber.is_some()) {
@@ -312,13 +374,22 @@ impl ShortcutService {
         match means {
             Means::Grab => self.schedule(Op::Take, cx),
             Means::Portal => {
-                self.state = ShortcutState::Portal { trigger: None };
+                // Le portail ne porte encore que la dictée : les deux autres
+                // gardent leur commande.
+                self.set_states(ShortcutState::Command);
+                self.slot_mut(Action::Dictate).state = ShortcutState::Portal { trigger: None };
                 self.start_portal(cx);
             }
-            Means::Command => self.state = ShortcutState::Command,
+            Means::Command => self.set_states(ShortcutState::Command),
         }
         self.sync_escape(cx);
         cx.notify();
+    }
+
+    fn set_states(&mut self, state: ShortcutState) {
+        for slot in &mut self.slots {
+            slot.state = state.clone();
+        }
     }
 
     fn start_portal(&mut self, cx: &mut Context<Self>) {
@@ -348,7 +419,7 @@ impl ShortcutService {
                     // session) : relié sans fenêtre, sinon KDE ≥ 6.7.4 le
                     // garde inactif dans cette session.
                     self.send(PortalCommand::Rebind {
-                        preferred: self.combo,
+                        preferred: self.slot(Action::Dictate).combo,
                     });
                 } else if !self.offered {
                     // Rien de lié, et jamais proposé : la fenêtre du
@@ -364,7 +435,7 @@ impl ShortcutService {
                     );
                 }
                 self.note_bound(&trigger, cx);
-                self.state = ShortcutState::Portal { trigger };
+                self.slot_mut(Action::Dictate).state = ShortcutState::Portal { trigger };
             }
             PortalEvent::Bound { trigger } => {
                 let answered = self.pending.take();
@@ -377,12 +448,12 @@ impl ShortcutService {
                 } else {
                     self.note_bound(&trigger, cx);
                 }
-                self.state = ShortcutState::Portal { trigger };
+                self.slot_mut(Action::Dictate).state = ShortcutState::Portal { trigger };
                 if std::mem::take(&mut self.choose_next) {
                     self.send_choose();
                 }
             }
-            PortalEvent::Pressed => self.request(DictationRequest::Toggle, cx),
+            PortalEvent::Pressed => self.activated(Action::Dictate, cx),
             PortalEvent::Failed(reason) => {
                 eprintln!(
                     "{}",
@@ -397,13 +468,15 @@ impl ShortcutService {
                 self.choose_next = false;
                 if self.grabber.is_some() {
                     // Une session X11 : la prise directe prend le relais.
-                    self.state = ShortcutState::Grab {
-                        combo: self.combo,
-                        error: None,
-                    };
+                    for slot in &mut self.slots {
+                        slot.state = ShortcutState::Grab {
+                            combo: slot.combo,
+                            error: None,
+                        };
+                    }
                     self.schedule(Op::Take, cx);
                 } else {
-                    self.state = ShortcutState::Command;
+                    self.set_states(ShortcutState::Command);
                 }
             }
         }
@@ -412,7 +485,7 @@ impl ShortcutService {
 
     fn send_choose(&mut self) {
         self.send(PortalCommand::Choose {
-            preferred: self.combo,
+            preferred: self.slot(Action::Dictate).combo,
         });
     }
 
@@ -537,10 +610,6 @@ impl ShortcutService {
     }
 }
 
-fn default_combo() -> Hotkey {
-    super::Action::Dictate.default_combo()
-}
-
 /// Le genre d'une prise refusée, pour la ligne. Le détail d'une panne va
 /// sur la sortie d'erreur.
 fn error_kind(error: &GrabError) -> ShortcutError {
@@ -585,62 +654,105 @@ async fn grab(
     }
 }
 
-/// Ce qu'une opération demande : la prise de `combo` (reprise si tout juste
-/// lâchée), et si l'enregistreur était ouvert.
+/// Ce qu'une opération demande pour une action : la prise de `combo`
+/// (reprise si tout juste lâchée), ou son refus d'emblée (`refused`), et si
+/// l'enregistreur était ouvert.
 struct Wanted {
     grabber: Arc<dyn Grabber>,
     pressed: async_channel::Sender<Hotkey>,
     combo: Hotkey,
     retry: bool,
     suspended: bool,
+    refused: Option<ShortcutError>,
 }
 
+/// Une opération sur les prises : chaque action à son tour, dans l'ordre de
+/// `Action::ALL`.
 async fn perform(this: WeakEntity<ShortcutService>, op: Op, cx: &mut AsyncApp) {
+    match op {
+        Op::Take | Op::Suspend => {
+            for action in Action::ALL {
+                perform_one(&this, action, op, cx).await;
+            }
+        }
+        Op::Resume => resume(&this, None, cx).await,
+        Op::Set(action, _) => {
+            let recording = this.update(cx, |s, _| s.suspended).unwrap_or(false);
+            perform_one(&this, action, op, cx).await;
+            // Une combinaison enregistrée ferme l'enregistreur : les autres
+            // prises reviennent.
+            if recording {
+                resume(&this, Some(action), cx).await;
+            }
+        }
+    }
+}
+
+/// Les prises lâchées reviennent, sauf celle de `except` ; l'enregistreur
+/// est fermé.
+async fn resume(this: &WeakEntity<ShortcutService>, except: Option<Action>, cx: &mut AsyncApp) {
+    for action in Action::ALL {
+        if Some(action) != except {
+            perform_one(this, action, Op::Resume, cx).await;
+        }
+    }
+    let _ = this.update(cx, |s, _| s.suspended = false);
+}
+
+async fn perform_one(
+    this: &WeakEntity<ShortcutService>,
+    action: Action,
+    op: Op,
+    cx: &mut AsyncApp,
+) {
     // Ce qu'il faut prendre, d'après l'état au moment de l'opération (les
     // précédentes sont finies).
     let wanted = this.update(cx, |s, cx| {
         let grabber = s.grabber.clone()?;
         let pressed = s.pressed.clone();
-        match op {
-            Op::Take => Some(Wanted {
+        let suspended = s.suspended;
+        // Une autre ligne tient déjà la combinaison (une config écrite à la
+        // main) : refusée sans prise.
+        let held_elsewhere = |combo| s.duplicate(action, combo, true);
+        let slot = s.slot(action);
+        let wanted = move |combo, retry, refused: Option<Action>| {
+            Some(Wanted {
                 grabber,
                 pressed,
-                combo: s.combo,
-                retry: false,
-                suspended: false,
-            }),
-            _ if !matches!(s.state, ShortcutState::Grab { .. }) => None,
+                combo,
+                retry,
+                suspended,
+                refused: refused.map(ShortcutError::Duplicate),
+            })
+        };
+        match op {
+            Op::Take => wanted(slot.combo, false, held_elsewhere(slot.combo)),
+            _ if !matches!(slot.state, ShortcutState::Grab { .. }) => None,
             Op::Suspend => {
-                if s.held.take().is_some() {
-                    s.wanted_back = true;
+                let slot = s.slot_mut(action);
+                if slot.held.take().is_some() {
+                    slot.wanted_back = true;
                 }
                 s.suspended = true;
                 None
             }
-            // Rien à reprendre : l'enregistreur n'a rien lâché, et la
-            // combinaison est tenue (sinon, ancienne perdue : réessayée).
-            Op::Resume if !s.suspended && s.held.is_some() => None,
-            Op::Resume => Some(Wanted {
-                grabber,
-                pressed,
-                combo: s.combo,
-                retry: true,
-                suspended: true,
-            }),
-            // La même, déjà tenue : rien à reprendre.
-            Op::Set(combo) if combo == s.combo && s.held.is_some() && !s.suspended => {
-                s.state = ShortcutState::Grab { combo, error: None };
-                cx.notify();
-                None
-            }
-            Op::Set(combo) => Some(Wanted {
-                grabber,
-                pressed,
+            // Rien à reprendre : la combinaison est tenue (sinon lâchée par
+            // l'enregistreur, ou perdue : réessayée).
+            Op::Resume if slot.held.is_some() => None,
+            Op::Resume => wanted(slot.combo, true, held_elsewhere(slot.combo)),
+            Op::Set(_, combo) => match s.duplicate(action, combo, false) {
+                // La combinaison d'une autre ligne : refusée avant toute
+                // prise.
+                Some(other) => wanted(combo, false, Some(other)),
+                // La même, déjà tenue : rien à reprendre.
+                None if combo == slot.combo && slot.held.is_some() => {
+                    s.slot_mut(action).state = ShortcutState::Grab { combo, error: None };
+                    cx.notify();
+                    None
+                }
                 // La même, lâchée par l'enregistreur : reprise.
-                retry: combo == s.combo,
-                combo,
-                suspended: s.suspended,
-            }),
+                None => wanted(combo, combo == slot.combo, None),
+            },
         }
     });
     let Ok(Some(wanted)) = wanted else {
@@ -652,44 +764,43 @@ async fn perform(this: WeakEntity<ShortcutService>, op: Op, cx: &mut AsyncApp) {
         combo,
         retry,
         suspended,
+        refused,
     } = wanted;
-    let result = grab(Arc::clone(&grabber), combo, pressed.clone(), retry, cx).await;
-    let setting = matches!(op, Op::Set(_));
+    let result = match refused {
+        Some(refused) => Err(refused),
+        None => grab(Arc::clone(&grabber), combo, pressed.clone(), retry, cx)
+            .await
+            .map_err(|e| error_kind(&e)),
+    };
+    let setting = matches!(op, Op::Set(..));
     let back = this.update(cx, |s, cx| {
-        let old = s.combo;
+        let slot = s.slot_mut(action);
+        let old = slot.combo;
         let back = match result {
             Ok(grab) => {
                 // L'ancienne part ici, après la nouvelle.
-                s.held = Some(grab);
-                s.wanted_back = false;
-                s.suspended = false;
-                s.combo = combo;
-                s.state = ShortcutState::Grab { combo, error: None };
+                slot.held = Some(grab);
+                slot.wanted_back = false;
+                slot.combo = combo;
+                slot.state = ShortcutState::Grab { combo, error: None };
                 if setting {
-                    s.save(
-                        SettingsPatch {
-                            dictation_shortcut: Some(combo.to_string()),
-                            ..Default::default()
-                        },
-                        cx,
-                    );
+                    s.save(action.patch(&combo), cx);
                 }
                 false
             }
-            Err(error) => {
-                let kind = error_kind(&error);
-                s.state = ShortcutState::Grab {
+            Err(kind) => {
+                slot.state = ShortcutState::Grab {
                     combo: old,
                     // Une reprise refusée d'une combinaison tenue avant :
                     // la ligne ne la montre plus comme tenue.
-                    error: Some(if matches!(op, Op::Resume) && s.wanted_back {
+                    error: Some(if matches!(op, Op::Resume) && slot.wanted_back {
                         ShortcutError::Lost
                     } else {
                         kind
                     }),
                 };
                 // Refusée pendant l'enregistreur : l'ancienne revient.
-                setting && suspended && combo != old
+                setting && suspended && combo != old && slot.held.is_none()
             }
         };
         cx.notify();
@@ -700,20 +811,20 @@ async fn perform(this: WeakEntity<ShortcutService>, op: Op, cx: &mut AsyncApp) {
     };
     let result = grab(grabber, old, pressed, true, cx).await;
     let _ = this.update(cx, |s, cx| {
-        s.suspended = false;
+        let slot = s.slot_mut(action);
         match result {
             Ok(grab) => {
-                s.held = Some(grab);
-                s.wanted_back = false;
+                slot.held = Some(grab);
+                slot.wanted_back = false;
             }
             // Rien n'est tenu : la ligne le dit (`Lost` si l'ancienne était
             // tenue avant l'enregistreur), et la prochaine reprise
             // (`resume`) la réessaie.
             Err(error) => {
                 let kind = error_kind(&error);
-                s.state = ShortcutState::Grab {
+                slot.state = ShortcutState::Grab {
                     combo: old,
-                    error: Some(if s.wanted_back {
+                    error: Some(if slot.wanted_back {
                         ShortcutError::Lost
                     } else {
                         kind

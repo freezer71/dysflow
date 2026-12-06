@@ -25,7 +25,7 @@ use crate::dictation::mic::Microphone;
 use crate::dictation::{DictationRequest, DictationRequests};
 use crate::hotkey::portal::ShortcutPortal;
 use crate::hotkey::service::ShortcutService;
-use crate::hotkey::Grabber;
+use crate::hotkey::{Action, Grabber};
 use crate::instance::protocol::{Answer, Order};
 use crate::presence::{Presence, Verdict};
 use crate::session::Session;
@@ -279,8 +279,10 @@ impl AppShell {
         self.controller.as_ref()
     }
 
-    /// Branche le raccourci global sur les demandes de dictée : la prise
-    /// directe et le portail de ce système (`run`), ou leurs doublures.
+    /// Branche les raccourcis globaux : la dictée sur ses demandes, « Lire
+    /// la sélection » et « Afficher / masquer le lecteur » ici ; par la
+    /// prise directe et le portail de ce système (`run`), ou leurs
+    /// doublures.
     pub fn start_shortcut(
         &mut self,
         grabber: Option<Arc<dyn Grabber>>,
@@ -289,8 +291,21 @@ impl AppShell {
     ) {
         let requests = self.dictation.clone();
         let session = Arc::clone(&self.session);
-        self.shortcut =
-            Some(cx.new(|cx| ShortcutService::new(requests, session, grabber, portal, cx)));
+        let service = cx.new(|cx| ShortcutService::new(requests, session, grabber, portal, cx));
+        let pressed = cx.subscribe(&service, |this, _, action: &Action, cx| {
+            let answer = match action {
+                Action::ReadSelection => this.read_selection(cx),
+                Action::ToggleReader => this.toggle_reader(cx),
+                // La dictée suit déjà ses demandes (`DictationRequests`).
+                Action::Dictate => return,
+            };
+            // Aucun client n'attend la réponse : une erreur va au journal.
+            if let Answer::Error(message) = answer {
+                eprintln!("dysflow: {message}");
+            }
+        });
+        self._subscriptions.push(pressed);
+        self.shortcut = Some(service);
         self.give_shortcut(cx);
     }
 

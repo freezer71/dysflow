@@ -1697,7 +1697,7 @@ fn field_text(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> String
 }
 
 #[cfg(feature = "dictation")]
-fn row_error(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> Option<&'static str> {
+fn row_error(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> Option<String> {
     page.read_with(cx, |p, cx| p.shortcut_error_text(cx))
 }
 
@@ -1707,6 +1707,16 @@ fn recording(page: &Entity<SettingsPage>, cx: &mut VisualTestContext) -> bool {
 
 fn hotkey(text: &str) -> Hotkey {
     Hotkey::parse(text).unwrap()
+}
+
+/// Les prises tenues : `dictate` pour la dictée, puis les combinaisons par
+/// défaut des deux raccourcis du lecteur (reprises après elle).
+fn held(dictate: &str) -> Vec<Hotkey> {
+    vec![
+        hotkey(dictate),
+        hotkey("Ctrl+Alt+Space"),
+        hotkey("Ctrl+Alt+S"),
+    ]
 }
 
 #[cfg(feature = "dictation")]
@@ -1738,7 +1748,7 @@ fn the_shortcut_field_records_a_new_combo(cx: &mut TestAppContext) {
     sw.simulate_keystrokes("ctrl-shift-space");
     settle(&mut sw);
     assert!(!recording(&page, &mut sw));
-    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Shift+Space")]);
+    assert_eq!(grabber.active(), held("Ctrl+Shift+Space"));
     assert_eq!(field_text(&page, &mut sw), "Ctrl+Shift+Space");
     assert_eq!(row_error(&page, &mut sw), None);
     assert_eq!(
@@ -1769,7 +1779,7 @@ fn a_combo_without_modifier_is_refused_in_the_row(cx: &mut TestAppContext) {
     assert!(recording(&page, &mut sw));
     assert_eq!(
         row_error(&page, &mut sw),
-        Some("Ajoutez Ctrl, Alt ou Super à la touche")
+        Some("Ajoutez Ctrl, Alt ou Super à la touche".into())
     );
     assert!(sw
         .debug_bounds("settings-shortcut-dictation-error")
@@ -1784,7 +1794,7 @@ fn a_combo_without_modifier_is_refused_in_the_row(cx: &mut TestAppContext) {
     sw.simulate_keystrokes("escape");
     settle(&mut sw);
     assert!(!recording(&page, &mut sw));
-    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+    assert_eq!(grabber.active(), held("Ctrl+Alt+D"));
     assert_eq!(row_error(&page, &mut sw), None);
 
     // Une combinaison prise par une autre app : le message dans la ligne,
@@ -1795,11 +1805,11 @@ fn a_combo_without_modifier_is_refused_in_the_row(cx: &mut TestAppContext) {
     sw.simulate_keystrokes("ctrl-alt-k");
     settle(&mut sw);
     assert!(!recording(&page, &mut sw));
-    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+    assert_eq!(grabber.active(), held("Ctrl+Alt+D"));
     assert_eq!(field_text(&page, &mut sw), "Ctrl+Alt+D");
     assert_eq!(
         row_error(&page, &mut sw),
-        Some("Ce raccourci est déjà pris par une autre app : choisissez-en un autre")
+        Some("Ce raccourci est déjà pris par une autre app : choisissez-en un autre".into())
     );
     assert!(sw
         .debug_bounds("settings-shortcut-dictation-error")
@@ -1808,7 +1818,7 @@ fn a_combo_without_modifier_is_refused_in_the_row(cx: &mut TestAppContext) {
     set_ui_lang(UiLang::En);
     assert_eq!(
         row_error(&page, &mut sw),
-        Some("This shortcut is already used by another app: choose another one")
+        Some("This shortcut is already used by another app: choose another one".into())
     );
 }
 
@@ -1850,7 +1860,7 @@ fn escape_cancels_the_recording(cx: &mut TestAppContext) {
     settle(&mut sw);
     assert!(!recording(&page, &mut sw));
     assert!(settings_open(&main, cx), "Échap ne ferme pas les réglages");
-    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+    assert_eq!(grabber.active(), held("Ctrl+Alt+D"));
     assert_eq!(field_text(&page, &mut sw), "Ctrl+Alt+D");
     assert_eq!(
         session.ask(|r| r.settings().dictation_shortcut).as_deref(),
@@ -1866,7 +1876,7 @@ fn escape_cancels_the_recording(cx: &mut TestAppContext) {
     sw.update(|window, cx| sidebar.focus(window, cx));
     settle(&mut sw);
     assert!(!recording(&page, &mut sw), "la perte du focus annule");
-    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+    assert_eq!(grabber.active(), held("Ctrl+Alt+D"));
 }
 
 /// L'enregistreur se ferme et la prise revient quoi qui prenne le focus :
@@ -1893,7 +1903,7 @@ fn leaving_the_field_ends_the_recording_even_after_reopening(cx: &mut TestAppCon
     sw.simulate_keystrokes("tab");
     settle(&mut sw);
     assert!(!recording(&page, &mut sw), "Tab annule");
-    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+    assert_eq!(grabber.active(), held("Ctrl+Alt+D"));
 
     // La fenêtre fermée pendant l'enregistrement : la prise revient.
     click_on(&mut sw, "settings-shortcut-dictation");
@@ -1902,7 +1912,7 @@ fn leaving_the_field_ends_the_recording_even_after_reopening(cx: &mut TestAppCon
     settle(cx);
     assert!(!settings_open(&main, cx));
     assert!(!recording(&page, &mut sw), "la fermeture annule");
-    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+    assert_eq!(grabber.active(), held("Ctrl+Alt+D"));
 
     // Rouverte : la perte du focus annule encore, dans la nouvelle fenêtre.
     let (page, mut sw) = open_settings(&main, cx);
@@ -1920,7 +1930,7 @@ fn leaving_the_field_ends_the_recording_even_after_reopening(cx: &mut TestAppCon
         !recording(&page, &mut sw),
         "la perte du focus annule après réouverture"
     );
-    assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+    assert_eq!(grabber.active(), held("Ctrl+Alt+D"));
 }
 
 /// Alt+Tab pendant l'enregistrement : la fenêtre des réglages n'est plus
@@ -1961,7 +1971,7 @@ fn leaving_the_window_ends_the_recording(cx: &mut TestAppContext) {
             "la fenêtre quittée annule (tour {round})"
         );
         settle(&mut sw);
-        assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+        assert_eq!(grabber.active(), held("Ctrl+Alt+D"));
         assert_eq!(field_text(&page, &mut sw), "Ctrl+Alt+D");
     }
 }
@@ -2057,7 +2067,7 @@ fn without_the_service_the_row_keeps_the_command(cx: &mut TestAppContext) {
         assert_eq!(field_text(&page, &mut sw), "Ctrl+Alt+D");
         click_on(&mut sw, "settings-shortcut-dictation");
         assert!(!recording(&page, &mut sw));
-        assert_eq!(grabber.active(), vec![hotkey("Ctrl+Alt+D")]);
+        assert_eq!(grabber.active(), held("Ctrl+Alt+D"));
     }
 }
 

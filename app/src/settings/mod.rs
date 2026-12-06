@@ -56,7 +56,7 @@ use crate::dictation::consent::{self, Consent};
 use crate::dictation::mic::Microphone;
 use crate::hotkey::combo::ComboError;
 use crate::hotkey::service::{ShortcutService, ShortcutState};
-use crate::hotkey::Hotkey;
+use crate::hotkey::{Action, Hotkey};
 use crate::session::Session;
 use crate::theme::{self, Palette};
 use crate::transport::ReaderBar;
@@ -553,7 +553,7 @@ impl SettingsPage {
         if !self.dictation_live() {
             return None;
         }
-        match self.shortcut.as_ref()?.read(cx).state() {
+        match self.shortcut.as_ref()?.read(cx).state(Action::Dictate) {
             ShortcutState::Starting | ShortcutState::Command => None,
             state => Some(state.clone()),
         }
@@ -565,7 +565,10 @@ impl SettingsPage {
         if !matches!(self.shortcut_state(cx), Some(ShortcutState::Portal { .. })) {
             return None;
         }
-        self.shortcut.as_ref()?.read(cx).hyprland_line()
+        self.shortcut
+            .as_ref()?
+            .read(cx)
+            .hyprland_line(Action::Dictate)
     }
 
     /// Le texte du champ de la ligne « Dicter ».
@@ -588,12 +591,12 @@ impl SettingsPage {
 
     /// L'erreur sous la ligne « Dicter », dans la langue du moment : la
     /// frappe refusée pendant l'enregistreur, sinon la prise refusée.
-    pub fn shortcut_error_text(&self, cx: &App) -> Option<&'static str> {
+    pub fn shortcut_error_text(&self, cx: &App) -> Option<String> {
         let Some(ShortcutState::Grab { error, .. }) = self.shortcut_state(cx) else {
             return None;
         };
         if self.recording {
-            return self.combo_error.as_ref().map(ComboError::message);
+            return self.combo_error.as_ref().map(|e| e.message().into());
         }
         error.map(|e| e.message())
     }
@@ -660,7 +663,7 @@ impl SettingsPage {
                     // `resume` après : la prise revient si la nouvelle n'a
                     // pas tenu (une reprise sans effet sinon).
                     service.update(cx, |s, cx| {
-                        s.set_combo(combo, cx);
+                        s.set_combo(Action::Dictate, combo, cx);
                         s.resume(cx);
                     });
                 }
