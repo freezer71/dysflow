@@ -16,7 +16,10 @@
 //! KDE ≥ 6.4 et GNOME 48 n'en ouvrent pas pour un raccourci déjà connu, mais
 //! un raccourci nouveau peut l'ouvrir, et KDE plus ancien peut rouvrir la
 //! sienne à chaque lancement. Fermée, elle annule toute la demande : rien de
-//! ce qu'elle portait n'est lié (`PortalEvent::Refused`).
+//! ce qu'elle portait n'est lié (`PortalEvent::Refused`). Une autre erreur
+//! (D-Bus, un bureau qui refuse un second `BindShortcuts`) n'est pas un
+//! refus de la personne (`PortalEvent::Error`) : le lancement suivant
+//! réessaie.
 //!
 //! Hyprland (xdg-desktop-portal-hyprland) n'ouvre aucune fenêtre et ignore
 //! le déclencheur proposé : le raccourci y est déclaré comme ailleurs, mais
@@ -53,9 +56,13 @@ pub enum PortalEvent {
     /// est liée dans la session, ou `None` si le bureau l'a refusée dans sa
     /// réponse.
     Bound { triggers: Triggers },
-    /// La demande entière annulée (fenêtre fermée) ou en échec : rien de ce
-    /// qu'elle portait n'est lié par elle ; ce qui l'était avant le reste.
+    /// La demande entière annulée (fenêtre fermée) : rien de ce qu'elle
+    /// portait n'est lié par elle ; ce qui l'était avant le reste.
     Refused,
+    /// La demande en échec pour une autre raison (D-Bus, un bureau qui
+    /// refuse un second `BindShortcuts`), avec son détail : rien n'en est lié
+    /// dans cette session, mais ce n'est pas un refus de la personne.
+    Error(String),
     /// Le bureau a changé les raccourcis de la session (ses réglages, ou la
     /// fenêtre de `configure_shortcuts`), pour les trois actions.
     Changed { triggers: Triggers },
@@ -66,7 +73,7 @@ pub enum PortalEvent {
 }
 
 /// Ce que le service demande au portail ; chaque demande a sa réponse
-/// (`Bound` ou `Refused`).
+/// (`Bound`, `Refused` ou `Error`).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum PortalCommand {
     /// La fenêtre du bureau pour les actions de `preferred`, leurs
@@ -157,6 +164,10 @@ struct FakeState {
     gives: Option<Option<String>>,
     /// Les actions que la fenêtre acceptée laisse sans raccourci.
     refuses: [bool; 3],
+    /// Le prochain `Choose`, le prochain `Rebind` : en erreur (D-Bus), sans
+    /// fenêtre ni lien.
+    fail_choose: bool,
+    fail_rebind: bool,
     /// Les `Choose` reçus (fenêtres demandées par le service).
     chosen: usize,
     /// Les fenêtres montrées : un `Choose`, ou un `BindShortcuts` qui porte
@@ -256,6 +267,17 @@ impl FakePortal {
     /// (la personne l'a retiré de la liste) : sa réponse dit `None`.
     pub fn refuse(&self, action: Action) {
         lock(&self.state).refuses[action as usize] = true;
+    }
+
+    /// Le prochain `Choose` répond par une erreur (D-Bus, ou un bureau qui
+    /// refuse un second `BindShortcuts`) : aucune fenêtre, rien de lié.
+    pub fn fail_choose(&self) {
+        lock(&self.state).fail_choose = true;
+    }
+
+    /// Le prochain `Rebind` répond par une erreur : rien de lié.
+    pub fn fail_rebind(&self) {
+        lock(&self.state).fail_rebind = true;
     }
 
     /// Un appui sur le raccourci de la dictée.
@@ -370,13 +392,24 @@ fn fake_triggers(s: &FakeState, actions: &[Action]) -> Triggers {
 /// La réponse de la doublure à une demande, comme le vrai portail : une
 /// fenêtre fermée annule toute la demande (`Refused`, rien de lié) ; une
 /// réponse acceptée lie chaque action, sauf celles que la personne a
-/// retirées (`refuse`).
+/// retirées (`refuse`) ; une erreur (`fail_choose`, `fail_rebind`) ne lie
+/// rien, sans fenêtre.
 fn fake_answer(s: &mut FakeState, command: PortalCommand) -> PortalEvent {
     let (preferred, choose) = match command {
         PortalCommand::Choose { preferred } => (preferred, true),
         PortalCommand::Rebind { preferred } => (preferred, false),
     };
     let actions: Vec<Action> = preferred.iter().map(|(a, _)| *a).collect();
+    let failing = if choose {
+        &mut s.fail_choose
+    } else {
+        &mut s.fail_rebind
+    };
+    if std::mem::take(failing) {
+        s.binds
+            .push(actions.iter().map(|a| a.portal_id()).collect());
+        return PortalEvent::Error("org.freedesktop.DBus.Error.Failed".into());
+    }
     s.chosen += usize::from(choose);
     if choose && actions.iter().all(|&a| s.bound_here[a as usize]) {
         // `configure_shortcuts` : pas de réponse, l'ancien reste d'ici un
@@ -813,17 +846,9 @@ mod linux {
                             PortalEvent::Refused
                         }
                         // Le portail reste : les anciens raccourcis aussi.
-                        Some(Err(err)) => {
-                            eprintln!(
-                                "{}",
-                                dysflow::tr!(
-                                    en = "dysflow: the desktop didn't bind the shortcut ({})",
-                                    fr = "dysflow: le bureau n'a pas lié le raccourci ({})",
-                                    err
-                                )
-                            );
-                            PortalEvent::Refused
-                        }
+                        // Pas un refus de la personne : le lancement
+                        // suivant réessaie (le service le note au journal).
+                        Some(Err(err)) => PortalEvent::Error(err.to_string()),
                     }
                 }
                 Signal::CommandsClosed if events.is_closed() => return Ok(()),

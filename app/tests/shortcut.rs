@@ -1280,6 +1280,108 @@ fn a_cancelled_rebind_leaves_the_line_unbound_without_a_loop(cx: &mut TestAppCon
     assert_eq!(second.state(cx), ShortcutState::Portal { trigger: None });
 }
 
+/// Une erreur du portail sur le lien du lancement (D-Bus, pas une fenêtre
+/// fermée) : la ligne ne montre rien de lié pour cette session, mais rien
+/// n'est oublié ; le lancement suivant relie, sans fenêtre.
+#[cfg(not(windows))]
+#[gpui::test]
+fn a_rebind_error_is_retried_at_the_next_launch(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("portal-rebind-error");
+    let config = scratch.0.join("config.toml");
+    std::fs::write(
+        &config,
+        "[app]\ndictation_shortcut_offered = true\ndictation_shortcut_bound = true\n\
+         read_shortcut_offered = true\nreader_shortcut_offered = true\n",
+    )
+    .expect("config.toml écrite");
+    let portal = FakePortal::with_trigger(Some("Ctrl+Alt+D"));
+    portal.fail_rebind();
+    let first = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!(portal.bound_ids(), vec![vec!["dicter"]]);
+    assert_eq!(first.state(cx), ShortcutState::Portal { trigger: None });
+    let settings = first.settings();
+    assert!(settings.dictation_shortcut_bound, "rien n'est oublié");
+    assert!(settings.dictation_shortcut_offered);
+    drop(first);
+    cx.run_until_parked();
+
+    let second = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!(portal.bound_ids(), vec![vec!["dicter"], vec!["dicter"]]);
+    assert_eq!((portal.windows(), portal.chosen()), (0, 0), "sans fenêtre");
+    assert_eq!(
+        second.state(cx),
+        ShortcutState::Portal {
+            trigger: Some("Ctrl+Alt+D".into())
+        }
+    );
+    portal.press();
+    cx.run_until_parked();
+    assert_eq!(second.got(), vec![DictationRequest::Toggle]);
+}
+
+/// Une config d'une version précédente, la proposition de « lire » et
+/// « lecteur » en erreur (le bureau refuse un second `BindShortcuts` dans la
+/// session) : la dictée reste liée, les deux nouveaux ne sont pas marqués
+/// proposés, et le lancement suivant les propose, une fois.
+#[cfg(not(windows))]
+#[gpui::test]
+fn an_offer_error_is_offered_again_once_at_the_next_launch(cx: &mut TestAppContext) {
+    let scratch = Scratch::new("portal-offer-error");
+    let config = scratch.0.join("config.toml");
+    std::fs::write(
+        &config,
+        "[app]\ndictation_shortcut_offered = true\ndictation_shortcut_bound = true\n",
+    )
+    .expect("config.toml écrite");
+    let portal = FakePortal::with_trigger(Some("Ctrl+Alt+K"));
+    portal.fail_choose();
+    let first = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!(
+        portal.bound_ids(),
+        vec![vec!["dicter"], vec!["dicter", "lire", "lecteur"]]
+    );
+    assert_eq!(
+        first.state(cx),
+        ShortcutState::Portal {
+            trigger: Some("Ctrl+Alt+K".into())
+        }
+    );
+    for action in [Action::ReadSelection, Action::ToggleReader] {
+        assert_eq!(
+            first.state_of(action, cx),
+            ShortcutState::Portal { trigger: None }
+        );
+    }
+    portal.press();
+    cx.run_until_parked();
+    assert_eq!(first.got(), vec![DictationRequest::Toggle], "la dictée vit");
+    let settings = first.settings();
+    assert!(settings.dictation_shortcut_bound);
+    assert!(!settings.read_shortcut_offered && !settings.read_shortcut_bound);
+    assert!(!settings.reader_shortcut_offered && !settings.reader_shortcut_bound);
+    drop(first);
+    cx.run_until_parked();
+
+    let second = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!(portal.chosen(), 1, "proposés de nouveau");
+    assert_eq!(portal.bound_ids()[3], vec!["dicter", "lire", "lecteur"]);
+    assert_eq!(
+        second.state_of(Action::ReadSelection, cx),
+        ShortcutState::Portal {
+            trigger: Some("Ctrl+Alt+Space".into())
+        }
+    );
+    assert!(second.settings().read_shortcut_offered);
+    drop(second);
+    cx.run_until_parked();
+
+    let third = rig(cx, launch_on(config.clone()), None, &portal);
+    assert_eq!(portal.chosen(), 1, "une fois");
+    assert_eq!(portal.bound_ids()[4], vec!["dicter", "lire", "lecteur"]);
+    drop(third);
+    cx.run_until_parked();
+}
+
 /// Sous Hyprland : une ligne par action, la même forme, l'identifiant de
 /// l'action.
 #[cfg(not(windows))]

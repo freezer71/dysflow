@@ -206,6 +206,10 @@ pub struct ShortcutService {
     /// `Rebind` (une première proposition, ou un clic sur « Choisir le
     /// raccourci… » pendant le lien).
     queued: Vec<Action>,
+    /// Les actions que la fenêtre en attente propose pour la première fois
+    /// (marquées proposées à son envoi) : une erreur du portail les rend à
+    /// la proposition du lancement suivant.
+    fresh: Vec<Action>,
     /// La dernière opération sur la prise.
     work: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
@@ -268,6 +272,7 @@ impl ShortcutService {
             commands: None,
             pending: None,
             queued: Vec::new(),
+            fresh: Vec::new(),
             work: None,
             _tasks: vec![listen, start],
             _observed: observed,
@@ -458,6 +463,7 @@ impl ShortcutService {
             }
             PortalEvent::Bound { triggers } => {
                 self.pending = None;
+                self.fresh.clear();
                 for (action, trigger) in &triggers {
                     let on = trigger.is_some();
                     self.here[*action as usize] = on;
@@ -472,6 +478,7 @@ impl ShortcutService {
                 self.answered(cx);
             }
             PortalEvent::Refused => {
+                self.fresh.clear();
                 // Toute la demande annulée : ses actions qui n'étaient pas
                 // déjà liées dans la session restent sans raccourci, et ne
                 // sont plus ni reliées ni proposées d'elles-mêmes (sinon la
@@ -484,6 +491,31 @@ impl ShortcutService {
                         self.set_bound(action, false, cx);
                         self.mark_offered(action, cx);
                     }
+                }
+                self.answered(cx);
+            }
+            PortalEvent::Error(detail) => {
+                // Pas un refus de la personne (D-Bus, un bureau qui refuse
+                // un second `BindShortcuts`) : rien n'est lié dans cette
+                // session, mais rien n'est oublié. Ce qui était accepté sera
+                // relié au lancement suivant ; ce qui était proposé pour la
+                // première fois le sera de nouveau.
+                eprintln!(
+                    "{}",
+                    dysflow::tr!(
+                        en = "dysflow: the desktop didn't bind the shortcuts, retried at the next launch ({})",
+                        fr = "dysflow : le bureau n'a pas lié les raccourcis, nouvel essai au prochain lancement ({})",
+                        detail
+                    )
+                );
+                let asked = self.pending.take().map(|(_, a)| a).unwrap_or_default();
+                for action in asked {
+                    if !self.here[action as usize] {
+                        self.slot_mut(action).state = ShortcutState::Portal { trigger: None };
+                    }
+                }
+                for action in std::mem::take(&mut self.fresh) {
+                    self.set_offered(action, false, cx);
                 }
                 self.answered(cx);
             }
@@ -509,6 +541,7 @@ impl ShortcutService {
                 self.commands = None;
                 self.pending = None;
                 self.queued.clear();
+                self.fresh.clear();
                 self.here = [false; 3];
                 if self.grabber.is_some() {
                     // Une session X11 : la prise directe prend le relais.
@@ -557,6 +590,11 @@ impl ShortcutService {
             .collect();
         let preferred = self.preferred(&asked);
         if self.send(Pending::Choose, asked, PortalCommand::Choose { preferred }) {
+            self.fresh = targets
+                .iter()
+                .copied()
+                .filter(|a| !self.offered[*a as usize])
+                .collect();
             for action in targets {
                 self.mark_offered(action, cx);
             }
@@ -609,12 +647,18 @@ impl ShortcutService {
     /// Le raccourci de `action` proposé une fois, enregistré : il ne l'est
     /// plus d'office.
     fn mark_offered(&mut self, action: Action, cx: &mut Context<Self>) {
+        self.set_offered(action, true, cx);
+    }
+
+    /// La proposition de `action` faite (ou à refaire), enregistrée si elle
+    /// change.
+    fn set_offered(&mut self, action: Action, on: bool, cx: &mut Context<Self>) {
         let i = action as usize;
-        if self.offered[i] {
+        if self.offered[i] == on {
             return;
         }
-        self.offered[i] = true;
-        self.save(action.offered_patch(true), cx);
+        self.offered[i] = on;
+        self.save(action.offered_patch(on), cx);
     }
 
     /// Enregistre `patch` sans attendre ; un refus d'écrire va sur la
