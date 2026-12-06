@@ -8,6 +8,7 @@
 //! installe l'entrée d'application que le portail exige ; `hyprland` écrit
 //! la liaison que Hyprland demande dans sa config.
 
+pub mod action;
 pub mod combo;
 pub mod entry;
 pub mod hyprland;
@@ -18,6 +19,7 @@ pub mod windows;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
+pub use action::Action;
 pub use combo::{Hotkey, Key};
 
 use std::sync::{Arc, Mutex, MutexGuard};

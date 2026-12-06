@@ -52,6 +52,12 @@ pub struct AppConfig {
     /// chaque lancement le relie sans fenêtre (KDE ≥ 6.7.4 n'active que
     /// les raccourcis liés dans la session en cours).
     pub dictation_shortcut_bound: bool,
+    /// Le raccourci global de la lecture de la sélection (app de bureau,
+    /// Linux et Windows), écrit `Ctrl+Alt+Space`.
+    pub read_shortcut: String,
+    /// Le raccourci global qui affiche ou masque le lecteur (app de bureau,
+    /// Linux et Windows), écrit `Ctrl+Alt+S`.
+    pub reader_shortcut: String,
     /// Le modèle de dictée de l'app de bureau (Linux et Windows), par
     /// l'identifiant de son paquet ; vide (un fichier d'avant ce réglage) :
     /// Parakeet v3 int8. L'app Mac ne le lit pas.
@@ -74,6 +80,8 @@ impl Default for AppConfig {
             dictation_shortcut: "Ctrl+Alt+D".to_string(),
             dictation_shortcut_offered: false,
             dictation_shortcut_bound: false,
+            read_shortcut: "Ctrl+Alt+Space".to_string(),
+            reader_shortcut: "Ctrl+Alt+S".to_string(),
             dictation_model: String::new(),
             theme: Theme::System,
             ui_language: String::new(),
@@ -277,15 +285,22 @@ impl Config {
     }
 
     pub fn save(&self) -> Result<PathBuf> {
-        let path = Self::path().context(crate::tr!("configuration directory not found", "répertoire de configuration introuvable"))?;
+        let path = Self::path().context(crate::tr!(
+            "configuration directory not found",
+            "répertoire de configuration introuvable"
+        ))?;
         self.save_to(&path)?;
         Ok(path)
     }
 
     pub(crate) fn save_to(&self, path: &std::path::Path) -> Result<()> {
-        let text = toml::to_string_pretty(self).context(crate::tr!("serializing the configuration", "sérialisation de la configuration"))?;
-        crate::paths::write_atomic(path, text.as_bytes())
-            .with_context(|| crate::tr!(en = "writing {}", fr = "écriture de {}", path.display()))?;
+        let text = toml::to_string_pretty(self).context(crate::tr!(
+            "serializing the configuration",
+            "sérialisation de la configuration"
+        ))?;
+        crate::paths::write_atomic(path, text.as_bytes()).with_context(|| {
+            crate::tr!(en = "writing {}", fr = "écriture de {}", path.display())
+        })?;
         Ok(())
     }
 
@@ -297,10 +312,20 @@ impl Config {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let text = std::fs::read_to_string(path)
-            .with_context(|| crate::tr!(en = "unreadable configuration ({})", fr = "configuration illisible ({})", path.display()))?;
-        toml::from_str(&text)
-            .with_context(|| crate::tr!(en = "invalid configuration ({})", fr = "configuration invalide ({})", path.display()))
+        let text = std::fs::read_to_string(path).with_context(|| {
+            crate::tr!(
+                en = "unreadable configuration ({})",
+                fr = "configuration illisible ({})",
+                path.display()
+            )
+        })?;
+        toml::from_str(&text).with_context(|| {
+            crate::tr!(
+                en = "invalid configuration ({})",
+                fr = "configuration invalide ({})",
+                path.display()
+            )
+        })
     }
 
     /// Ramène chaque réglage dans les bornes que l'écran lui donne.
@@ -323,7 +348,10 @@ impl Config {
         self.engine.prefetch = self.engine.prefetch.clamp(2, 64);
         // audio.cpp n'est plus (14 oct. 2026) : son nom devient « auto », ce
         // qu'il valait déjà, et l'écran des réglages ne le montre plus.
-        if matches!(self.engine.engine.to_ascii_lowercase().as_str(), "audio_cpp" | "audio-cpp" | "audiocpp") {
+        if matches!(
+            self.engine.engine.to_ascii_lowercase().as_str(),
+            "audio_cpp" | "audio-cpp" | "audiocpp"
+        ) {
             self.engine.engine = "auto".to_string();
         }
         self.reading.seek_step = self.reading.seek_step.clamp(1, 50);
@@ -341,7 +369,11 @@ impl Config {
             .map_or_else(|| defaults.reading.font.clone(), |known| known.to_string());
         // Une langue d'interface inconnue suit le système.
         let ui = self.app.ui_language.trim().to_ascii_lowercase();
-        self.app.ui_language = if UI_LANGUAGES.contains(&ui.as_str()) { ui } else { String::new() };
+        self.app.ui_language = if UI_LANGUAGES.contains(&ui.as_str()) {
+            ui
+        } else {
+            String::new()
+        };
         self.reading.size = finite(self.reading.size, defaults.reading.size)
             .clamp(READING_SIZE_MIN, READING_SIZE_MAX);
         self
@@ -370,9 +402,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        assert_eq!(Config::read_from(&path).unwrap(), Config::default(), "absent : les défauts");
+        assert_eq!(
+            Config::read_from(&path).unwrap(),
+            Config::default(),
+            "absent : les défauts"
+        );
         std::fs::write(&path, "[reading]\nline_width = 5\n").unwrap();
-        assert_eq!(Config::read_from(&path).unwrap().reading.line_width, 5, "tel quel, sans bornes");
+        assert_eq!(
+            Config::read_from(&path).unwrap().reading.line_width,
+            5,
+            "tel quel, sans bornes"
+        );
         std::fs::write(&path, "[voice\nspeed = 1.4").unwrap();
         let err = Config::read_from(&path).unwrap_err().to_string();
         std::fs::remove_dir_all(&dir).ok();
@@ -392,7 +432,10 @@ mod tests {
         let parsed: Config = toml::from_str("[app]\noutput_device = \"Casque\"\n").unwrap();
         assert_eq!(parsed.app.output_device, "Casque");
         assert_eq!(parsed.app.input_device, "", "vide : le micro du système");
-        assert!(!parsed.app.dictation_stats, "le délai et la mémoire, masqués");
+        assert!(
+            !parsed.app.dictation_stats,
+            "le délai et la mémoire, masqués"
+        );
         let mut config = Config::default();
         config.app.input_device = "USB".into();
         config.app.dictation_stats = true;
@@ -416,7 +459,8 @@ mod tests {
     #[test]
     fn an_old_config_without_a_dictation_shortcut_reads_with_ctrl_alt_d() {
         // Un fichier écrit avant ce lot, sans les deux clés.
-        let parsed: Config = toml::from_str("[app]\noutput_device = \"Casque\"\ninput_device = \"USB\"\n").unwrap();
+        let parsed: Config =
+            toml::from_str("[app]\noutput_device = \"Casque\"\ninput_device = \"USB\"\n").unwrap();
         assert_eq!(parsed.app.dictation_shortcut, "Ctrl+Alt+D");
         assert!(!parsed.app.dictation_shortcut_offered);
         assert!(!parsed.app.dictation_shortcut_bound);
@@ -426,6 +470,14 @@ mod tests {
         config.app.dictation_shortcut_bound = true;
         let text = toml::to_string_pretty(&config).unwrap();
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn an_old_config_reads_the_reader_shortcuts_with_their_defaults() {
+        let parsed: Config =
+            toml::from_str("[app]\ndictation_shortcut = \"Ctrl+Alt+D\"\n").unwrap();
+        assert_eq!(parsed.app.read_shortcut, "Ctrl+Alt+Space");
+        assert_eq!(parsed.app.reader_shortcut, "Ctrl+Alt+S");
     }
 
     #[test]
@@ -476,7 +528,10 @@ mod tests {
         assert_eq!(config.tts_params().voice, "F1");
         config.voice.voice = "~/voix.wav".into();
         let home = dirs::home_dir().map(|h| h.join("voix.wav").to_string_lossy().into_owned());
-        assert_eq!(Some(config.tts_params().voice), home.or(Some("~/voix.wav".into())));
+        assert_eq!(
+            Some(config.tts_params().voice),
+            home.or(Some("~/voix.wav".into()))
+        );
     }
 
     #[test]
@@ -502,7 +557,11 @@ mod tests {
         slow.voice.speed = 1.0;
         let mut fast = slow.clone();
         fast.voice.speed = 2.5;
-        assert_eq!(fast.tts_params(), slow.tts_params(), "la vitesse ne change pas la requête");
+        assert_eq!(
+            fast.tts_params(),
+            slow.tts_params(),
+            "la vitesse ne change pas la requête"
+        );
     }
 
     #[test]
@@ -522,16 +581,15 @@ mod tests {
 
     #[test]
     fn legacy_window_settings_are_ignored_and_not_saved() {
-        let parsed: Config = toml::from_str(
-            "[voice]\nspeed = 1.5\n[gui]\nfont = \"atkinson\"\nfont_size = 22.0\n",
-        ).unwrap();
+        let parsed: Config =
+            toml::from_str("[voice]\nspeed = 1.5\n[gui]\nfont = \"atkinson\"\nfont_size = 22.0\n")
+                .unwrap();
         assert_eq!(parsed.voice.speed, 1.5);
         let saved = toml::to_string(&parsed).unwrap();
         assert!(!saved.contains("[gui]"));
         assert!(!saved.contains("font_size"));
         assert_eq!(toml::from_str::<Config>(&saved).unwrap(), parsed);
     }
-
 
     #[test]
     fn saving_leaves_no_temporary_file_next_to_the_config() {
@@ -547,7 +605,6 @@ mod tests {
         assert_eq!(names, vec!["config.toml"]);
         std::fs::remove_dir_all(&dir).ok();
     }
-
 
     #[test]
     fn a_config_read_from_disk_is_brought_back_within_bounds() {
@@ -595,7 +652,10 @@ mod tests {
     fn kokoro_takes_its_voice_from_the_document_language() {
         let mut config = Config::default();
         config.engine.family = "kokoro".into();
-        config.voice.per_language.insert("en".into(), "am_fenrir".into());
+        config
+            .voice
+            .per_language
+            .insert("en".into(), "am_fenrir".into());
         config.voice.per_language.insert("fr".into(), "F1".into());
         assert_eq!(config.tts_params_in("en").voice, "am_fenrir");
         // Inconnue : la voix par défaut de la langue, sans réécrire la valeur.
@@ -610,21 +670,43 @@ mod tests {
     fn an_unknown_kokoro_voice_speaks_with_the_recommended_one() {
         let mut config = Config::default();
         config.engine.family = "kokoro".into();
-        config.voice.per_language.insert("fr".into(), "voix-disparue".into());
-        config.voice.per_language.insert("en".into(), "bf_emma".into());
+        config
+            .voice
+            .per_language
+            .insert("fr".into(), "voix-disparue".into());
+        config
+            .voice
+            .per_language
+            .insert("en".into(), "bf_emma".into());
         assert!(!config.align_voice_with_family(), "rien à réécrire");
         assert_eq!(config.tts_params_in("fr").voice, "p-fenrir60");
-        assert_eq!(config.tts_params_in("en").voice, "bf_emma", "une voix du paquet lit toute langue");
-        config.voice.per_language.insert("en".into(), "voix-disparue".into());
+        assert_eq!(
+            config.tts_params_in("en").voice,
+            "bf_emma",
+            "une voix du paquet lit toute langue"
+        );
+        config
+            .voice
+            .per_language
+            .insert("en".into(), "voix-disparue".into());
         assert_eq!(config.tts_params_in("en").voice, "af_bella");
-        assert_eq!(config.voice.per_language["en"], "voix-disparue", "la valeur reste dans le fichier");
+        assert_eq!(
+            config.voice.per_language["en"], "voix-disparue",
+            "la valeur reste dans le fichier"
+        );
     }
 
     #[test]
     fn voices_per_language_round_trip_through_toml() {
         let mut config = Config::default();
-        config.voice.per_language.insert("fr".into(), "p-fenrir60".into());
-        config.voice.per_language.insert("en".into(), "af_bella".into());
+        config
+            .voice
+            .per_language
+            .insert("fr".into(), "p-fenrir60".into());
+        config
+            .voice
+            .per_language
+            .insert("en".into(), "af_bella".into());
         let text = toml::to_string_pretty(&config).unwrap();
         assert!(text.contains("[voice.per_language]"), "{text}");
         assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
@@ -636,7 +718,10 @@ mod tests {
         config.engine.family = "kokoro".into();
         config.voice.voice = "F2".into();
         assert!(config.align_voice_with_family());
-        assert_eq!(config.voice.voice, "F2", "la voix de Supertonic reste pour y revenir");
+        assert_eq!(
+            config.voice.voice, "F2",
+            "la voix de Supertonic reste pour y revenir"
+        );
         assert_eq!(config.voice.per_language["fr"], "p-fenrir60");
         assert_eq!(config.voice.per_language["en"], "af_bella");
         assert!(!config.align_voice_with_family(), "rien à refaire");
@@ -647,7 +732,11 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.reading.font, "literata");
         assert_eq!(config.reading.size, 22.0);
-        assert_eq!(READING_FONTS, ["literata", "atkinson", "openDyslexic"], "les rawValue de ReadingFont (Swift)");
+        assert_eq!(
+            READING_FONTS,
+            ["literata", "atkinson", "openDyslexic"],
+            "les rawValue de ReadingFont (Swift)"
+        );
     }
 
     #[test]
@@ -680,12 +769,24 @@ mod tests {
         };
         assert_eq!(read("OPENDYSLEXIC", "22.0").reading.font, "openDyslexic");
         assert_eq!(read(" atkinson ", "22.0").reading.font, "atkinson");
-        assert_eq!(read("comic", "22.0").reading.font, "literata", "inconnue : le défaut");
+        assert_eq!(
+            read("comic", "22.0").reading.font,
+            "literata",
+            "inconnue : le défaut"
+        );
         assert_eq!(read("", "22.0").reading.font, "literata");
         assert_eq!(read("literata", "3.0").reading.size, 14.0);
         assert_eq!(read("literata", "99.0").reading.size, 40.0);
-        assert_eq!(read("literata", "nan").reading.size, 22.0, "NaN redevient le défaut");
-        assert_eq!(read("atkinson", "18.0").reading.size, 18.0, "une valeur sage ne bouge pas");
+        assert_eq!(
+            read("literata", "nan").reading.size,
+            22.0,
+            "NaN redevient le défaut"
+        );
+        assert_eq!(
+            read("atkinson", "18.0").reading.size,
+            18.0,
+            "une valeur sage ne bouge pas"
+        );
     }
 
     #[test]
@@ -701,14 +802,19 @@ mod tests {
 
     #[test]
     fn unknown_theme_falls_back_to_system() {
-        let parsed = toml::from_str::<Config>("[app]\ntheme = \"violet\"\n").expect("pas d'erreur de lecture");
+        let parsed = toml::from_str::<Config>("[app]\ntheme = \"violet\"\n")
+            .expect("pas d'erreur de lecture");
         assert_eq!(parsed.normalised().app.theme, Theme::System);
     }
 
     #[test]
     fn unknown_ui_language_falls_back_to_system() {
         let read = |lang: &str| {
-            toml::from_str::<Config>(&format!("[app]\nui_language = \"{lang}\"\n")).unwrap().normalised().app.ui_language
+            toml::from_str::<Config>(&format!("[app]\nui_language = \"{lang}\"\n"))
+                .unwrap()
+                .normalised()
+                .app
+                .ui_language
         };
         assert_eq!(read("de"), "");
         assert_eq!(read("fr"), "fr");

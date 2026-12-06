@@ -538,7 +538,7 @@ impl ShortcutService {
 }
 
 fn default_combo() -> Hotkey {
-    Hotkey::parse(DEFAULT_COMBO).expect("la combinaison par défaut se lit")
+    super::Action::Dictate.default_combo()
 }
 
 /// Le genre d'une prise refusée, pour la ligne. Le détail d'une panne va
